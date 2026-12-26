@@ -30,7 +30,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use subcoin_chainstate as sc;
 use subcoin_primitives as btc;
@@ -88,12 +88,11 @@ struct Meta {
     namespace: u64,
 }
 
-// Truncate WAL in reader-free gaps at 512 MiB; engage reader drain pressure at 4 GiB;
-// refuse further writes at 16 GiB if a pinned reader prevents checkpointing.
+// Truncate WAL in reader-free gaps at 512 MiB; engage non-blocking reader backpressure at 4 GiB;
+// refuse new write reservations at 16 GiB if a pinned reader prevents checkpointing.
 const WAL_SOFT_BYTES: u64 = 512 * 1024 * 1024;
 const WAL_HARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const WAL_CEILING_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const WAL_DRAIN_WAIT: Duration = Duration::from_secs(6);
 
 pub struct Store {
     network: Option<btc::flags::Network>,
@@ -102,7 +101,6 @@ pub struct Store {
     wal_soft_bytes: u64,
     wal_hard_bytes: u64,
     wal_ceiling_bytes: u64,
-    wal_drain_wait: Duration,
     clock: Instant,
     boot: u64,
     writer: Mutex<Connection>,
@@ -201,7 +199,6 @@ impl Store {
                 wal_soft_bytes: WAL_SOFT_BYTES,
                 wal_hard_bytes: WAL_HARD_BYTES,
                 wal_ceiling_bytes: WAL_CEILING_BYTES,
-                wal_drain_wait: WAL_DRAIN_WAIT,
                 clock: Instant::now(),
                 boot,
                 interrupt: db.get_interrupt_handle(),
@@ -225,12 +222,15 @@ impl Store {
     /// Uncertain completion fences new pins and writes until exclusive reopen.
     pub fn persist(&self, write: sc::Write) -> Result<sc::Receipt> {
         let ticket = write.ticket();
+        let is_new_reservation = matches!(
+            write,
+            sc::Write::Reserve(_) | sc::Write::ReserveExtension(_)
+        );
         let commit = || {
             let mut db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
-            let wal_len = self.wal_len();
-            if self.gate.has_wal_pressure() || wal_len >= self.wal_ceiling_bytes {
+            if self.gate.has_wal_pressure() || self.wal_len() >= self.wal_ceiling_bytes {
                 self.maintain_wal(&db);
-                if self.wal_len() >= self.wal_ceiling_bytes {
+                if is_new_reservation && self.wal_len() >= self.wal_ceiling_bytes {
                     return Err(sc::Fault::Busy.into());
                 }
             }
@@ -284,6 +284,19 @@ impl Store {
         })
     }
 
+    /// Non-blocking check before reserving a new write: attempts WAL truncation if readers are
+    /// idle and reports whether the WAL is still at or above the hard write ceiling.
+    pub fn wal_at_ceiling(&self) -> Result<bool> {
+        if self.wal_len() < self.wal_ceiling_bytes {
+            return Ok(false);
+        }
+        self.gate.writer(|| {
+            let db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
+            self.maintain_wal(&db);
+            Ok(self.wal_len() >= self.wal_ceiling_bytes)
+        })
+    }
+
     fn wal_len(&self) -> u64 {
         fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0)
     }
@@ -316,20 +329,10 @@ impl Store {
         }
     }
 
-    // Wait outside gate.fenced when validation needs existing readers to drain, then checkpoint
-    // under the standard gate -> writer lock order.
-    pub(crate) fn clear_wal_pressure(&self, wait_for_drain: bool) -> Result<()> {
-        if !self.gate.has_wal_pressure() {
+    // Non-blocking recovery under the standard gate -> writer lock order once readers have drained.
+    pub(crate) fn clear_wal_pressure(&self) -> Result<()> {
+        if !self.gate.has_wal_pressure() || self.gate.active_readers() > 0 {
             return Ok(());
-        }
-        if self.gate.active_readers() > 0 {
-            if !wait_for_drain {
-                return Ok(());
-            }
-            let _ = self.gate.wait_readers_zero(self.wal_drain_wait);
-            if self.gate.active_readers() > 0 {
-                return Ok(());
-            }
         }
         self.gate.writer(|| {
             let db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;

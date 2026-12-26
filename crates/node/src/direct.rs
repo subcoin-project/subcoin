@@ -236,7 +236,10 @@ impl Replay {
                 .map_err(|e| self.fence(format!("header abandon: {e:?}")))?;
             match side {
                 Ok((batch, _)) => batch,
-                Err(e @ db::StoreError::Fault(Fault::Unsupported | Fault::Unavailable)) => {
+                Err(
+                    e
+                    @ db::StoreError::Fault(Fault::Unsupported | Fault::Unavailable | Fault::Busy),
+                ) => {
                     return Ok(Admission::Refused(format!("header parent: {e}")));
                 }
                 Err(e) => return Err(self.fence(format!("header parent: {e}"))),
@@ -530,6 +533,22 @@ impl Replay {
         {
             let _ = self.direct.abandon(anchor);
             return Err(self.fence("extension-mismatch"));
+        }
+        match self.store.wal_at_ceiling() {
+            Ok(true) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(Admission::Refused(
+                    "storage busy: WAL checkpoint pending".into(),
+                ));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = self.direct.abandon(anchor);
+                return Err(self.fence(format!("wal ceiling: {e}")));
+            }
         }
         let mut reserve = self
             .direct

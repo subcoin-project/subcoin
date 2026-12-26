@@ -143,8 +143,15 @@ fn interrupted_sql_transaction_keeps_old_generation() {
 struct DummyCrypto;
 
 impl btc::Crypto for DummyCrypto {
-    fn sha256d(&self, _: &[u8]) -> btc::Hash {
-        [0; 32]
+    fn sha256d(&self, msg: &[u8]) -> btc::Hash {
+        let bytes = sc::lineage::Lineage::genesis_bytes(btc::flags::Network::Regtest);
+        if msg == &bytes[..80] {
+            btc::genesis_hash(btc::flags::Network::Regtest)
+        } else if msg == &bytes[81..] {
+            bytes[36..68].try_into().unwrap()
+        } else {
+            [0; 32]
+        }
     }
 }
 
@@ -183,9 +190,10 @@ fn open_with_pending_cancel(dir: &Path) -> (Store, State, Box<sc::Write>) {
 }
 
 #[test]
-fn persist_truncates_wal_drains_validation_pins_and_enforces_ceiling() {
+fn persist_truncates_wal_blocks_overlapping_pins_and_checks_ceiling() {
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
 
     // 1. Direct persist() with zero readers must truncate WAL to 0 bytes.
     let dir1 = path("wal-persist-idle");
@@ -199,15 +207,15 @@ fn persist_truncates_wal_drains_validation_pins_and_enforces_ceiling() {
     drop(store);
     let _ = fs::remove_dir_all(&dir1);
 
-    // 2. Under hard WAL pressure, an active reader completes Pin::check() without blocking on
-    //    the writer gate, while a second validation snapshot waits outside gate.fenced, drains
-    //    the first reader, and truncates WAL to 0 bytes before proceeding.
-    let dir2 = path("wal-persist-drain-validation");
+    // 2. Under hard WAL pressure, active readers complete Pin::check() lock-free while the writer
+    //    gate is held; new query and overlapping validation snapshots return Fault::Busy
+    //    immediately (non-blocking), and dropping the active reader lets the next snapshot
+    //    clear pressure and truncate WAL to 0 bytes.
+    let dir2 = path("wal-persist-pressure");
     let (mut store, _, cancel) = open_with_pending_cancel(&dir2);
     store.wal_soft_bytes = 1;
     store.wal_hard_bytes = 1;
     store.wal_ceiling_bytes = u64::MAX;
-    store.wal_drain_wait = Duration::from_secs(2);
     let store = Arc::new(store);
     let v1 = store.snapshot(true).unwrap();
     store.persist(*cancel).unwrap();
@@ -217,21 +225,11 @@ fn persist_truncates_wal_drains_validation_pins_and_enforces_ceiling() {
         store.snapshot(false),
         Err(StoreError::Fault(Fault::Busy))
     ));
+    assert!(matches!(
+        store.snapshot(true),
+        Err(StoreError::Fault(Fault::Busy))
+    ));
 
-    let (v2_entered_tx, v2_entered_rx) = mpsc::channel();
-    let (v2_done_tx, v2_done_rx) = mpsc::channel();
-    let s2 = Arc::clone(&store);
-    let v2_worker = thread::spawn(move || {
-        v2_entered_tx.send(()).unwrap();
-        let v2 = s2.snapshot(true).unwrap();
-        let wal_after = fs::metadata(&s2.wal_path).unwrap().len();
-        v2.check().unwrap();
-        drop(v2);
-        v2_done_tx.send(wal_after).unwrap();
-    });
-    v2_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-    // Active reader completes check() while writer gate is held (lock-free check invariant).
     let (writer_in_tx, writer_in_rx) = mpsc::channel();
     let (writer_out_tx, writer_out_rx) = mpsc::channel();
     let s_writer = Arc::clone(&store);
@@ -250,20 +248,25 @@ fn persist_truncates_wal_drains_validation_pins_and_enforces_ceiling() {
     writer_out_tx.send(()).unwrap();
     writer_holder.join().unwrap();
 
-    // Releasing v1 wakes v2, which truncates WAL to 0 and clears pressure.
     drop(v1);
-    let wal_seen_by_v2 = v2_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    v2_worker.join().unwrap();
-    assert_eq!(wal_seen_by_v2, 0);
+    let v2 = store.snapshot(true).unwrap();
     assert!(!store.gate.has_wal_pressure());
     assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
+    drop(v2);
     drop(store);
     let _ = fs::remove_dir_all(&dir2);
 
-    // 3. Hard ceiling rejects persist() with Fault::Busy before starting a transaction while a
-    //    pinned reader keeps WAL >= wal_ceiling_bytes; dropping the reader allows truncation.
+    // 3. Ceiling check reports busy while a pinned reader blocks truncation, recovers to false
+    //    (WAL truncated to 0) once released, and has_block stays non-blocking under pressure.
     let dir3 = path("wal-persist-ceiling");
-    let (mut store, _, cancel) = open_with_pending_cancel(&dir3);
+    let _ = fs::remove_dir_all(&dir3);
+    let lineage = sc::lineage::Lineage::genesis(
+        &DummyCrypto,
+        btc::flags::Network::Regtest,
+        sc::lineage::Lineage::genesis_bytes(btc::flags::Network::Regtest),
+    )
+    .unwrap();
+    let (mut store, _) = Store::create_native(&dir3, &lineage).unwrap();
     store.wal_soft_bytes = 1;
     store.wal_hard_bytes = 1;
     store.wal_ceiling_bytes = 1;
@@ -277,25 +280,15 @@ fn persist_truncates_wal_drains_validation_pins_and_enforces_ceiling() {
         )
         .unwrap();
         tx.commit().unwrap();
+        store.maintain_wal(&db);
     }
-    assert!(fs::metadata(&store.wal_path).unwrap().len() > 0);
-    assert!(matches!(
-        store.persist(*cancel),
-        Err(StoreError::Fault(Fault::Busy))
-    ));
-    // Refusal occurred before modifying state: pending row remains intact.
-    let pending: i64 = store
-        .writer
-        .lock()
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM pending", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(pending, 1);
+    assert!(store.gate.has_wal_pressure());
+    assert!(store.wal_at_ceiling().unwrap());
+    assert!(!store.has_block(lineage.tip(), 1, [9; 32]).unwrap());
     drop(pin);
-    let recovered = store.snapshot(false).unwrap();
+    assert!(!store.wal_at_ceiling().unwrap());
     assert!(!store.gate.has_wal_pressure());
     assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
-    drop(recovered);
     drop(store);
     let _ = fs::remove_dir_all(&dir3);
 }

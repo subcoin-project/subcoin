@@ -72,7 +72,7 @@ fn native_fault(error: StoreError) -> sc::Fault {
 impl Store {
     pub(crate) fn snapshot(&self, validation: bool) -> Result<Pin> {
         if self.gate.has_wal_pressure() {
-            self.clear_wal_pressure(validation)?;
+            self.clear_wal_pressure()?;
         }
         let ((db, meta, start_ms), lease) = self.gate.pin(validation, || {
             let db = schema::connect(&self.path, false, true)?;
@@ -262,18 +262,21 @@ pub struct BranchReads {
 }
 impl Store {
     pub fn has_block(&self, tip: sc::Tip, generation: u64, hash: btc::Hash) -> Result<bool> {
-        let pin = self.snapshot(true)?;
-        require(
-            pin.meta.network.is_some() && (pin.meta.tip, pin.meta.generation) == (tip, generation),
-        )?;
-        let known = pin.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=?1)",
-            [hash.as_slice()],
-            |r| r.get(0),
-        )?;
-        pin.check()?;
-        pin.release()?;
-        Ok(known)
+        self.gate.writer(|| {
+            let db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
+            let m = schema::meta(&db)?;
+            require(
+                m.network.is_some()
+                    && m.boot == self.boot
+                    && m.network == self.network
+                    && (m.tip, m.generation) == (tip, generation),
+            )?;
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=?1)",
+                [hash.as_slice()],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     pub fn with_branch<T>(

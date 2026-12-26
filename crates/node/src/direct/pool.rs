@@ -61,7 +61,7 @@ impl Validation {
                 })
                 .map_err(|e| match e {
                     db::StoreError::Fault(
-                        Fault::Unsupported | Fault::Unavailable | Fault::Expired,
+                        Fault::Unsupported | Fault::Unavailable | Fault::Expired | Fault::Busy,
                     ) => ReadErr::Local(format!("branch unavailable: {e}")),
                     _ => ReadErr::Host(format!("branch: {e}")),
                 })
@@ -85,9 +85,10 @@ pub(super) fn validate(
     let probe = sc::extension::start(crypto, parent, anchor, raw)
         .map_err(|e| ReadErr::Local(format!("admission: {e:?}")))?;
     let cid = probe.id();
-    let mut snap = store
-        .pin_extension(cid)
-        .map_err(|e| ReadErr::Host(format!("pin: {e:?}")))?;
+    let mut snap = store.pin_extension(cid).map_err(|e| match e {
+        db::StoreError::Fault(Fault::Busy) => ReadErr::Local(format!("pin busy: {e}")),
+        _ => ReadErr::Host(format!("pin: {e:?}")),
+    })?;
     let coins = snap
         .coins(cid, probe.keys())
         .map_err(|e| ReadErr::Host(format!("coins: {e:?}")))?;

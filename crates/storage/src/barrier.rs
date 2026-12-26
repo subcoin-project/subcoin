@@ -1,7 +1,6 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{Result, StoreError, sc};
 
@@ -16,8 +15,6 @@ pub(crate) struct Gate {
     query: AtomicUsize,
     validation: AtomicUsize,
     wal_pressure: AtomicBool,
-    // Leaf lock (never acquired under Lease::drop with fenced) for bounded reader draining.
-    drain: (Mutex<usize>, Condvar),
     _lock: File,
 }
 
@@ -35,25 +32,12 @@ impl Gate {
             query: AtomicUsize::new(0),
             validation: AtomicUsize::new(0),
             wal_pressure: AtomicBool::new(false),
-            drain: (Mutex::new(0), Condvar::new()),
             _lock: lock,
         }
     }
 
     pub(crate) fn active_readers(&self) -> usize {
         self.query.load(Ordering::Acquire) + self.validation.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn wait_readers_zero(&self, timeout: Duration) -> bool {
-        let guard = self.drain.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (guard, _) = self
-            .drain
-            .1
-            .wait_timeout_while(guard, timeout, |count| {
-                *count > 0 && !self.is_fenced.load(Ordering::Acquire) && !self.fenced.is_poisoned()
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard == 0
     }
 
     pub(crate) fn has_wal_pressure(&self) -> bool {
@@ -89,7 +73,6 @@ impl Gate {
         if matches!(result, Err(StoreError::Uncertain)) {
             *fenced = true;
             self.is_fenced.store(true, Ordering::Release);
-            self.drain.1.notify_all();
         }
         result
     }
@@ -126,13 +109,11 @@ impl Gate {
                 if matches!(err, StoreError::Uncertain) {
                     *fenced = true;
                     self.is_fenced.store(true, Ordering::Release);
-                    self.drain.1.notify_all();
                 }
                 return Err(err);
             }
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        *self.drain.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         let lease = Lease {
             gate: Arc::clone(self),
             validation,
@@ -144,7 +125,6 @@ impl Gate {
     pub(crate) fn fence(&self) {
         *self.fenced.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.is_fenced.store(true, Ordering::Release);
-        self.drain.1.notify_all();
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -159,16 +139,6 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let (counter, _) = self.gate.counter(self.validation);
         counter.fetch_sub(1, Ordering::Release);
-        let mut active = self
-            .gate
-            .drain
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *active = active.saturating_sub(1);
-        if *active == 0 {
-            self.gate.drain.1.notify_all();
-        }
     }
 }
 
