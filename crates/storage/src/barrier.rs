@@ -11,6 +11,8 @@ const MAX_VALIDATION: usize = 2;
 #[derive(Debug)]
 pub(crate) struct Gate {
     fenced: Mutex<bool>,
+    // Lock-free mirror of `fenced` so active readers can check fencing without blocking on writers.
+    is_fenced: AtomicBool,
     query: AtomicUsize,
     validation: AtomicUsize,
     wal_pressure: AtomicBool,
@@ -29,6 +31,7 @@ impl Gate {
     pub(crate) fn new(lock: File) -> Self {
         Self {
             fenced: Mutex::new(false),
+            is_fenced: AtomicBool::new(false),
             query: AtomicUsize::new(0),
             validation: AtomicUsize::new(0),
             wal_pressure: AtomicBool::new(false),
@@ -46,7 +49,9 @@ impl Gate {
         let (guard, _) = self
             .drain
             .1
-            .wait_timeout_while(guard, timeout, |count| *count > 0)
+            .wait_timeout_while(guard, timeout, |count| {
+                *count > 0 && !self.is_fenced.load(Ordering::Acquire) && !self.fenced.is_poisoned()
+            })
             .unwrap_or_else(PoisonError::into_inner);
         *guard == 0
     }
@@ -83,6 +88,8 @@ impl Gate {
         let result = f();
         if matches!(result, Err(StoreError::Uncertain)) {
             *fenced = true;
+            self.is_fenced.store(true, Ordering::Release);
+            self.drain.1.notify_all();
         }
         result
     }
@@ -104,8 +111,8 @@ impl Gate {
         f: impl FnOnce() -> Result<T>,
     ) -> Result<(T, Lease)> {
         let mut fenced = self.lock_active()?;
-        // Pause new query snapshots while WAL backpressure waits for active readers to drain.
-        if !validation && self.wal_pressure.load(Ordering::Acquire) {
+        // Under WAL pressure, pause all query pins and prevent overlapping validation pins.
+        if self.wal_pressure.load(Ordering::Acquire) && (!validation || self.active_readers() > 0) {
             return Err(sc::Fault::Busy.into());
         }
         let (counter, limit) = self.counter(validation);
@@ -118,6 +125,8 @@ impl Gate {
             Err(err) => {
                 if matches!(err, StoreError::Uncertain) {
                     *fenced = true;
+                    self.is_fenced.store(true, Ordering::Release);
+                    self.drain.1.notify_all();
                 }
                 return Err(err);
             }
@@ -134,10 +143,15 @@ impl Gate {
 
     pub(crate) fn fence(&self) {
         *self.fenced.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.is_fenced.store(true, Ordering::Release);
+        self.drain.1.notify_all();
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        self.lock_active().map(|_| ())
+        if self.is_fenced.load(Ordering::Acquire) || self.fenced.is_poisoned() {
+            return Err(sc::Fault::Fenced.into());
+        }
+        Ok(())
     }
 }
 
@@ -299,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn wal_pressure_blocks_new_queries_only() {
+    fn wal_pressure_blocks_queries_and_overlapping_validation() {
         let g = gate();
         g.set_wal_pressure(true);
         assert!(g.has_wal_pressure());
@@ -309,6 +323,10 @@ mod tests {
         ));
         let (_, v) = g.pin(true, || Ok(())).unwrap();
         assert_eq!(g.active_readers(), 1);
+        assert!(matches!(
+            g.pin(true, || Ok(())),
+            Err(StoreError::Fault(sc::Fault::Busy))
+        ));
         drop(v);
         assert_eq!(g.active_readers(), 0);
         g.set_wal_pressure(false);

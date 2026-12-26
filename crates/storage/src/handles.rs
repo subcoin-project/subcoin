@@ -20,7 +20,7 @@ pub(crate) struct Pin {
 }
 
 impl Pin {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         self.gate.check()?;
         if self.clock.elapsed().as_millis() >= u128::from(self.start_ms) + 5000 {
             return Err(sc::Fault::Expired.into());
@@ -72,7 +72,7 @@ fn native_fault(error: StoreError) -> sc::Fault {
 impl Store {
     pub(crate) fn snapshot(&self, validation: bool) -> Result<Pin> {
         if self.gate.has_wal_pressure() {
-            self.clear_wal_pressure()?;
+            self.clear_wal_pressure(validation)?;
         }
         let ((db, meta, start_ms), lease) = self.gate.pin(validation, || {
             let db = schema::connect(&self.path, false, true)?;

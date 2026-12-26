@@ -183,7 +183,7 @@ fn open_with_pending_cancel(dir: &Path) -> (Store, State, Box<sc::Write>) {
 }
 
 #[test]
-fn persist_truncates_wal_drains_validation_pins_and_breaks_reader_starvation() {
+fn persist_truncates_wal_drains_validation_pins_and_enforces_ceiling() {
     use std::sync::mpsc;
     use std::thread;
 
@@ -192,64 +192,105 @@ fn persist_truncates_wal_drains_validation_pins_and_breaks_reader_starvation() {
     let (mut store, _, cancel) = open_with_pending_cancel(&dir1);
     store.wal_soft_bytes = 1;
     store.wal_hard_bytes = 1;
+    store.wal_ceiling_bytes = u64::MAX;
     store.persist(*cancel).unwrap();
     assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
     assert!(!store.gate.has_wal_pressure());
     drop(store);
     let _ = fs::remove_dir_all(&dir1);
 
-    // 2. Hard WAL pressure during persist() holds gate.fenced while an active validation pin
-    //    drains, preventing a second validation pin from overlapping, then truncates to 0 bytes.
+    // 2. Under hard WAL pressure, an active reader completes Pin::check() without blocking on
+    //    the writer gate, while a second validation snapshot waits outside gate.fenced, drains
+    //    the first reader, and truncates WAL to 0 bytes before proceeding.
     let dir2 = path("wal-persist-drain-validation");
     let (mut store, _, cancel) = open_with_pending_cancel(&dir2);
     store.wal_soft_bytes = 1;
     store.wal_hard_bytes = 1;
+    store.wal_ceiling_bytes = u64::MAX;
     store.wal_drain_wait = Duration::from_secs(2);
     let store = Arc::new(store);
     let v1 = store.snapshot(true).unwrap();
-    let (release_tx, release_rx) = mpsc::channel();
-    let holder = thread::spawn(move || {
-        release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        thread::sleep(Duration::from_millis(40));
-        drop(v1);
-    });
-    let s2 = Arc::clone(&store);
-    let (v2_tx, v2_rx) = mpsc::channel();
-    let overlapper = thread::spawn(move || {
-        // Wait briefly so persist() enters gate.fenced first, then attempt a second validation pin.
-        thread::sleep(Duration::from_millis(15));
-        let v2 = s2.snapshot(true).unwrap();
-        v2_tx
-            .send(fs::metadata(&s2.wal_path).unwrap().len())
-            .unwrap();
-        drop(v2);
-    });
-    release_tx.send(()).unwrap();
     store.persist(*cancel).unwrap();
-    holder.join().unwrap();
-    let wal_seen_by_v2 = v2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    overlapper.join().unwrap();
-    assert_eq!(wal_seen_by_v2, 0);
-    assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
-    assert!(!store.gate.has_wal_pressure());
-    drop(store);
-    let _ = fs::remove_dir_all(&dir2);
-
-    // 3. A reader that outlives wal_drain_wait triggers query backpressure without deadlocking,
-    //    and dropping it lets the very next query clear pressure and truncate WAL to 0 bytes.
-    let dir3 = path("wal-persist-timeout");
-    let (mut store, _, cancel) = open_with_pending_cancel(&dir3);
-    store.wal_soft_bytes = 1;
-    store.wal_hard_bytes = 1;
-    store.wal_drain_wait = Duration::from_millis(20);
-    let pin = store.snapshot(false).unwrap();
-    store.persist(*cancel).unwrap();
-    assert!(fs::metadata(&store.wal_path).unwrap().len() > 0);
     assert!(store.gate.has_wal_pressure());
+    assert!(fs::metadata(&store.wal_path).unwrap().len() > 0);
     assert!(matches!(
         store.snapshot(false),
         Err(StoreError::Fault(Fault::Busy))
     ));
+
+    let (v2_entered_tx, v2_entered_rx) = mpsc::channel();
+    let (v2_done_tx, v2_done_rx) = mpsc::channel();
+    let s2 = Arc::clone(&store);
+    let v2_worker = thread::spawn(move || {
+        v2_entered_tx.send(()).unwrap();
+        let v2 = s2.snapshot(true).unwrap();
+        let wal_after = fs::metadata(&s2.wal_path).unwrap().len();
+        v2.check().unwrap();
+        drop(v2);
+        v2_done_tx.send(wal_after).unwrap();
+    });
+    v2_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Active reader completes check() while writer gate is held (lock-free check invariant).
+    let (writer_in_tx, writer_in_rx) = mpsc::channel();
+    let (writer_out_tx, writer_out_rx) = mpsc::channel();
+    let s_writer = Arc::clone(&store);
+    let writer_holder = thread::spawn(move || {
+        s_writer
+            .gate
+            .writer(|| {
+                writer_in_tx.send(()).unwrap();
+                writer_out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    writer_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    v1.check().unwrap();
+    writer_out_tx.send(()).unwrap();
+    writer_holder.join().unwrap();
+
+    // Releasing v1 wakes v2, which truncates WAL to 0 and clears pressure.
+    drop(v1);
+    let wal_seen_by_v2 = v2_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    v2_worker.join().unwrap();
+    assert_eq!(wal_seen_by_v2, 0);
+    assert!(!store.gate.has_wal_pressure());
+    assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir2);
+
+    // 3. Hard ceiling rejects persist() with Fault::Busy before starting a transaction while a
+    //    pinned reader keeps WAL >= wal_ceiling_bytes; dropping the reader allows truncation.
+    let dir3 = path("wal-persist-ceiling");
+    let (mut store, _, cancel) = open_with_pending_cancel(&dir3);
+    store.wal_soft_bytes = 1;
+    store.wal_hard_bytes = 1;
+    store.wal_ceiling_bytes = 1;
+    let pin = store.snapshot(false).unwrap();
+    {
+        let mut db = store.writer.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO outcomes(seq, result) VALUES (X'0000000000000009', zeroblob(194))",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(fs::metadata(&store.wal_path).unwrap().len() > 0);
+    assert!(matches!(
+        store.persist(*cancel),
+        Err(StoreError::Fault(Fault::Busy))
+    ));
+    // Refusal occurred before modifying state: pending row remains intact.
+    let pending: i64 = store
+        .writer
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM pending", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pending, 1);
     drop(pin);
     let recovered = store.snapshot(false).unwrap();
     assert!(!store.gate.has_wal_pressure());
