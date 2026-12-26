@@ -500,6 +500,15 @@ fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
     ));
     let _ = fs::remove_dir_all(&dir_crash);
 
+    // Preflight reader contention returns Busy without fencing; dropping the pin allows flush.
+    let active_pin = store.pin_native().unwrap();
+    assert!(matches!(
+        store.flush_coins(),
+        Err(StoreError::Fault(Fault::Busy))
+    ));
+    store.gate.check().unwrap();
+    drop(active_pin);
+
     // Flushing coins writes sorted rows into SQLite, sets coins_synced=1, clears RAM cache,
     // and produces a byte-identical SQLite checkpoint.
     store.flush_coins().unwrap();
@@ -522,4 +531,75 @@ fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
 
     drop(store);
     let _ = fs::remove_dir_all(&dir);
+
+    // A WAL checkpoint failure mid-flush fences the store and leaves coins_synced=0.
+    let dir_ckpt_fail = path("buffered-wal-ckpt-fail");
+    let _ = fs::remove_dir_all(&dir_ckpt_fail);
+    let (mut fail_store, _) = Store::create_native_buffered(&dir_ckpt_fail, &genesis).unwrap();
+    fail_store.wal_soft_bytes = 1;
+    {
+        let db = fail_store.writer.lock().unwrap();
+        db.execute(
+            "INSERT INTO outcomes (seq, result) VALUES (?1, ?2)",
+            params![
+                1u64.to_be_bytes().as_slice(),
+                codec::outcome(&out).as_slice()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE meta SET seq = ?1, generation = ?2, tip = ?3 WHERE id = 1",
+            params![
+                1u64.to_be_bytes().as_slice(),
+                2u64.to_be_bytes().as_slice(),
+                codec::tip(&tip1).as_slice()
+            ],
+        )
+        .unwrap();
+    }
+    {
+        let mut cache = fail_store.coin_cache.as_ref().unwrap().write().unwrap();
+        let prep = cache
+            .prepare_changes(&[
+                btc::Change {
+                    key: k_lo,
+                    before: None,
+                    after: Some(c_lo),
+                },
+                btc::Change {
+                    key: k_hi,
+                    before: None,
+                    after: Some(c_hi),
+                },
+            ])
+            .unwrap();
+        cache.apply_prepared(prep, 2);
+    }
+    // Hold an external SQLite read transaction to force PRAGMA wal_checkpoint(TRUNCATE) busy.
+    let blocker = schema::connect(&fail_store.path, false, true).unwrap();
+    blocker
+        .execute_batch("BEGIN; SELECT count(*) FROM meta;")
+        .unwrap();
+    assert!(matches!(
+        fail_store.flush_coins(),
+        Err(StoreError::Uncertain)
+    ));
+    assert!(matches!(
+        fail_store.gate.check(),
+        Err(StoreError::Fault(Fault::Fenced))
+    ));
+    drop(blocker);
+    drop(fail_store);
+    assert!(matches!(
+        Store::reopen_native(
+            &dir_ckpt_fail,
+            &genesis,
+            &DummyCrypto,
+            1,
+            |_, _| Err(StoreError::Fault(Fault::Unavailable)),
+            |_, _, _, _| Err(StoreError::Fault(Fault::Corrupt)),
+        ),
+        Err(StoreError::Fault(Fault::Corrupt))
+    ));
+    let _ = fs::remove_dir_all(&dir_ckpt_fail);
 }

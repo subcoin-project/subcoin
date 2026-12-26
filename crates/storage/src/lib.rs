@@ -321,12 +321,14 @@ impl Store {
     }
 
     /// Flushes buffered in-memory UTXOs into SQLite `coins` in canonical primary-key order and
-    /// durably sets `meta.coins_synced = 1`. Fences the store on error so partial flushes fail closed.
+    /// durably sets `meta.coins_synced = 1`. Preflight contention (`Fault::Busy`) leaves the
+    /// buffer intact; errors once draining begins fence the store so partial flushes fail closed.
     pub fn flush_coins(&mut self) -> Result<()> {
         let Some(cache_arc) = self.coin_cache.as_ref() else {
             return self.gate.check();
         };
         let cache_arc = Arc::clone(cache_arc);
+        let mut started = false;
         let result = self.gate.pruning(|| {
             const BATCH_ROWS: usize = 65_536;
             let mut db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
@@ -348,13 +350,17 @@ impl Store {
             let mut written: u64 = 0;
 
             for shard in 0..cache::SHARDS {
-                let mut entries: Vec<([u8; 36], Vec<u8>)> =
-                    cache.take_shard(shard).into_iter().collect();
-                if entries.is_empty() {
+                if cache.shard(shard).is_empty() {
                     continue;
                 }
+                started = true;
+                let mut entries: Vec<([u8; 36], Vec<u8>)> =
+                    cache.take_shard(shard).into_iter().collect();
                 entries.sort_unstable_by_key(|a| a.0);
                 for chunk in entries.chunks(BATCH_ROWS) {
+                    if self.wal_len() >= self.wal_soft_bytes {
+                        self.truncate_wal_strict(&db)?;
+                    }
                     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     {
                         let mut ins = tx.prepare_cached(
@@ -371,11 +377,14 @@ impl Store {
                     written = written
                         .checked_add(chunk.len() as u64)
                         .ok_or(sc::Fault::Overflow)?;
-                    self.maintain_wal(&db);
+                    if self.wal_len() >= self.wal_soft_bytes {
+                        self.truncate_wal_strict(&db)?;
+                    }
                 }
             }
             require(written == expected && cache.len() == 0)?;
 
+            started = true;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let post = schema::meta(&tx)?;
             require(
@@ -387,8 +396,7 @@ impl Store {
             )?;
             require(tx.execute("UPDATE meta SET coins_synced = 1 WHERE id = 1", [])? == 1)?;
             tx.commit().map_err(|_| StoreError::Uncertain)?;
-            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-            self.gate.set_wal_pressure(false);
+            self.truncate_wal_strict(&db)?;
             Ok(())
         });
         match result {
@@ -397,10 +405,25 @@ impl Store {
                 Ok(())
             }
             Err(err) => {
-                self.gate.fence();
+                if started || matches!(err, StoreError::Uncertain) {
+                    self.gate.fence();
+                }
                 Err(err)
             }
         }
+    }
+
+    fn truncate_wal_strict(&self, db: &Connection) -> Result<()> {
+        let (busy, log, ckpt): (i64, i64, i64) = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|_| StoreError::Uncertain)?;
+        if busy != 0 || log < 0 || ckpt != log || self.wal_len() >= self.wal_ceiling_bytes {
+            return Err(StoreError::Uncertain);
+        }
+        self.gate.set_wal_pressure(false);
+        Ok(())
     }
 
     /// Check reader exclusion before reserving. Persist checks it again.
