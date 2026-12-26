@@ -7,8 +7,6 @@ use std::{
     fs::{self, File},
     io::{BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
-    thread,
 };
 const NETWORK: btc::flags::Network = btc::flags::Network::Mainnet;
 const NOW: u64 = 1_780_000_000;
@@ -114,7 +112,7 @@ fn event(
 }
 
 /// Consume a length-prefixed stream starting at genesis, also on restart.
-pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read + Send) -> Result<()> {
+pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> Result<()> {
     let index = Index::load(manifest)?;
     let last = index.last();
     let id = hex(&index.digest());
@@ -156,73 +154,43 @@ pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read + Se
     };
     let mut tip = position(&r, &index, cursor)?;
     writeln!(log, "open\t{}", describe(tip)).map_err(|e| e.to_string())?;
-    let start_next = cursor + 1;
-    // Prefetch and hash-verify framed blocks on a scoped thread while SQLite commits overlap.
-    thread::scope(|scope| -> Result<()> {
-        let (tx, rx) = mpsc::sync_channel::<Result<Option<Vec<u8>>>>(8);
-        let index_ref = &index;
-        scope.spawn(move || {
-            for h in start_next..=last {
-                let block = index_ref.read(h, &mut src).map(Some);
-                let is_err = block.is_err();
-                if tx.send(block).is_err() || is_err {
-                    return;
-                }
+    loop {
+        if cursor == last || cursor.is_multiple_of(16) {
+            while let Some(o) = r.prune()? {
+                event(
+                    &mut log,
+                    sc::Kind::Prune,
+                    tip,
+                    position(&r, &index, cursor)?,
+                    o,
+                )?;
             }
-            let eof = match src.read(&mut [0u8]) {
-                Ok(0) => Ok(None),
-                Ok(_) => Err("trailing archive bytes".into()),
-                Err(e) => Err(e.to_string().into()),
-            };
-            let _ = tx.send(eof);
-        });
-        loop {
-            if cursor == last || cursor.is_multiple_of(16) {
-                while let Some(o) = r.prune()? {
-                    event(
-                        &mut log,
-                        sc::Kind::Prune,
-                        tip,
-                        position(&r, &index, cursor)?,
-                        o,
-                    )?;
-                }
-            }
-            if cursor == last {
-                match rx.recv() {
-                    Ok(Ok(None)) => break,
-                    Ok(Err(e)) => return Err(e),
-                    Ok(Ok(Some(_))) => return Err("unexpected extra archive block".into()),
-                    Err(_) => return Err("archive reader terminated early".into()),
-                }
-            }
-            if cuts::checkpoint(cursor, last) {
-                let path = checkpoints.join(format!("coins-{cursor}.bin"));
-                let pending = checkpoints.join("next");
-                checkpoint(&mut r, &pending)?;
-                // A consumer can read the completed file while the next block is validating.
-                fs::rename(pending, path).map_err(|e| e.to_string())?;
-                File::open(&checkpoints)
-                    .and_then(|d| d.sync_all())
-                    .map_err(|e| e.to_string())?;
-            }
-            cursor += 1;
-            let raw = match rx.recv() {
-                Ok(Ok(Some(raw))) => raw,
-                Ok(Err(e)) => return Err(e),
-                Ok(Ok(None)) | Err(_) => {
-                    return Err(format!("block {cursor}: unexpected EOF").into());
-                }
-            };
-            let outcome = r
-                .connect(raw, NOW)
-                .map_err(|e| format!("block {cursor}: {e}"))?;
-            let next = position(&r, &index, cursor)?;
-            event(&mut log, sc::Kind::Apply, tip, next, outcome)?;
-            tip = next;
         }
-        Ok(())
-    })?;
+        if cursor == last {
+            break;
+        }
+        if cuts::checkpoint(cursor, last) {
+            let path = checkpoints.join(format!("coins-{cursor}.bin"));
+            let pending = checkpoints.join("next");
+            checkpoint(&mut r, &pending)?;
+            // A consumer can read the completed file while the next block is validating.
+            fs::rename(pending, path).map_err(|e| e.to_string())?;
+            File::open(&checkpoints)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        cursor += 1;
+        let raw = index.read(cursor, &mut src)?;
+        let outcome = r
+            .connect(raw, NOW)
+            .map_err(|e| format!("block {cursor}: {e}"))?;
+        let next = position(&r, &index, cursor)?;
+        event(&mut log, sc::Kind::Apply, tip, next, outcome)?;
+        tip = next;
+    }
+    if src.read(&mut [0u8]).map_err(|e| e.to_string())? != 0 {
+        return Err("trailing archive bytes".into());
+    }
     let count = checkpoint(&mut r, &coins)?;
     drop(r);
     parent(trace)?.sync_all().map_err(|e| e.to_string())?;

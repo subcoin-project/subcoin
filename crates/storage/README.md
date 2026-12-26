@@ -1,6 +1,6 @@
 # subcoin-storage
 
-Single-process SQLite v4 WAL persistence backend owning one private chainstate directory per `Store` instance.
+Single-process SQLite v5 WAL persistence backend owning one private chainstate directory per `Store` instance (older v4 databases are rejected on open rather than migrated).
 
 ## Scope
 - **Owns:** exclusive `owner.lock`, SQLite v5 schema (`active`, `blocks`, `coins` `WITHOUT ROWID`, `meta`, `outcomes`, `pending`, `staging`), atomic execution of authorized `subcoin_chainstate::Write` permits, crash recovery (`reopen_native`, `resume_stream`), pooled lease-bounded read-only WAL snapshots (`Gate`, `5,000 ms` deadline), and canonical `subcoin/coins/1` checkpoint export (`write_checkpoint`).

@@ -16,7 +16,7 @@ pub(crate) struct Pin {
     db: Option<Connection>,
     readers: Weak<Mutex<Vec<Connection>>>,
     gate: Arc<Gate>,
-    // The lease must outlive the SQLite connection, including on cancellation.
+    // The lease must outlive the read transaction/read-mark and any unpooled connection cleanup.
     _lease: Lease,
     meta: Meta,
     clock: Instant,

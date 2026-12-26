@@ -336,3 +336,31 @@ fn pooled_readers_reuse_connections_without_blocking_wal_truncation_and_coins_is
     let _ = Store::open(&dir).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reader_pool_enforces_cap_and_open_rejects_v4_schema() {
+    let dir = path("reader-pool-cap");
+    let _ = fs::remove_dir_all(&dir);
+    let (store, _, _) = Store::create(&dir).unwrap();
+    let pins: Vec<_> = (0..=MAX_POOLED_READERS)
+        .map(|_| store.snapshot(false).unwrap())
+        .collect();
+    drop(pins);
+    assert_eq!(store.readers.lock().unwrap().len(), MAX_POOLED_READERS);
+
+    // Mutate coins back to v4 rowid layout and verify Store::open fails closed without migrating.
+    {
+        let db = store.writer.lock().unwrap();
+        db.execute_batch(
+            "DROP TABLE coins;
+             CREATE TABLE coins (namespace BLOB NOT NULL CHECK (length(namespace) = 8), k BLOB NOT NULL CHECK (length(k) = 36), v BLOB NOT NULL CHECK (length(v) BETWEEN 14 AND 10015), PRIMARY KEY (namespace, k)) STRICT;",
+        )
+        .unwrap();
+    }
+    drop(store);
+    assert!(matches!(
+        Store::open(&dir),
+        Err(StoreError::Fault(Fault::Corrupt))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
