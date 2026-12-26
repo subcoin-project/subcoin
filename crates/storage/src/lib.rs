@@ -4,25 +4,27 @@
 mod append;
 mod apply;
 mod barrier;
+mod checkpoint;
 mod codec;
 mod commit;
 mod fork;
 mod handles;
 mod history;
+mod native_publish;
+mod native_stage;
 mod prune;
 mod read;
 mod rebuild;
 mod recover;
 mod rehydrate;
 mod restore;
-pub use history::{HistoricalReads, Recovered};
-mod native_publish;
-mod native_stage;
 mod schema;
 mod stream;
+mod utxo;
 
 use barrier::Gate;
 pub use handles::{BranchReads, NativePin, SnapshotHandle, ValidationHandle};
+pub use history::{HistoricalReads, Recovered};
 use rusqlite::{Connection, TransactionBehavior};
 use std::{
     fs::{self, File},
@@ -259,6 +261,3 @@ impl Store {
 
 #[cfg(test)]
 mod tests;
-mod utxo;
-
-mod checkpoint;

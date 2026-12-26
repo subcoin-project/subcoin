@@ -1,10 +1,11 @@
 //! Pure Bitcoin P2P v1 outbound `version`/`verack` handshake state machine.
 //! Operates on parsed messages/headers only; owns handshake phase and deadlines.
 
+pub use crate::options::{NODE_WITNESS, SENDHEADERS_VERSION};
+
 pub const PROTO_VERSION: i32 = 70016;
 pub const MIN_PEER_PROTO_VERSION: i32 = 31800;
 pub const BIP31_MIN_VERSION: u32 = 60001;
-pub use crate::options::{NODE_WITNESS, SENDHEADERS_VERSION};
 pub const MAX_PROTOCOL_MESSAGE_LENGTH: u32 = 4_000_000;
 pub const MAX_USER_AGENT_LEN: usize = 256;
 pub const MAX_SESSIONS: u8 = 8;

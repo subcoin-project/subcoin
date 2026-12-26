@@ -1,4 +1,5 @@
 use super::*;
+use crate::Activation;
 use alloc::vec;
 use core::cell::Cell;
 use subcoin_consensus::Change;

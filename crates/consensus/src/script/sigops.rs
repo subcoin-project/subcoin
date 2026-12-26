@@ -1,8 +1,12 @@
+#[path = "sigscan.rs"]
+mod sigscan;
+
 use super::push::get_op;
 
 pub use crate::cost::{
     CostError as SigOpError, MAX_BLOCK_SIGOPS_COST, MAX_PUBKEYS_PER_MULTISIG, WITNESS_SCALE_FACTOR,
 };
+pub use sigscan::scan_sigops as script_sigops;
 
 const OP_PUSHDATA4: u8 = 0x4e;
 #[cfg(test)]
@@ -89,10 +93,6 @@ impl SigOpCost {
         Ok(())
     }
 }
-
-#[path = "sigscan.rs"]
-mod sigscan;
-pub use sigscan::scan_sigops as script_sigops;
 
 fn last_push_only_data(script: &[u8]) -> Option<&[u8]> {
     let mut offset = 0usize;

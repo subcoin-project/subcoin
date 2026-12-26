@@ -1,5 +1,6 @@
 use super::*;
 use std::path::PathBuf;
+use subcoin_chainstate::{Answer, Fault, QueryPlan, Request, SnapshotReply, Tip};
 use subcoin_storage::{Store, StoreError};
 
 fn ensure(ok: bool, msg: &str) -> Res<()> {

@@ -15,6 +15,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::inbound::Reservation;
 use crate::message::{decode_ping, decode_pong, decode_verack, decode_version};
+pub use crate::options::{MSG_BLOCK, MSG_WITNESS_BLOCK};
+use crate::options::{
+    SendHeadersDecision, WitnessRequestDecision, announce_headers, witness_request,
+};
 use crate::reservation;
 pub use crate::retained::ReleaseOutcome;
 use crate::retained::{MAX_CONSUMERS_PER_BODY, Token, TransferError, Transfers};
@@ -46,10 +50,6 @@ pub const BLOCK_TIMEOUT_SECS: u64 = 120;
 pub const PONG_TIMEOUT_SECS: u64 = 60;
 pub const RECONNECT_BACKOFF_SECS: [u64; 7] = [1, 2, 4, 8, 16, 32, 60];
 
-pub use crate::options::{MSG_BLOCK, MSG_WITNESS_BLOCK};
-use crate::options::{
-    SendHeadersDecision, WitnessRequestDecision, announce_headers, witness_request,
-};
 pub const GETHEADERS_VERSION: u32 = PROTO_VERSION as u32;
 
 pub type BlockHash = [u8; 32];

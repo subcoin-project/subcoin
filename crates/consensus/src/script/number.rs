@@ -1,6 +1,9 @@
 use core::error::Error;
 use core::fmt;
 
+pub use crate::decode_num::DecodeError as ScriptNumError;
+pub use crate::truth::{cast_to_bool, is_minimal};
+
 /// Default maximum encoded byte length for Script numeric operands (Core `nDefaultMaxNumSize`).
 pub const DEFAULT_MAX_NUM_SIZE: usize = 4;
 
@@ -15,8 +18,6 @@ pub const BOOL_FALSE: &[u8] = &[];
 
 /// Canonical Script boolean `true` encoding (`0x01`).
 pub const BOOL_TRUE: &[u8] = &[0x01];
-
-pub use crate::decode_num::DecodeError as ScriptNumError;
 
 impl fmt::Display for ScriptNumError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,8 +64,6 @@ impl AsRef<[u8]> for ScriptNumBytes {
 pub const fn bool_bytes(value: bool) -> &'static [u8] {
     if value { BOOL_TRUE } else { BOOL_FALSE }
 }
-
-pub use crate::truth::{cast_to_bool, is_minimal};
 
 /// Signed 64-bit integer with Bitcoin Core `CScriptNum` sign-magnitude encoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1,5 +1,5 @@
 //! Synchronous PE-11 reads for the isolated outbound regtest qualification session.
-use super::*;
+use super::{Fault, Replay, Result, btc, db, sc};
 use btc::flags::Network;
 use sc::{peer_read::Request, retention::RETAIN};
 

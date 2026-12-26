@@ -1,15 +1,16 @@
+#[path = "merkle_plan.rs"]
+mod merkle_plan;
+
 use alloc::vec::Vec;
 
 use crate::wiretx::Tx;
 use crate::{Crypto, Error, Hash};
-
-const MERKLE_ROOT_OFFSET: usize = 36;
-const MERKLE_ROOT_END: usize = 68;
-#[path = "merkle_plan.rs"]
-mod merkle_plan;
 use merkle_plan::{
     MIN_WITNESS_COMMITMENT_LEN as MIN_COMMITMENT_LEN, WITNESS_COMMITMENT_PREFIX_LEN,
 };
+
+const MERKLE_ROOT_OFFSET: usize = 36;
+const MERKLE_ROOT_END: usize = 68;
 #[cfg(test)]
 const WITNESS_PREFIX: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
 

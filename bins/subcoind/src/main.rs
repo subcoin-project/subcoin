@@ -12,8 +12,13 @@ use std::{
     net::TcpListener,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use subcoin_node::{Result, direct::Replay};
+use subcoin_node::{
+    Result,
+    direct::{Answer, Query, ReadFailure, Replay},
+};
 use subcoin_rpc::codec::{self, Found, Method, PinContext, PostPin, PrePinError, Reply, RpcRead};
+
+type ReadResult = std::result::Result<(Answer, [u8; 32]), ReadFailure>;
 
 fn now() -> Result<u64> {
     SystemTime::now()
@@ -21,9 +26,6 @@ fn now() -> Result<u64> {
         .map(|t| t.as_secs())
         .map_err(|e| e.to_string())
 }
-
-use subcoin_node::direct::{Answer, Query, ReadFailure};
-type ReadResult = std::result::Result<(Answer, [u8; 32]), ReadFailure>;
 
 fn query(req: RpcRead) -> Query {
     match req.method {

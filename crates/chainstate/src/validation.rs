@@ -8,12 +8,11 @@ use subcoin_consensus::{
 };
 
 use crate::branch::Route;
+use crate::completion::{Binding, DoneAction, DoneGuard, Phase, SlotState, ViewKey, guard_done};
 use crate::{Block, Fault, Step, overlay, rebuild};
 
 const MAX_JOBS: usize = 2;
 const MAX_BLOCK_BYTES: usize = 4096;
-
-use crate::completion::{Binding, DoneAction, DoneGuard, Phase, SlotState, ViewKey, guard_done};
 
 // Destructure exhaustively so a new ruleset or identity field must be bound here.
 impl From<ViewId> for ViewKey {

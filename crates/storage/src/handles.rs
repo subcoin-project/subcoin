@@ -4,6 +4,7 @@ use crate::{
     btc, read, require, sc, schema, utxo,
 };
 use rusqlite::Connection;
+use sc::extension::{RequestId, Step};
 use std::{sync::Arc, time::Instant};
 
 mod body;
@@ -249,8 +250,6 @@ impl ValidationHandle {
         Ok(reply)
     }
 }
-
-use sc::extension::{RequestId, Step};
 
 /// Coins and ancestor times for one block share a single WAL snapshot.
 pub struct BranchReads {

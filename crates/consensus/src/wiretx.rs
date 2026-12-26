@@ -1,7 +1,12 @@
 // Native block wire model. Borrow immutable input until the decision finishes.
 // Owned by crate::wiretx. txid, hashes and outpoints use raw serialized order.
-use crate::{Hash, OutPoint};
+#[path = "codec/tx_frame.rs"]
+mod tx_frame;
+
+use crate::compact::{self, CompactSizeError};
+use crate::{Crypto, Error, Hash, OutPoint};
 use alloc::vec::Vec;
+use tx_frame::{EXTENDED_BODY_START, MAX_WIRE_BYTES, TxFrameError, TxFrameKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxIn<'a> {
     pub prev: OutPoint,
@@ -25,13 +30,6 @@ pub struct Tx<'a> {
     pub stripped: usize,
     pub total: usize,
 }
-
-#[path = "codec/tx_frame.rs"]
-mod tx_frame;
-
-use crate::compact::{self, CompactSizeError};
-use crate::{Crypto, Error};
-use tx_frame::{EXTENDED_BODY_START, MAX_WIRE_BYTES, TxFrameError, TxFrameKind};
 
 const MIN_IN_BYTES: usize = 41;
 const MIN_OUT_BYTES: usize = 9;

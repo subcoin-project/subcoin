@@ -77,11 +77,25 @@ pub mod overlay;
 mod script;
 #[cfg(not(subcoin_leaf))]
 mod types_block;
+
 #[cfg(not(subcoin_leaf))]
 pub use context::Context;
 #[cfg(not(subcoin_leaf))]
-pub use decision::*;
+pub use decision::{
+    Decision, Input, Need, Pending, ReadReply, RulesId, Validated, View, ViewId, ancestry, begin,
+    bip30, buried, checker, compact, control, deployment, der, difficulty, ecdsa_args, encoding,
+    engine, eval, flags, fragment, legacy, locks, math, median, merkle, money, native, number,
+    operand, precheck, push, readset, resume, sanity, signature, sigops, spend, spend_step, stack,
+    tapsighash, target, timelock, timestamp, truth, v0_bytes, wiretx, witness,
+};
+#[cfg(not(subcoin_leaf))]
+pub(crate) use decision::{
+    advance, arithmetic, cost, decode_num, drive, encode_num, fetch, initial, limits, result_stack,
+    stack_index, step,
+};
 #[cfg(not(subcoin_leaf))]
 use header::Header;
 #[cfg(not(subcoin_leaf))]
-pub use types_block::*;
+pub use types_block::{Change, Coin, Crypto, Error, Hash, OutPoint};
+#[cfg(not(subcoin_leaf))]
+pub(crate) use types_block::{MAX_MONEY, OP_TRUE};

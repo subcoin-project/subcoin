@@ -1,5 +1,8 @@
 //! Receive getdata on one configured outbound regtest connection.
-use super::*;
+use super::{
+    AtomicBool, Duration, ErrorKind, Failure, Instant, Job, Ordering, Owner, Result, SocketAddr,
+    SyncSender, now, thread,
+};
 use std::{
     io::{Read, Write},
     net::TcpStream,

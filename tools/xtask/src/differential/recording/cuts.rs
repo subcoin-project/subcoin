@@ -1,5 +1,8 @@
 //! Exit a child without dropping its SQLite handles. This tests process loss, not power failure.
-use super::*;
+use super::{
+    Driver, Effect, Event, Host, Kind, NOW, Outcome, Query, Recovery, Reply, Res, ResultKind,
+    State, body, encode_coins, step,
+};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -168,7 +171,8 @@ pub fn check() -> Res<()> {
 #[test]
 fn durable_stages_are_private_and_abandoned_on_restart() {
     use super::tests::alternate;
-    use subcoin_consensus::Crypto;
+    use subcoin_chainstate::Write;
+    use subcoin_consensus::{Context, Crypto};
     let root = env::temp_dir().join(format!("subcoin-stage-{}", process::id()));
     let (s, boot, image) = Store::create(&root).unwrap();
     let (mut state, _) = State::open(&Host, boot, image, NOW).unwrap();

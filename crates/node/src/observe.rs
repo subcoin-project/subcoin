@@ -1,24 +1,22 @@
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 #[cfg(test)]
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::{Result, btc, hex, sc};
+use crate::{
+    Result, btc, db, hex, sc,
+    workers::{SHUTDOWN_EXIT_CODE, SHUTDOWN_POLL_INTERVAL, SHUTDOWN_TIMEOUT},
+};
 
 const PROFILE: &str = "regtest-v31-plain";
 const MAX_ROWS: u64 = 32_768;
 const MAX_TOKEN_BYTES: usize = 256;
 const MAX_LINE_BYTES: usize = 1_024;
 const MAX_TOTAL_BYTES: u64 = MAX_ROWS * 1_024;
-use crate::{
-    db,
-    workers::{SHUTDOWN_EXIT_CODE, SHUTDOWN_POLL_INTERVAL, SHUTDOWN_TIMEOUT},
-};
-use std::sync::{Arc, OnceLock};
 
 pub(crate) struct Trace {
     tx: Option<mpsc::SyncSender<String>>,

@@ -33,10 +33,14 @@
 //! - After any `Ok(Some(_))` dispatch succeeds downstream, the caller resizes
 //!   the outer evaluation stack to 1.
 
-use core::fmt;
-
+#[path = "control_plan.rs"]
+mod control_plan;
 #[path = "witness_route.rs"]
 mod witness_route;
+
+use core::fmt;
+
+pub use control_plan::LeafRoute as TaprootLeafKind;
 pub use witness_route::{Flags as WitnessFlags, Nesting as WitnessNesting, is_p2sh};
 use witness_route::{ProgramDispatch, ProgramRoute, ScriptRoute};
 
@@ -172,10 +176,6 @@ impl<'a> WitnessProgram<'a> {
             == witness_route::ProgramKind::V1PayToAnchor
     }
 }
-
-#[path = "control_plan.rs"]
-mod control_plan;
-pub use control_plan::LeafRoute as TaprootLeafKind;
 
 /// Zero-copy structurally validated Taproot script-path control block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

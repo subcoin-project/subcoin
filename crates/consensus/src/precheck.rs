@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use crate::flags::Network;
 use crate::sigops::{SigOpCost, SigOpError, WITNESS_SCALE_FACTOR as SIGOP_SCALE};
 use crate::target::{self, POW_LIMIT_MAINNET, POW_LIMIT_REGTEST};
 use crate::wiretx::{Tx, decode_block};
@@ -11,7 +12,6 @@ const HEADER_BYTES: usize = 80;
 const WITNESS_SCALE_FACTOR: usize = SIGOP_SCALE as usize;
 const MUTATION_TX_SIZE: usize = 64;
 
-use crate::flags::Network;
 impl Network {
     pub const fn pow_limit(self) -> &'static [u8; 32] {
         match self {

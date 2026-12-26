@@ -1,8 +1,10 @@
 use alloc::vec::Vec;
 
-use crate::Error;
 #[path = "shuffle.rs"]
 mod shuffle;
+
+use crate::Error;
+use crate::number::cast_to_bool;
 use shuffle::{ShuffleOutcome, apply_shuffle};
 
 pub use crate::stack_index::MAX_STACK_SIZE;
@@ -18,8 +20,6 @@ const OP_DROP: u8 = 0x75;
 const OP_PICK: u8 = 0x79;
 const OP_ROLL: u8 = 0x7a;
 const OP_SIZE: u8 = 0x82;
-
-use crate::number::cast_to_bool;
 
 pub fn check_stack_size(stack: &Stack, alt: &Stack) -> Result<(), Error> {
     if crate::stack_index::within_limit(stack.len(), alt.len()) {

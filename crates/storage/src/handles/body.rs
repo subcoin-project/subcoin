@@ -1,5 +1,7 @@
 //! PE-11. The peer query lease ends after materialization and before socket I/O.
-use super::*;
+use super::{
+    Connection, Meta, Pin, Result, Store, StoreError, btc, read, require, sc, schema, utxo,
+};
 use crate::{codec, prune};
 use btc::flags::Network;
 use sc::{

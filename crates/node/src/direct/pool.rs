@@ -1,5 +1,5 @@
 //! Owned, single-use work. Only Replay may publish a checked result.
-use super::*;
+use super::{Arc, Fault, ReadErr, ReadFailure, ScriptVerifier, btc, db, sc, validate_branch};
 use sc::native_query::{ReadPlan, SnapshotReply};
 
 pub struct Snapshot {

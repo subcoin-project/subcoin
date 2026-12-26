@@ -1,8 +1,8 @@
+pub use crate::budget::can_read;
 use crate::session::{FrameHeader, MAX_PROTOCOL_MESSAGE_LENGTH, Network, is_valid_command};
 use subcoin_consensus::Crypto;
 
 const HEADER: usize = 24;
-pub use crate::budget::can_read;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {

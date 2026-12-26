@@ -4,6 +4,7 @@ use subcoin_consensus::{Change, Crypto, Hash};
 
 use crate::extension::{Anchor, Extension};
 use crate::lineage::Lineage;
+use crate::work::greater as work_gt;
 use crate::{
     Cancellation, Effect, Fault, Journal, Kind, Outcome, Permit, Receipt, Reply, Request,
     ResultKind, Ticket, Tip, Write,
@@ -659,7 +660,7 @@ impl Direct {
 fn increment(n: u64) -> Result<u64, Fault> {
     n.checked_add(1).ok_or(Fault::Overflow)
 }
-use crate::work::greater as work_gt;
+
 fn put_len(buf: &mut Vec<u8>, len: usize) -> Result<(), Fault> {
     buf.extend_from_slice(
         &u64::try_from(len)

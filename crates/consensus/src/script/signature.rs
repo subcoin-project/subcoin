@@ -11,6 +11,7 @@ use crate::fragment::{
 use crate::legacy::find_and_delete;
 use crate::number::{ScriptNum, bool_bytes};
 use crate::stack::Stack;
+use crate::step::MAX_OPS_PER_SCRIPT;
 
 const OP_CHECKSIG: u8 = 0xac;
 const OP_CHECKSIGVERIFY: u8 = 0xad;
@@ -19,7 +20,6 @@ const OP_CHECKMULTISIGVERIFY: u8 = 0xaf;
 const OP_CHECKSIGADD: u8 = 0xba;
 
 const MAX_PUBKEYS_PER_MULTISIG: i64 = 20;
-use crate::step::MAX_OPS_PER_SCRIPT;
 
 /// Executes `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`, `OP_CHECKSIGADD`,
 /// `OP_CHECKMULTISIG`, or `OP_CHECKMULTISIGVERIFY`.

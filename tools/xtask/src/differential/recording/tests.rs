@@ -1,4 +1,5 @@
 use super::*;
+use subcoin_chainstate::Fault;
 use subcoin_consensus::{Coin, Crypto, Hash};
 
 fn first() -> Event {

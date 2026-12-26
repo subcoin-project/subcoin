@@ -1,10 +1,9 @@
 use alloc::vec::Vec;
 use subcoin_consensus::{Coin, Hash, OutPoint, RulesId};
 
-use crate::{Fault, Tip};
+use crate::{Fault, Tip, lease};
 
 const MAX_REGTEST_HEIGHT: u32 = 149;
-use crate::lease;
 const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

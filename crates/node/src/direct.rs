@@ -1,10 +1,15 @@
-use crate::{Result, btc, crypto::ScriptVerifier, db, sc};
-use std::{path::Path, sync::Arc};
-
 pub mod deep;
 mod pool;
 mod serve;
+
+use crate::{Result, btc, crypto::ScriptVerifier, db, sc};
+use std::{path::Path, sync::Arc};
+
 pub use pool::{Checked, Snapshot, SnapshotResult, Validation};
+pub use sc::{
+    Fault,
+    native_query::{Answer, Query, ReadFailure, Value},
+};
 
 /// Sole publication authority for this store.
 pub struct Replay {
@@ -27,11 +32,6 @@ enum ReadErr {
     Local(String),
     Host(String),
 }
-
-pub use sc::{
-    Fault,
-    native_query::{Answer, Query, ReadFailure, Value},
-};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Admission<T> {

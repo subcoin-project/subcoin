@@ -2,7 +2,9 @@ use crate::{
     Block, Fault, Tip,
     branch::{self, Link, Status},
     durable::{self, DurableAction, Phase},
-    effect::*,
+    effect::{
+        Cancellation, Effect, Event, Permit, Receipt, Reply, ResultKind, Stage, Step, Ticket, Write,
+    },
     query::{self, Query, QueryPlan},
     recover::{Journal, Kind, Outcome, Recovery, Request},
     transition::{self, Plan},

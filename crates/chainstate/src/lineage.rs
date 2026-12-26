@@ -5,13 +5,13 @@
 use subcoin_consensus::ancestry::{Context, contextual_header};
 use subcoin_consensus::difficulty::block_work;
 use subcoin_consensus::flags::Network;
+use subcoin_consensus::median::{MAX_MTP_WINDOW as MTP_WINDOW, from_ring};
 use subcoin_consensus::precheck::{Block, PrecheckError};
 use subcoin_consensus::{Crypto, Error, Hash};
 
 use crate::{Tip, add_work};
 
 const GENESIS_LEN: usize = 285;
-use subcoin_consensus::median::{MAX_MTP_WINDOW as MTP_WINDOW, from_ring};
 
 const GENESIS_MERKLE_ROOT: Hash = [
     0x3b, 0xa3, 0xed, 0xfd, 0x7a, 0x7b, 0x12, 0xb2, 0x7a, 0xc7, 0x2c, 0x3e, 0x67, 0x76, 0x8f, 0x61,
