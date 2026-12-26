@@ -75,4 +75,10 @@ fn graph_mutations() {
         .find(|p| p["name"] == "subcoin-consensus")
         .unwrap()["description"] = json!("   ");
     reject(&root, &bad, "member missing description");
+
+    assert!(has_active_no_std(
+        "//! doc\n/* nested /* block */ */\n#![no_std]\n"
+    ));
+    assert!(!has_active_no_std("/*\n#![no_std]\n*/\npub fn x() {}\n"));
+    assert!(!has_active_no_std("const S: &str = \"\n#![no_std]\n\";\n"));
 }

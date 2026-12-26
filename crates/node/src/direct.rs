@@ -390,14 +390,14 @@ impl Replay {
 
     pub fn position(&self) -> Result<(sc::Tip, u64)> {
         if self.fenced {
-            return Err("host: fenced".into());
+            return Err(NodeError::Fenced("host: fenced".into()));
         }
         Ok((self.direct.parent().tip(), self.direct.generation()))
     }
 
     pub fn write_checkpoint(&mut self, out: &mut impl std::io::Write) -> Result<u64> {
         if self.fenced {
-            return Err("host: fenced".into());
+            return Err(NodeError::Fenced("host: fenced".into()));
         }
         let (tip, generation) = self.position()?;
         Arc::get_mut(&mut self.store)

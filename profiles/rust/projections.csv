@@ -20,8 +20,8 @@ HDR-WORK,TASK-HDR-WORK,crates/consensus/src/header.rs,BlockWork / H1,rust/EV-HDR
 LOCAL-AUTH,TASK-LOCAL-AUTH,crates/chainstate/src/machine.rs,Authorize / C1 F1,rust/EV-LOCAL-AUTH,TR-LOCAL-AUTH,CASE-LOCAL-AUTH,xtask check-rule LOCAL-AUTH
 LOCAL-AUTH,TASK-LOCAL-AUTH,crates/chainstate/src/effect.rs,Authorize / C1 F1,rust/EV-LOCAL-AUTH,TR-LOCAL-AUTH,CASE-LOCAL-AUTH,xtask check-rule LOCAL-AUTH
 LOCAL-AUTH,TASK-LOCAL-AUTH,crates/chainstate/src/recover.rs,Authorize / C1 F1,rust/EV-LOCAL-AUTH,TR-LOCAL-AUTH,CASE-LOCAL-AUTH,xtask check-rule LOCAL-AUTH
-LOCAL-HOST,TASK-LOCAL-HOST,crates/node/src/driver.rs,Drive / N1 X1,rust/EV-LOCAL-HOST,TR-LOCAL-HOST,CASE-LOCAL-HOST,xtask check-rule LOCAL-HOST
-LOCAL-HOST,TASK-LOCAL-HOST,crates/node/src/config.rs,Drive / N1 X1,rust/EV-LOCAL-HOST,TR-LOCAL-HOST,CASE-LOCAL-HOST,xtask check-rule LOCAL-HOST
+LOCAL-HOST,TASK-LOCAL-HOST,crates/node/src/regtest_fixture/driver.rs,Drive / N1 X1,rust/EV-LOCAL-HOST,TR-LOCAL-HOST,CASE-LOCAL-HOST,xtask check-rule LOCAL-HOST
+LOCAL-HOST,TASK-LOCAL-HOST,crates/node/src/regtest_fixture/config.rs,Drive / N1 X1,rust/EV-LOCAL-HOST,TR-LOCAL-HOST,CASE-LOCAL-HOST,xtask check-rule LOCAL-HOST
 LOCAL-OVERLAY,TASK-LOCAL-OVERLAY,crates/consensus/src/overlay.rs,BranchView / U1 T1,rust/EV-LOCAL-OVERLAY,TR-LOCAL-OVERLAY,CASE-LOCAL-OVERLAY,xtask check-rule LOCAL-OVERLAY
 LOCAL-PRUNE,TASK-LOCAL-PRUNE,crates/storage/src/prune.rs,KeepWindow / N1 Q1,rust/EV-LOCAL-PRUNE,TR-LOCAL-PRUNE,CASE-LOCAL-PRUNE,xtask check-rule LOCAL-PRUNE
 LOCAL-PUB,TASK-LOCAL-PUB,crates/storage/src/commit.rs,PublishRecover / C2 X1,rust/EV-LOCAL-PUB,TR-LOCAL-PUB,CASE-LOCAL-PUB,xtask check-rule LOCAL-PUB
@@ -36,7 +36,7 @@ LOCAL-SEL,TASK-LOCAL-SEL,crates/chainstate/src/branch.rs,ChooseActivate / F1 C1,
 LOCAL-SERVE,TASK-LOCAL-SERVE,crates/p2p/src/sync.rs,ServeBlock / N1 Q1,rust/EV-LOCAL-SERVE,TR-LOCAL-SERVE,CASE-LOCAL-SERVE,xtask check-rule LOCAL-SERVE
 LOCAL-SERVE,TASK-LOCAL-SERVE,crates/chainstate/src/query.rs,ServeBlock / N1 Q1,rust/EV-LOCAL-SERVE,TR-LOCAL-SERVE,CASE-LOCAL-SERVE,xtask check-rule LOCAL-SERVE
 LOCAL-SERVE,TASK-LOCAL-SERVE,crates/storage/src/read.rs,ServeBlock / N1 Q1,rust/EV-LOCAL-SERVE,TR-LOCAL-SERVE,CASE-LOCAL-SERVE,xtask check-rule LOCAL-SERVE
-LOCAL-SPEC,TASK-LOCAL-SPEC,crates/node/src/observe.rs,RefineTrace / P0 X1,rust/EV-LOCAL-SPEC,TR-LOCAL-SPEC,CASE-LOCAL-SPEC,xtask check-rule LOCAL-SPEC
+LOCAL-SPEC,TASK-LOCAL-SPEC,crates/node/src/regtest_fixture/observe.rs,RefineTrace / P0 X1,rust/EV-LOCAL-SPEC,TR-LOCAL-SPEC,CASE-LOCAL-SPEC,xtask check-rule LOCAL-SPEC
 NET-130,TASK-NET-130,crates/p2p/src/session.rs,AnnounceHeaders / N1,rust/EV-NET-130,TR-NET-130,CASE-NET-130,xtask check-rule NET-130
 NET-144,TASK-NET-144,crates/p2p/src/wire.rs,WitnessRequest / N1 B1,rust/EV-NET-144,TR-NET-144,CASE-NET-144,xtask check-rule NET-144
 NET-152,TASK-NET-152,crates/p2p/src/sync.rs,CompactRelay / N1,rust/EV-NET-152,TR-NET-152,CASE-NET-152,xtask check-rule NET-152

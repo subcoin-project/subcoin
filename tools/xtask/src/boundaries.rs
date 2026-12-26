@@ -205,6 +205,61 @@ fn null(v: &Value, k: &str) -> bool {
     v.get(k).is_none_or(Value::is_null)
 }
 
+fn has_active_no_std(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return false;
+            }
+            continue;
+        }
+        if i + 2 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            let start = i + 3;
+            let mut depth = 1usize;
+            i = start;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if depth == 0 && src[start..i - 1].trim() == "no_std" {
+                return true;
+            }
+            continue;
+        }
+        break;
+    }
+    false
+}
+
 fn ok(cond: bool, msg: &'static str) -> Result<(), &'static str> {
     cond.then_some(()).ok_or(msg)
 }
@@ -404,10 +459,7 @@ fn validate(root: &Path, meta: &Value) -> Result<(), Box<dyn Error>> {
                 }
                 if m.no_std {
                     let lib = fs::read_to_string(root.join(m.dir).join("src/lib.rs"))?;
-                    ok(
-                        lib.lines().any(|line| line.trim() == "#![no_std]"),
-                        "pure member missing #![no_std]",
-                    )?;
+                    ok(has_active_no_std(&lib), "pure member missing #![no_std]")?;
                 }
                 check_manifest_deps(p, m, root)?;
             }

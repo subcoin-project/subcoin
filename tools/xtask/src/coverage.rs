@@ -260,7 +260,7 @@ fn check_conformance() -> Res<()> {
     )?;
     // The original suite stays independently pinned by the UTXO runner.
     const PROJ_MANIFEST_SHA: &str =
-        "e00a796e456fad44c44ce6dd484f4f7d7808d70d4c7f439987eee715b2bd267f";
+        "0131eb57d3a7388e1e29acc3612c62c07d10445af70a616117a21f5f73038fdf";
     let projections = read_regular("conformance/projections.sha256")?;
     ensure(
         format!("{:x}", Sha256::digest(&projections)) == PROJ_MANIFEST_SHA,

@@ -125,6 +125,7 @@ fn native_read_preserves_the_acquired_view_and_fences_on_uncertain_release() {
         fault: Fault::Fenced,
     };
     assert_eq!(replay.finish_read(plan, Err(fenced)), Err(fenced));
+    assert!(replay.position().unwrap_err().is_fenced());
     assert!(replay.position().is_err());
     assert_eq!(
         replay.query(Query::Tip).unwrap_err(),

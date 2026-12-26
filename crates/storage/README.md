@@ -15,7 +15,7 @@ Every connection enforces and reads back:
 - `PRAGMA foreign_keys = ON` (`1`)
 - `PRAGMA query_only = ON` on read-only snapshot connections
 
-Non-durability memory/checkpoint tuning: `PRAGMA temp_store = MEMORY`, `PRAGMA mmap_size = 34359738368` (`32 GiB`), writer `PRAGMA cache_size = -8388608` (`8 GiB` lazy), writer `PRAGMA wal_autocheckpoint = 131072` (`512 MiB`).
+Non-durability memory/checkpoint tuning: `PRAGMA temp_store = MEMORY`, `PRAGMA mmap_size = 34359738368` (`32 GiB`; override via `SUBCOIN_SQLITE_MMAP_BYTES` in `0..=137438953472` bytes), writer `PRAGMA cache_size = -8388608` (`8 GiB` lazy; override via `SUBCOIN_SQLITE_CACHE_KIB` in `0..=67108864` KiB), writer `PRAGMA wal_autocheckpoint = 131072` (`512 MiB`). Unset, non-numeric, or out-of-range env values fall back to the defaults without affecting any durability pragma.
 
 ## Usage
 ```rust,ignore

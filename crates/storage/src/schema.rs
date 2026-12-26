@@ -341,3 +341,87 @@ pub(crate) fn meta(db: &Connection) -> Result<Meta> {
         namespace,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_sqlite_tuning_bounds_and_fallback() {
+        assert_eq!(
+            parse_bounded_u64(None, DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            DEFAULT_CACHE_KIB
+        );
+        assert_eq!(
+            parse_bounded_u64(Some(""), DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            DEFAULT_CACHE_KIB
+        );
+        assert_eq!(
+            parse_bounded_u64(Some("abc"), DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            DEFAULT_CACHE_KIB
+        );
+        assert_eq!(
+            parse_bounded_u64(Some("-1"), DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            DEFAULT_CACHE_KIB
+        );
+        assert_eq!(
+            parse_bounded_u64(
+                Some("99999999999999999999999"),
+                DEFAULT_CACHE_KIB,
+                MAX_CACHE_KIB
+            ),
+            DEFAULT_CACHE_KIB
+        );
+        assert_eq!(
+            parse_bounded_u64(Some("0"), DEFAULT_MMAP_BYTES, MAX_MMAP_BYTES),
+            0
+        );
+        assert_eq!(
+            parse_bounded_u64(Some("262144"), DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            262_144
+        );
+        assert_eq!(
+            parse_bounded_u64(
+                Some(&MAX_CACHE_KIB.to_string()),
+                DEFAULT_CACHE_KIB,
+                MAX_CACHE_KIB
+            ),
+            MAX_CACHE_KIB
+        );
+        assert_eq!(
+            parse_bounded_u64(
+                Some(&(MAX_CACHE_KIB + 1).to_string()),
+                DEFAULT_CACHE_KIB,
+                MAX_CACHE_KIB
+            ),
+            DEFAULT_CACHE_KIB
+        );
+        assert_eq!(
+            parse_bounded_u64(
+                Some(&(MAX_MMAP_BYTES + 1).to_string()),
+                DEFAULT_MMAP_BYTES,
+                MAX_MMAP_BYTES
+            ),
+            DEFAULT_MMAP_BYTES
+        );
+    }
+
+    #[test]
+    fn connect_enforces_durability_and_cache_pragmas() {
+        let dir = std::env::temp_dir().join(format!("subcoin-schema-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let db = connect(&dir.join("state.sqlite"), true, false).unwrap();
+        assert_eq!(pragma_i64(&db, "PRAGMA synchronous").unwrap(), 2);
+        assert_eq!(pragma_i64(&db, "PRAGMA fullfsync").unwrap(), 1);
+        assert_eq!(pragma_i64(&db, "PRAGMA checkpoint_fullfsync").unwrap(), 1);
+        assert_eq!(pragma_i64(&db, "PRAGMA foreign_keys").unwrap(), 1);
+        assert_eq!(
+            pragma_i64(&db, "PRAGMA cache_size").unwrap(),
+            -(sqlite_cache_kib() as i64)
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

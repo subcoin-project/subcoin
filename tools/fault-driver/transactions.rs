@@ -51,7 +51,7 @@ fn cut_case() {
     let mut trace = Trace::create(&root.join(format!("{role}.trace"))).unwrap();
     let opened = Driver::open(&dir, "fork", &plan, &mut trace);
     if role == "cancel-fence" {
-        assert!(matches!(opened,Err(e) if e.contains("exclusive reopen required")));
+        assert!(matches!(opened, Err(e) if e.to_string().contains("exclusive reopen required")));
         return;
     }
     let (mut d, cursor) = opened.unwrap();
@@ -99,12 +99,20 @@ fn cut_case() {
             &mut trace,
         );
         if role == "close-lost" {
-            assert!(out.unwrap_err().contains("exclusive reopen required"));
+            assert!(
+                out.unwrap_err()
+                    .to_string()
+                    .contains("exclusive reopen required")
+            );
             assert!(d.state.fenced());
             return;
         }
         if role == "fence" {
-            assert!(out.unwrap_err().contains("exclusive reopen required"));
+            assert!(
+                out.unwrap_err()
+                    .to_string()
+                    .contains("exclusive reopen required")
+            );
             assert!(d.state.fenced());
             assert!(d.begin_pin(201, &mut trace).is_err());
             assert!(matches!(
@@ -230,7 +238,7 @@ fn stall(mut d: Driver, trace: &mut Trace, plan: &Plan, role: &str, root: &Path)
     if role == "stall-trace" {
         fill_trace(trace, d.position(), root);
         d.pending.get_mut(&writer).unwrap().started -= Duration::from_secs(6);
-        assert!(matches!(d.poll(trace),Err(s) if s.contains("exclusive reopen")));
+        assert!(matches!(d.poll(trace), Err(s) if s.to_string().contains("exclusive reopen")));
         assert!(d.state.fenced() && d.pending[&writer].retired);
         assert!(matches!(
             db::Store::open(&root.join("db")),
