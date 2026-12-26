@@ -205,9 +205,7 @@ fn null(v: &Value, k: &str) -> bool {
     v.get(k).is_none_or(Value::is_null)
 }
 
-fn has_active_no_std(src: &str) -> bool {
-    let bytes = src.as_bytes();
-    let mut i = 0;
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> Option<usize> {
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -234,28 +232,145 @@ fn has_active_no_std(src: &str) -> bool {
                 }
             }
             if depth > 0 {
-                return false;
-            }
-            continue;
-        }
-        if i + 2 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
-            let start = i + 3;
-            let mut depth = 1usize;
-            i = start;
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-            }
-            if depth == 0 && src[start..i - 1].trim() == "no_std" {
-                return true;
+                return None;
             }
             continue;
         }
         break;
+    }
+    Some(i)
+}
+
+fn skip_quoted(bytes: &[u8], mut i: usize, quote: u8) -> Option<usize> {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = i.checked_add(2)?;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+enum RawScan {
+    NotRaw,
+    Closed(usize),
+    Unterminated,
+}
+
+fn skip_raw_string(bytes: &[u8], i: usize) -> RawScan {
+    let mut j = i + 1;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'"' {
+        return RawScan::NotRaw;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"'
+            && j + hashes < bytes.len()
+            && bytes[j + 1..=j + hashes].iter().all(|&b| b == b'#')
+        {
+            return RawScan::Closed(j + 1 + hashes);
+        }
+        j += 1;
+    }
+    RawScan::Unterminated
+}
+
+fn skip_char_literal(src: &str, i: usize) -> Option<usize> {
+    let rest = src.get(i + 1..)?;
+    if rest.starts_with('\\') {
+        return skip_quoted(src.as_bytes(), i, b'\'');
+    }
+    let ch = rest.chars().next()?;
+    if ch == '\'' || ch == '\n' {
+        return None;
+    }
+    let end = i + 1 + ch.len_utf8();
+    (src.as_bytes().get(end) == Some(&b'\'')).then_some(end + 1)
+}
+
+fn has_active_no_std(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while let Some(next) = skip_ws_and_comments(bytes, i) {
+        i = next;
+        if !(i + 2 < bytes.len()
+            && bytes[i] == b'#'
+            && bytes[i + 1] == b'!'
+            && bytes[i + 2] == b'[')
+        {
+            break;
+        }
+        let start = i + 3;
+        let mut depth = 1usize;
+        i = start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'/' if i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*') => {
+                    let Some(after) = skip_ws_and_comments(bytes, i) else {
+                        return false;
+                    };
+                    i = after;
+                }
+                b'"' => {
+                    let Some(after) = skip_quoted(bytes, i, b'"') else {
+                        return false;
+                    };
+                    i = after;
+                }
+                b'b' | b'c' if i + 1 < bytes.len() && bytes[i + 1] == b'"' => {
+                    let Some(after) = skip_quoted(bytes, i + 1, b'"') else {
+                        return false;
+                    };
+                    i = after;
+                }
+                b'r' | b'b' | b'c' => {
+                    let raw_start = if bytes[i] == b'r' {
+                        Some(i)
+                    } else if i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+                        Some(i + 1)
+                    } else {
+                        None
+                    };
+                    match raw_start.map(|rs| skip_raw_string(bytes, rs)) {
+                        Some(RawScan::Closed(after)) => i = after,
+                        Some(RawScan::Unterminated) => return false,
+                        Some(RawScan::NotRaw) | None => i += 1,
+                    }
+                }
+                b'\'' => {
+                    if let Some(after) = skip_char_literal(src, i) {
+                        i = after;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if depth != 0 {
+            return false;
+        }
+        if src[start..i - 1].trim() == "no_std" {
+            return true;
+        }
     }
     false
 }

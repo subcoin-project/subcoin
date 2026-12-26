@@ -79,6 +79,14 @@ fn graph_mutations() {
     assert!(has_active_no_std(
         "//! doc\n/* nested /* block */ */\n#![no_std]\n"
     ));
+    assert!(has_active_no_std("#![doc = \"[\"]\n#![no_std]\n"));
+    assert!(has_active_no_std("#![doc = r#\"]\"#]\n#![no_std]\n"));
     assert!(!has_active_no_std("/*\n#![no_std]\n*/\npub fn x() {}\n"));
     assert!(!has_active_no_std("const S: &str = \"\n#![no_std]\n\";\n"));
+    assert!(!has_active_no_std(
+        "#![doc = r\"]\n#![no_std]\n\"]\npub fn x() {}\n"
+    ));
+    assert!(!has_active_no_std(
+        "#![doc = r#\"\n]#![no_std]\n\"#]\npub fn x() {}\n"
+    ));
 }
