@@ -96,6 +96,8 @@ pub(crate) use decision::{
 #[cfg(not(subcoin_leaf))]
 use header::Header;
 #[cfg(not(subcoin_leaf))]
-pub use types_block::{Change, Coin, Crypto, Error, Hash, OutPoint};
+pub use types_block::{
+    BlockHash, Change, Coin, Crypto, Error, Hash, HexError, OutPoint, Txid, Wtxid,
+};
 #[cfg(not(subcoin_leaf))]
 pub(crate) use types_block::{MAX_MONEY, OP_TRUE};

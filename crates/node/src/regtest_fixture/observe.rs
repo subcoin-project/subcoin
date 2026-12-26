@@ -69,7 +69,7 @@ impl Trace {
         detail: &str,
     ) -> Result<()> {
         if self.failed {
-            return Err("trace writer previously failed".to_owned());
+            return Err("trace writer previously failed".into());
         }
         validate_token("event", event)?;
         validate_token("detail", detail)?;
@@ -90,7 +90,7 @@ impl Trace {
         );
 
         if line.len() > MAX_LINE_BYTES {
-            return Err("trace line size limit exceeded".to_owned());
+            return Err("trace line size limit exceeded".into());
         }
         let line_len = u64::try_from(line.len()).map_err(|e| format!("{e:?}"))?;
         let next_bytes = self
@@ -101,16 +101,16 @@ impl Trace {
 
         let Some(tx) = self.tx.as_ref() else {
             self.failed = true;
-            return Err("trace sink disconnected".to_owned());
+            return Err("trace sink disconnected".into());
         };
         match tx.try_send(line) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
-                return Err("trace queue full".to_owned());
+                return Err("trace queue full".into());
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.failed = true;
-                return Err("trace sink disconnected".to_owned());
+                return Err("trace sink disconnected".into());
             }
         }
         self.rows = index;
@@ -125,7 +125,7 @@ impl Trace {
             return Err(err);
         }
         if self.failed {
-            return Err("trace writer previously failed".to_owned());
+            return Err("trace writer previously failed".into());
         }
         Ok(())
     }
@@ -171,21 +171,21 @@ fn run_writer<W: Write>(mut writer: W, rx: mpsc::Receiver<String>) -> Result<()>
     while let Ok(line) = rx.recv() {
         if let Err(e) = writer.write_all(line.as_bytes()) {
             drop(rx);
-            return Err(format!("{e:?}"));
+            return Err(format!("{e:?}").into());
         }
     }
-    writer.flush().map_err(|e| format!("{e:?}"))
+    writer.flush().map_err(|e| format!("{e:?}").into())
 }
 
 fn validate_token(name: &str, value: &str) -> Result<()> {
     if value.is_empty() {
-        return Err(format!("trace {name} must not be empty"));
+        return Err(format!("trace {name} must not be empty").into());
     }
     if value.len() > MAX_TOKEN_BYTES {
-        return Err(format!("trace {name} exceeds max length"));
+        return Err(format!("trace {name} exceeds max length").into());
     }
     if !value.as_bytes().iter().all(u8::is_ascii_graphic) {
-        return Err(format!("trace {name} must be ASCII graphic"));
+        return Err(format!("trace {name} must be ASCII graphic").into());
     }
     Ok(())
 }

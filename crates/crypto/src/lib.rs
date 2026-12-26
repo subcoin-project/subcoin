@@ -1,3 +1,14 @@
+//! Trusted cryptographic adapter for `subcoin-consensus`.
+//!
+//! ```
+//! use subcoin_consensus::Crypto;
+//! use subcoin_crypto::ScriptVerifier;
+//!
+//! let verifier = ScriptVerifier::new();
+//! let empty_dhash = verifier.sha256d(b"");
+//! assert_eq!(empty_dhash[0], 0x5d);
+//! ```
+
 use ripemd::Ripemd160;
 use secp256k1::{
     Message, Parity, PublicKey, Scalar, Secp256k1, VerifyOnly, XOnlyPublicKey, ecdsa, schnorr,

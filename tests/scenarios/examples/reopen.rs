@@ -3,7 +3,7 @@ use std::{fs::File, io::BufWriter, path::PathBuf};
 use subcoin_consensus::flags::Network;
 use subcoin_node::direct::Replay;
 
-fn main() -> Result<(), String> {
+fn main() -> subcoin_node::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let (Some(dir), Some(out), None) = (args.next(), args.next(), args.next()) else {
         return Err("expected private datadir and new output".into());

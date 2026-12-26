@@ -291,7 +291,7 @@ impl Driver {
 
     fn begin_pin(&mut self, op: u64, trace: &mut Trace) -> Result<u64> {
         if self.pending.values().filter(|w| w.phase.is_query()).count() >= 32 {
-            return Err(describe(sc::Fault::Busy));
+            return Err(describe(sc::Fault::Busy).into());
         }
         let pos = self.position();
         let q = self
@@ -465,7 +465,7 @@ impl Driver {
             if let Some(out) = result {
                 return match out {
                     Outcome::Failed { op, fault } => {
-                        Err(format!("operation {op} failed {fault:?}"))
+                        Err(format!("operation {op} failed {fault:?}").into())
                     }
                     other => Ok(other),
                 };

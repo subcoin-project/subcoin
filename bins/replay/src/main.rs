@@ -65,7 +65,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
     })
 }
 
-fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+fn run(args: impl IntoIterator<Item = OsString>) -> subcoin_node::Result<()> {
     let args = parse_args(args)?;
     if args.case == "mainnet" {
         return subcoin_node::archive::replay(

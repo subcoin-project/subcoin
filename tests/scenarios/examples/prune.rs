@@ -40,7 +40,7 @@ fn visible(chain: &mut Replay, height: u32, raw: &[u8], active: bool) {
     }
 }
 
-fn main() -> Result<(), String> {
+fn main() -> subcoin_node::Result<()> {
     let mut args = env::args_os().skip(1).map(PathBuf::from);
     let root = args.next().expect("vectors_dir");
     let store = args.next().expect("fresh store_dir");
@@ -80,7 +80,7 @@ fn main() -> Result<(), String> {
     assert_eq!(left(2), right(2));
     assert_ne!(left(3), right(3));
     let err = r.admit(right(3), NOW).unwrap_err();
-    assert!(err.contains("Unavailable"), "{err}");
+    assert!(err.to_string().contains("Unavailable"), "{err}");
     assert_eq!(r.position()?, original);
     visible(&mut r, 291, &left(291), true);
     drop(r);

@@ -24,7 +24,7 @@ fn now() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|t| t.as_secs())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string().into())
 }
 
 fn query(req: RpcRead) -> Query {
@@ -96,7 +96,7 @@ fn encode(req: RpcRead, result: ReadResult) -> Result<Vec<u8>> {
             }
         }
     };
-    codec::encode(&response).map_err(|e| e.to_string())
+    codec::encode(&response).map_err(|e| e.to_string().into())
 }
 
 fn run() -> Result<()> {
@@ -125,7 +125,7 @@ fn run() -> Result<()> {
                     return Err("RPC must be loopback".into());
                 }
                 let listener = chain.call(Instant::now(), |_| {
-                    TcpListener::bind(bind).map_err(|e| e.to_string())
+                    TcpListener::bind(bind).map_err(|e| e.into())
                 })?;
                 return service::serve(chain, &cfg, listener);
             }

@@ -548,7 +548,7 @@ impl Peer {
 
 /// Each short-lived pin must refer to exactly the same published view.
 pub fn active_locator(chain: &mut Replay) -> Result<HeaderLocator, String> {
-    let (tip, generation) = chain.position()?;
+    let (tip, generation) = chain.position().map_err(|e| e.to_string())?;
     HeaderLocator::build(tip.height, |height| {
         let (answer, _) = chain.query(Query::ActiveHash(height)).ok()?;
         match answer.value {

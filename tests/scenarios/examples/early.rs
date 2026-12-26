@@ -388,7 +388,8 @@ fn run(dir: &Path, durable: Option<&Path>) -> Result<(), String> {
         .map_err(|e| format!("genesis: {e:?}"))?;
     let mut live = durable
         .map(|root| subcoin_node::direct::Replay::create(root, Network::Mainnet, &genesis))
-        .transpose()?;
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut blocks_r = BufReader::new(
         File::open(dir.join("early/mainnet.bin")).map_err(|e| format!("open blocks: {e}"))?,
     );
@@ -493,7 +494,9 @@ fn run(dir: &Path, durable: Option<&Path>) -> Result<(), String> {
                 let file = File::create_new(root.join(format!("{height}.coins")))
                     .map_err(|e| e.to_string())?;
                 let mut output = std::io::BufWriter::new(file);
-                let count = db.write_checkpoint(&mut output)?;
+                let count = db
+                    .write_checkpoint(&mut output)
+                    .map_err(|e| e.to_string())?;
                 output.get_ref().sync_all().map_err(|e| e.to_string())?;
                 println!("checkpoint={height} count={count}");
             }

@@ -10,7 +10,7 @@ pub(super) fn run(
 ) -> Result<(), String> {
     let network = subcoin_consensus::flags::Network::Regtest;
     let genesis = subcoin_chainstate::lineage::Lineage::genesis_bytes(network);
-    let mut replay = Replay::create(path, network, genesis)?;
+    let mut replay = Replay::create(path, network, genesis).map_err(|e| e.to_string())?;
     let mut samples = Vec::with_capacity(7);
     for h in 1..=4098u64 {
         let mut header = [0u8; 4];
@@ -28,7 +28,7 @@ pub(super) fn run(
         let outcome = if h == 1 {
             check_expiry(&mut replay, raw)?
         } else {
-            replay.admit(raw, NOW)?
+            replay.admit(raw, NOW).map_err(|e| e.to_string())?
         };
         if u64::from(outcome.tip.height) != h
             || outcome.request.sequence != h
@@ -36,7 +36,7 @@ pub(super) fn run(
         {
             return Err(format!("h={h} outcome sequence/generation mismatch"));
         }
-        if replay.position()? != (outcome.tip, outcome.generation) {
+        if replay.position().map_err(|e| e.to_string())? != (outcome.tip, outcome.generation) {
             return Err(format!("h={h} position mismatch"));
         }
         if h <= 4 || h >= 4096 {
@@ -49,8 +49,8 @@ pub(super) fn run(
                 .map_err(super::err)?;
             verify(&mut replay, &samples, h)?;
             drop(replay);
-            replay = Replay::open(path, network, genesis, NOW)?;
-            if replay.position()? != (outcome.tip, outcome.generation) {
+            replay = Replay::open(path, network, genesis, NOW).map_err(|e| e.to_string())?;
+            if replay.position().map_err(|e| e.to_string())? != (outcome.tip, outcome.generation) {
                 return Err(format!("h={h} reopen mismatch"));
             }
             verify(&mut replay, &samples, h)?;
@@ -65,7 +65,7 @@ pub(super) fn run(
 }
 
 fn verify(replay: &mut Replay, samples: &[Outcome], h: u64) -> Result<(), String> {
-    let before = replay.position()?;
+    let before = replay.position().map_err(|e| e.to_string())?;
     let retired = h.saturating_sub(4096);
     for expected in samples {
         let seq = expected.request.sequence;
@@ -82,7 +82,7 @@ fn verify(replay: &mut Replay, samples: &[Outcome], h: u64) -> Result<(), String
                 result
             };
             let got = replay.resolve(seq, key);
-            if got != want || replay.position()? != before {
+            if got != want || replay.position().map_err(|e| e.to_string())? != before {
                 return Err(format!("h={h} seq={seq} expected {want:?}, got {got:?}"));
             }
         }
@@ -92,14 +92,14 @@ fn verify(replay: &mut Replay, samples: &[Outcome], h: u64) -> Result<(), String
 
 fn check_expiry(replay: &mut Replay, raw: Vec<u8>) -> Result<Outcome, String> {
     use subcoin_node::direct::{Query, ReadFailure, Value};
-    let (old_tip, old_generation) = replay.position()?;
+    let (old_tip, old_generation) = replay.position().map_err(|e| e.to_string())?;
     let snapshot = replay
         .begin_query(Query::Tip)
         .map_err(|e| format!("begin: {e:?}"))?;
     let live = replay
         .begin_query(Query::Tip)
         .map_err(|e| format!("live: {e:?}"))?;
-    let outcome = replay.admit(raw, NOW)?;
+    let outcome = replay.admit(raw, NOW).map_err(|e| e.to_string())?;
     let (answer, _) = replay
         .complete_query(live.read())
         .map_err(|e| format!("overlap: {e:?}"))?;

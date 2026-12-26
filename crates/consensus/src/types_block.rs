@@ -1,4 +1,144 @@
+use core::fmt;
+
 pub type Hash = [u8; 32];
+
+/// Error returned when decoding a 64-character lowercase hexadecimal hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HexError {
+    Length,
+    Digit,
+}
+
+impl fmt::Display for HexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Length => f.write_str("expected 64 lowercase hex digits"),
+            Self::Digit => f.write_str("invalid lowercase hex digit"),
+        }
+    }
+}
+
+impl core::error::Error for HexError {}
+
+fn decode_display_hex(hex: &str) -> Result<[u8; 32], HexError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(HexError::Length);
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(HexError::Digit),
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = nibble(bytes[i * 2])?;
+        let lo = nibble(bytes[i * 2 + 1])?;
+        out[31 - i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn fmt_display_hex(bytes: &[u8; 32], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in bytes.iter().rev().enumerate() {
+        out[i * 2] = HEX[usize::from(b >> 4)];
+        out[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
+    }
+    let s = core::str::from_utf8(&out).unwrap_or("");
+    f.write_str(s)
+}
+
+macro_rules! define_hash_newtype {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name([u8; 32]);
+
+        impl $name {
+            /// Wraps a 32-byte hash already in Bitcoin wire (internal) byte order.
+            pub const fn from_wire_bytes(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
+
+            /// Returns the underlying 32 bytes in wire (internal) byte order.
+            pub const fn as_wire_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+
+            /// Consumes the wrapper and returns the 32 bytes in wire byte order.
+            pub const fn to_wire_bytes(self) -> [u8; 32] {
+                self.0
+            }
+
+            /// Parses a 64-character lowercase Bitcoin display-order hex string
+            /// (byte-reversed relative to wire order).
+            pub fn from_display_hex(hex: &str) -> Result<Self, HexError> {
+                decode_display_hex(hex).map(Self)
+            }
+        }
+
+        impl From<[u8; 32]> for $name {
+            fn from(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
+        }
+
+        impl From<$name> for [u8; 32] {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt_display_hex(&self.0, f)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), self)
+            }
+        }
+    };
+}
+
+define_hash_newtype!(
+    /// Bitcoin block header hash (`SHA256d(header_80B)`).
+    ///
+    /// Stored internally in wire byte order; [`fmt::Display`] and
+    /// [`BlockHash::from_display_hex`] use Bitcoin Core's reversed display order.
+    ///
+    /// ```
+    /// use subcoin_consensus::BlockHash;
+    ///
+    /// let hex = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+    /// let hash = BlockHash::from_display_hex(hex).unwrap();
+    /// assert_eq!(hash.as_wire_bytes()[0], 0x6f);
+    /// assert_eq!(hash.as_wire_bytes()[31], 0x00);
+    /// assert_eq!(hash.to_string(), hex);
+    /// ```
+    BlockHash
+);
+
+define_hash_newtype!(
+    /// Non-witness Bitcoin transaction ID (`SHA256d(legacy_tx)`).
+    ///
+    /// Stored internally in wire byte order; [`fmt::Display`] and
+    /// [`Txid::from_display_hex`] use Bitcoin Core's reversed display order.
+    Txid
+);
+
+define_hash_newtype!(
+    /// Witness Bitcoin transaction ID (`SHA256d(witness_tx)`).
+    ///
+    /// Stored internally in wire byte order; [`fmt::Display`] and
+    /// [`Wtxid::from_display_hex`] use Bitcoin Core's reversed display order.
+    Wtxid
+);
 
 pub trait Crypto {
     fn sha256d(&self, msg: &[u8]) -> Hash;
@@ -18,6 +158,18 @@ pub struct Coin {
     pub script: alloc::vec::Vec<u8>,
 }
 
+impl Coin {
+    /// Output value in satoshis (Bitcoin Core `CTxOut::nValue`).
+    pub const fn value(&self) -> u64 {
+        self.sats
+    }
+
+    /// Locking script bytes (Bitcoin Core `CTxOut::scriptPubKey`).
+    pub fn script_pubkey(&self) -> &[u8] {
+        &self.script
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub key: OutPoint,
@@ -32,5 +184,76 @@ pub enum Error {
     Unsupported(&'static str),
 }
 
+impl Error {
+    /// Returns the stable Bitcoin Core / consensus rejection reason code.
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Invalid(r) | Self::Deferred(r) | Self::Unsupported(r) => r,
+        }
+    }
+
+    pub const fn is_invalid(&self) -> bool {
+        matches!(self, Self::Invalid(_))
+    }
+
+    pub const fn is_deferred(&self) -> bool {
+        matches!(self, Self::Deferred(_))
+    }
+
+    pub const fn is_unsupported(&self) -> bool {
+        matches!(self, Self::Unsupported(_))
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(r) => write!(f, "invalid: {r}"),
+            Self::Deferred(r) => write!(f, "deferred: {r}"),
+            Self::Unsupported(r) => write!(f, "unsupported: {r}"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
 pub(crate) const MAX_MONEY: u64 = 2_100_000_000_000_000;
 pub(crate) const OP_TRUE: u8 = 0x51;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    #[test]
+    fn hash_newtypes_roundtrip_display_and_wire_order() {
+        let genesis = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+        let bh = BlockHash::from_display_hex(genesis).unwrap();
+        assert_eq!(bh.as_wire_bytes()[0], 0x6f);
+        assert_eq!(bh.as_wire_bytes()[31], 0x00);
+        assert_eq!(format!("{bh}"), genesis);
+        assert_eq!(
+            Txid::from_wire_bytes(bh.to_wire_bytes()).as_wire_bytes(),
+            bh.as_wire_bytes()
+        );
+        assert_eq!(
+            format!("{}", Wtxid::from_display_hex(genesis).unwrap()),
+            genesis
+        );
+    }
+
+    #[test]
+    fn hash_newtypes_reject_uppercase_and_bad_length() {
+        assert_eq!(BlockHash::from_display_hex("00"), Err(HexError::Length));
+        let upper = "000000000019D6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+        assert_eq!(BlockHash::from_display_hex(upper), Err(HexError::Digit));
+    }
+
+    #[test]
+    fn error_helpers_and_display() {
+        let e = Error::Invalid("bad-txns-BIP30");
+        assert!(e.is_invalid() && !e.is_deferred() && !e.is_unsupported());
+        assert_eq!(e.reason(), "bad-txns-BIP30");
+        assert_eq!(format!("{e}"), "invalid: bad-txns-BIP30");
+    }
+}

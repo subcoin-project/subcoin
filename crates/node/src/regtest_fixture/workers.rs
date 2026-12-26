@@ -229,10 +229,10 @@ impl Workers {
 
     pub(crate) fn finish(&mut self, id: u64) -> Result<()> {
         let Some(task) = self.tasks.get_mut(&id) else {
-            return Err(format!("unknown query worker {id}"));
+            return Err(format!("unknown query worker {id}").into());
         };
         let Some(PinState::Held { cmd }) = task.pin.take() else {
-            return Err(format!("query worker {id} is not held"));
+            return Err(format!("query worker {id} is not held").into());
         };
         let _ = cmd.send(());
         Ok(())
@@ -276,7 +276,7 @@ impl Workers {
 
     pub(crate) fn shutdown(mut self) -> Result<()> {
         if self.drain(SHUTDOWN_TIMEOUT) {
-            return Err("worker panicked during shutdown".to_string());
+            return Err("worker panicked during shutdown".into());
         }
         Ok(())
     }
@@ -300,11 +300,11 @@ impl Workers {
         F: FnOnce() -> Completion + Send + 'static,
     {
         if self.tasks.contains_key(&id) {
-            return Err(format!("duplicate worker task id {id}"));
+            return Err(format!("duplicate worker task id {id}").into());
         }
         let idx = pool.index();
         if self.busy[idx] >= pool.limit() {
-            return Err(format!("{} worker pool busy", pool.name()));
+            return Err(format!("{} worker pool busy", pool.name()).into());
         }
         let name = format!("sc-{}-{id}", pool.short());
         let handle = thread::Builder::new()

@@ -42,7 +42,7 @@ pub fn replay(manifest: &Path, case: &str, dir: &Path, trace: &Path) -> Result<(
                 format!("{:?}.{}", o.kind, o.request.sequence),
             ),
             sc::Reply::Reject(reason) => (sha256(reason.as_bytes()), reason.into()),
-            other => return Err(format!("unexpected replay outcome {other:?}")),
+            other => return Err(format!("unexpected replay outcome {other:?}").into()),
         };
         trace.row(op, "return", digest, pre, driver.position(), &detail)?;
     }

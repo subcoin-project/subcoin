@@ -22,20 +22,19 @@ fn parent(path: &Path) -> Result<File> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    File::open(p).map_err(|e| e.to_string())
+    Ok(File::open(p)?)
 }
 
 fn bind(path: &Path, expected: &[u8], resume: bool) -> Result<()> {
     if !resume {
         match File::create_new(path) {
             Ok(mut new) => {
-                new.write_all(expected)
-                    .and_then(|_| new.sync_all())
-                    .map_err(|e| e.to_string())?;
-                return parent(path)?.sync_all().map_err(|e| e.to_string());
+                new.write_all(expected).and_then(|_| new.sync_all())?;
+                parent(path)?.sync_all()?;
+                return Ok(());
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.into()),
         }
     }
     let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -60,7 +59,7 @@ fn position(r: &Replay, index: &Index, height: u32) -> Result<sc::Tip> {
         || tip.hash != index.hash(height)?
         || generation != u64::from(height) + 1
     {
-        return Err(format!("mainnet cursor mismatch at {height}"));
+        return Err(format!("mainnet cursor mismatch at {height}").into());
     }
     Ok(tip)
 }
@@ -108,8 +107,8 @@ fn event(
         hex(&r.digest),
         describe(pre),
         describe(post)
-    )
-    .map_err(|e| e.to_string())
+    )?;
+    Ok(())
 }
 
 /// Consume a length-prefixed stream starting at genesis, also on restart.
@@ -197,6 +196,6 @@ pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> 
     parent(trace)?.sync_all().map_err(|e| e.to_string())?;
     writeln!(log, "finish\t{id}\t{}\t{count}", describe(tip))
         .and_then(|_| log.flush())
-        .and_then(|_| log.get_ref().sync_all())
-        .map_err(|e| e.to_string())
+        .and_then(|_| log.get_ref().sync_all())?;
+    Ok(())
 }

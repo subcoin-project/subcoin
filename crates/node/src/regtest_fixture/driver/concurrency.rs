@@ -48,7 +48,10 @@ fn concurrency_pins_reads_and_cancelled_submits() {
         };
         assert_eq!(expected.remove(&op), Some(id));
     }
-    assert_eq!(d.begin_pin(132, &mut trace), Err("Busy".into()));
+    assert_eq!(
+        d.begin_pin(132, &mut trace).unwrap_err().to_string(),
+        "Busy"
+    );
 
     let (read_tx, read_rx) = mpsc::channel();
     let (sig_tx, sig_rx) = mpsc::channel();

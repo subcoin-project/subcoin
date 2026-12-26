@@ -37,11 +37,12 @@ fn advertised_services(active_height: u32, consecutive_count: u32) -> Result<u64
     match serving::advertise_window(active_height, consecutive_count, true, true, true) {
         AdvertiseDecision::InvalidInput => Err(format!(
             "invalid retained window: height={active_height} count={consecutive_count}"
-        )),
+        )
+        .into()),
         AdvertiseDecision::Valid(bits) if bits == NODE_NETWORK_LIMITED => Ok(LOCAL_SERVE_SERVICES),
         AdvertiseDecision::Valid(0) => Ok(NODE_NONE),
         AdvertiseDecision::Valid(other) => {
-            Err(format!("unexpected advertise_window bits: {other:#x}"))
+            Err(format!("unexpected advertise_window bits: {other:#x}").into())
         }
     }
 }
@@ -269,7 +270,7 @@ pub(super) fn run(addr: SocketAddr, queue: &SyncSender<Job>, stop: &AtomicBool) 
         id = id.checked_add(1).ok_or("session overflow")?;
         let start = Instant::now();
         if let Err(Failure::Host(e)) = exchange(addr, queue, stop, id) {
-            return Err(e);
+            return Err(e.into());
         }
         if start.elapsed() >= Duration::from_secs(10) {
             delay = 1

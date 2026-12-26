@@ -2,7 +2,7 @@ pub mod deep;
 mod pool;
 mod serve;
 
-use crate::{Result, btc, db, sc};
+use crate::{NodeError, Result, btc, db, sc};
 use std::{path::Path, sync::Arc};
 use subcoin_crypto::ScriptVerifier;
 
@@ -44,7 +44,7 @@ impl<T> Admission<T> {
     fn into_result(self) -> Result<T> {
         match self {
             Self::Accepted(value) => Ok(value),
-            Self::Refused(reason) => Err(reason),
+            Self::Refused(reason) => Err(NodeError::Refused(reason)),
         }
     }
 }
@@ -244,7 +244,9 @@ impl Replay {
         };
         match batch {
             Ok(batch) => Ok(Admission::Accepted(batch.tips().to_vec())),
-            Err(e @ sc::headers::BatchError::Unavailable) => Err(format!("header batch: {e:?}")),
+            Err(e @ sc::headers::BatchError::Unavailable) => {
+                Err(format!("header batch: {e:?}").into())
+            }
             Err(e) => Ok(Admission::Refused(format!("header batch: {e:?}"))),
         }
     }
@@ -253,7 +255,7 @@ impl Replay {
         let (tip, generation) = self.position()?;
         self.store
             .has_block(tip, generation, hash)
-            .map_err(|e| format!("block lookup: {e}"))
+            .map_err(|e| format!("block lookup: {e}").into())
     }
 
     pub fn create(dir: &Path, network: btc::flags::Network, genesis: &[u8]) -> Result<Self> {
@@ -587,7 +589,7 @@ impl Replay {
                 };
                 return self
                     .cancel_and_fence(rollback, t2, prev_gen, prev_tip)
-                    .map_err(|e| format!("{e}: {cause}"));
+                    .map_err(|e| NodeError::Fenced(format!("{e}: {cause}")));
             }
             Err(e) => return Err(self.fence(format!("persist: {e}"))),
         };
@@ -670,10 +672,10 @@ impl Replay {
         Ok(receipt)
     }
 
-    fn fence(&mut self, reason: impl std::fmt::Display) -> String {
+    fn fence(&mut self, reason: impl std::fmt::Display) -> NodeError {
         self.fenced = true;
         self.store.interrupt_writer();
-        format!("host: {reason}")
+        NodeError::Fenced(format!("host: {reason}"))
     }
 }
 

@@ -99,7 +99,7 @@ impl Owner<'_> {
             ))
             .map_err(|_| "driver unavailable")?;
         rx.recv_timeout(DEADLINE)
-            .map_err(|e| format!("driver reply: {e}"))
+            .map_err(|e| format!("driver reply: {e}").into())
     }
 }
 
@@ -115,6 +115,12 @@ impl From<String> for Failure {
     }
 }
 
+impl From<subcoin_node::NodeError> for Failure {
+    fn from(error: subcoin_node::NodeError) -> Self {
+        Self::Host(error.to_string())
+    }
+}
+
 fn classify_startup_sync(
     result: std::result::Result<(), Failure>,
     rpc_enabled: bool,
@@ -125,7 +131,7 @@ fn classify_startup_sync(
             eprintln!("subcoind: startup peer sync deferred ({e}); serving committed state");
             Ok(())
         }
-        Err(Failure::Peer(e) | Failure::Host(e)) => Err(e),
+        Err(Failure::Peer(e) | Failure::Host(e)) => Err(e.into()),
     }
 }
 
@@ -187,7 +193,8 @@ fn ensure_history(
     let mut parent = [0; 32];
     parent.copy_from_slice(&header[4..36]);
     if let Some(plan) = owner.call(Some(generation), move |c| c.deep_plan(parent))? {
-        let batch = super::history::fetch(addr, now()?, plan).map_err(Failure::Peer)?;
+        let batch =
+            super::history::fetch(addr, now()?, plan).map_err(|e| Failure::Peer(e.to_string()))?;
         if let Admission::Refused(e) =
             owner.call(Some(generation), move |c| c.restore_deep(batch, now()?))?
         {
@@ -282,7 +289,7 @@ fn session(
                     Err("header validation failed".into())
                 }
                 Err(e) => {
-                    validation = Err(Failure::Host(e));
+                    validation = Err(Failure::Host(e.to_string()));
                     Err("header validation failed".into())
                 }
             }
@@ -382,7 +389,7 @@ fn rpc(
                         | ErrorKind::ConnectionAborted
                         | ErrorKind::ConnectionReset
                 ) => {}
-            Err(e) => return Err(format!("rpc accept: {e}")),
+            Err(e) => return Err(format!("rpc accept: {e}").into()),
         }
     }
     Ok(())
@@ -406,7 +413,7 @@ fn refresh(
         }
         match round(&mut Owner::Running(queue), cfg, Some(&live)) {
             Ok(()) | Err(Failure::Peer(_)) => {}
-            Err(Failure::Host(e)) => return Err(e),
+            Err(Failure::Host(e)) => return Err(e.into()),
         }
     }
 }
@@ -431,7 +438,7 @@ pub(super) fn serve(chain: &mut Guarded, cfg: &Config, listener: TcpListener) ->
     let activities: Vec<_> = (0..capacity)
         .map(|_| Arc::new(Activity::default()))
         .collect();
-    let result = (|| {
+    let result: Result<()> = (|| {
         chain.call(Instant::now(), |_| {
             for (i, activity) in activities.iter().cloned().enumerate() {
                 let stop = stop.clone();
@@ -466,7 +473,7 @@ pub(super) fn serve(chain: &mut Guarded, cfg: &Config, listener: TcpListener) ->
             match rx.recv_timeout(POLL) {
                 Ok((start, job)) => chain.call(start, job)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(e) => return Err(format!("dispatch: {e}")),
+                Err(e) => return Err(format!("dispatch: {e}").into()),
             }
         }
     })();
@@ -546,7 +553,10 @@ mod tests {
         assert_eq!(after, tip(&mut chain).unwrap());
 
         let stale = thread::spawn(move || Owner::Running(&tx).call(Some(1), tip));
-        assert_eq!(drive(&mut chain).unwrap_err(), "stale peer work");
+        assert_eq!(
+            drive(&mut chain).unwrap_err().to_string(),
+            "stale peer work"
+        );
         assert!(stale.join().unwrap().is_err());
         drop(chain);
         std::fs::remove_dir_all(path).unwrap();
@@ -684,7 +694,9 @@ mod tests {
         let stale_stop = stop.clone();
         let stale = thread::spawn(move || prune_live(&stale_tx, g, &stale_stop));
         assert_eq!(
-            rx.recv_timeout(DEADLINE).unwrap().1(&mut chain).unwrap_err(),
+            rx.recv_timeout(DEADLINE).unwrap().1(&mut chain)
+                .unwrap_err()
+                .to_string(),
             "stale peer work"
         );
         assert!(matches!(stale.join().unwrap(), Err(Failure::Host(_))));

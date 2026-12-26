@@ -1,5 +1,9 @@
 //! A consistent package still needs an external digest pin and independent block validation.
-use crate::{Result, btc::flags::Network, sc::lineage::Lineage};
+use crate::{
+    Result,
+    btc::{self, flags::Network},
+    sc::lineage::Lineage,
+};
 use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, Read},
@@ -96,18 +100,22 @@ impl Index {
             let mut fields = row.split(',');
             let mut next = || fields.next().ok_or("missing index field");
             let height = number(next()?)?;
-            let block_hash = hex32(next()?, true)?;
-            let parent = hex32(next()?, true)?;
+            let block_hash = btc::BlockHash::from_display_hex(next()?)
+                .map_err(|e| e.to_string())?
+                .to_wire_bytes();
+            let parent = btc::BlockHash::from_display_hex(next()?)
+                .map_err(|e| e.to_string())?
+                .to_wire_bytes();
             let len = number(next()?)?;
-            let sha256 = hex32(next()?, false)?;
+            let sha256 = raw_sha256_hex(next()?)?;
             if fields.next().is_some()
                 || height as usize != entries.len()
                 || !(81..=4_000_000).contains(&len)
             {
-                return Err(format!("invalid index row at height {}", entries.len()));
+                return Err(format!("invalid index row at height {}", entries.len()).into());
             }
             if parent != entries.last().map_or([0; 32], |prev| prev.hash) {
-                return Err(format!("index parent mismatch at {height}"));
+                return Err(format!("index parent mismatch at {height}").into());
             }
             if height == 0 {
                 let genesis = Lineage::genesis_bytes(Network::Mainnet);
@@ -140,7 +148,7 @@ impl Index {
     fn entry(&self, height: u32) -> Result<&Entry> {
         self.entries
             .get(height as usize)
-            .ok_or_else(|| format!("height {height} outside index"))
+            .ok_or_else(|| format!("height {height} outside index").into())
     }
 
     pub(super) fn hash(&self, height: u32) -> Result<[u8; 32]> {
@@ -157,7 +165,7 @@ impl Index {
         src.read_exact(&mut len)
             .map_err(|e| format!("block {height} length: {e}"))?;
         if u32::from_be_bytes(len) != entry.len {
-            return Err(format!("block {height} length mismatch"));
+            return Err(format!("block {height} length mismatch").into());
         }
         let mut raw = Vec::new();
         raw.try_reserve_exact(entry.len as usize)
@@ -166,10 +174,10 @@ impl Index {
         src.read_exact(&mut raw)
             .map_err(|e| format!("block {height} data: {e}"))?;
         if hash(&raw) != entry.sha256 {
-            return Err(format!("block {height} digest mismatch"));
+            return Err(format!("block {height} digest mismatch").into());
         }
         if hash(&hash(&raw[..80])) != entry.hash {
-            return Err(format!("block {height} header mismatch"));
+            return Err(format!("block {height} header mismatch").into());
         }
         let parent = if height == 0 {
             [0; 32]
@@ -177,7 +185,7 @@ impl Index {
             self.hash(height - 1)?
         };
         if raw[4..36] != parent {
-            return Err(format!("block {height} parent mismatch"));
+            return Err(format!("block {height} parent mismatch").into());
         }
         Ok(raw)
     }
@@ -190,7 +198,7 @@ fn number(s: &str) -> Result<u32> {
     s.parse().map_err(|_| "invalid index integer".into())
 }
 
-fn hex32(s: &str, reverse: bool) -> Result<[u8; 32]> {
+fn raw_sha256_hex(s: &str) -> Result<[u8; 32]> {
     if s.len() != 64
         || !s
             .bytes()
@@ -201,9 +209,6 @@ fn hex32(s: &str, reverse: bool) -> Result<[u8; 32]> {
     let mut out = [0; 32];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
-    }
-    if reverse {
-        out.reverse();
     }
     Ok(out)
 }

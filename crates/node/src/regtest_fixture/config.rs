@@ -49,7 +49,7 @@ impl Plan {
         let mut items = Vec::with_capacity(selected.len());
         for id in selected {
             if !is_safe_id(&id) {
-                return Err(format!("unsafe fixture id: {id}"));
+                return Err(format!("unsafe fixture id: {id}").into());
             }
             let expected = records
                 .get(&id)
@@ -87,25 +87,25 @@ fn case_ids(case: &str) -> Result<Vec<String>> {
             }
             Ok(ids)
         }
-        _ => Err(format!("unknown case: {case}")),
+        _ => Err(format!("unknown case: {case}").into()),
     }
 }
 
 fn validate_manifest_path(manifest: &Path) -> Result<PathBuf> {
     if manifest.as_os_str().is_empty() {
-        return Err("empty manifest path".to_owned());
+        return Err("empty manifest path".to_owned().into());
     }
     let raw = manifest.as_os_str().as_encoded_bytes();
     if raw.ends_with(b"/") || raw.ends_with(b"\\") {
-        return Err("manifest path must name a file".to_owned());
+        return Err("manifest path must name a file".into());
     }
     for comp in manifest.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err("path escape in manifest path".to_owned());
+            return Err("path escape in manifest path".into());
         }
     }
     if manifest.file_name() != Some(OsStr::new(MANIFEST_NAME)) {
-        return Err("unexpected manifest basename".to_owned());
+        return Err("unexpected manifest basename".into());
     }
     let parent = manifest.parent().unwrap_or_else(|| Path::new(""));
     let dir = if parent.as_os_str().is_empty() {
@@ -130,7 +130,7 @@ fn check_non_symlink_dir(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("{e:?}"))?;
     let ft = meta.file_type();
     if ft.is_symlink() || !ft.is_dir() {
-        return Err(format!("invalid directory: {}", dir.display()));
+        return Err(format!("invalid directory: {}", dir.display()).into());
     }
     Ok(())
 }
@@ -138,17 +138,14 @@ fn check_non_symlink_dir(dir: &Path) -> Result<()> {
 fn check_regular_metadata(meta: &fs::Metadata, max_bytes: usize, path: &Path) -> Result<()> {
     let ft = meta.file_type();
     if ft.is_symlink() || !ft.is_file() {
-        return Err(format!("not a regular file: {}", path.display()));
+        return Err(format!("not a regular file: {}", path.display()).into());
     }
     #[cfg(unix)]
     if meta.nlink() != 1 {
-        return Err(format!("hardlinked file rejected: {}", path.display()));
+        return Err(format!("hardlinked file rejected: {}", path.display()).into());
     }
     if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "file exceeds {max_bytes} bytes: {}",
-            path.display()
-        ));
+        return Err(format!("file exceeds {max_bytes} bytes: {}", path.display()).into());
     }
     Ok(())
 }
@@ -170,7 +167,7 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     check_regular_metadata(&fmeta, max_bytes, path)?;
     #[cfg(unix)]
     if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-        return Err(format!("file changed during open: {}", path.display()));
+        return Err(format!("file changed during open: {}", path.display()).into());
     }
 
     let cap = usize::try_from(fmeta.len()).map_err(|e| format!("{e:?}"))?;
@@ -181,13 +178,10 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("{e:?}")),
+            Err(e) => return Err(format!("{e:?}").into()),
         };
         if buf.len().saturating_add(n) > max_bytes {
-            return Err(format!(
-                "file exceeds {max_bytes} bytes: {}",
-                path.display()
-            ));
+            return Err(format!("file exceeds {max_bytes} bytes: {}", path.display()).into());
         }
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -196,16 +190,16 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
 
 fn parse_manifest(raw: &[u8]) -> Result<BTreeMap<String, String>> {
     if raw.len() > MAX_MANIFEST_BYTES {
-        return Err(format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes"));
+        return Err(format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes").into());
     }
     if raw.last() != Some(&b'\n') {
-        return Err("manifest must end with LF".to_owned());
+        return Err("manifest must end with LF".into());
     }
     if raw
         .iter()
         .any(|&b| b != b'\n' && b != b'\t' && !b.is_ascii_graphic())
     {
-        return Err("manifest contains non-ASCII or control characters".to_owned());
+        return Err("manifest contains non-ASCII or control characters".into());
     }
     let text = std::str::from_utf8(raw).map_err(|e| format!("{e:?}"))?;
     let body = text
@@ -215,37 +209,38 @@ fn parse_manifest(raw: &[u8]) -> Result<BTreeMap<String, String>> {
     let mut entries = BTreeMap::new();
     for (idx, line) in body.split('\n').enumerate() {
         if idx >= MANIFEST_LINES {
-            return Err(format!("manifest exceeds {MANIFEST_LINES} lines"));
+            return Err(format!("manifest exceeds {MANIFEST_LINES} lines").into());
         }
         let fields = split_nine(line, idx + 1)?;
         if fields.contains(&"") {
-            return Err(format!("manifest line {} has empty field", idx + 1));
+            return Err(format!("manifest line {} has empty field", idx + 1).into());
         }
         let [id, _, bin_digest, _, height, tip, work, coins, coins_digest] = fields;
         if !is_safe_id(id) || !is_known_id(id) {
-            return Err(format!("unexpected manifest id: {id}"));
+            return Err(format!("unexpected manifest id: {id}").into());
         }
         if !height.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid height in manifest line {}", idx + 1));
+            return Err(format!("invalid height in manifest line {}", idx + 1).into());
         }
         let coins_ok =
             (coins == "-" && coins_digest == "-") || (coins != "-" && is_lower_hex64(coins_digest));
         if !is_lower_hex64(bin_digest) || !is_lower_hex64(tip) || !is_lower_hex64(work) || !coins_ok
         {
-            return Err(format!("invalid digest in manifest line {}", idx + 1));
+            return Err(format!("invalid digest in manifest line {}", idx + 1).into());
         }
         if entries
             .insert(id.to_owned(), bin_digest.to_owned())
             .is_some()
         {
-            return Err(format!("duplicate manifest id: {id}"));
+            return Err(format!("duplicate manifest id: {id}").into());
         }
     }
     if entries.len() != MANIFEST_LINES {
         return Err(format!(
             "expected {MANIFEST_LINES} manifest lines, got {}",
             entries.len()
-        ));
+        )
+        .into());
     }
     Ok(entries)
 }
@@ -259,7 +254,7 @@ fn split_nine(line: &str, line_no: usize) -> Result<[&str; 9]> {
             .ok_or_else(|| format!("manifest line {line_no} must have 9 fields"))?;
     }
     if parts.next().is_some() {
-        return Err(format!("manifest line {line_no} must have 9 fields"));
+        return Err(format!("manifest line {line_no} must have 9 fields").into());
     }
     Ok(fields)
 }
@@ -288,14 +283,12 @@ fn is_lower_hex64(s: &str) -> bool {
 
 fn verify_digest(bytes: &[u8], expected_hex: &str) -> Result<btc::Hash> {
     if !is_lower_hex64(expected_hex) {
-        return Err("invalid expected digest".to_owned());
+        return Err("invalid expected digest".into());
     }
     let digest = subcoin_crypto::sha256(bytes);
     let actual = crate::hex(&digest);
     if actual != expected_hex {
-        return Err(format!(
-            "digest mismatch: expected {expected_hex}, got {actual}"
-        ));
+        return Err(format!("digest mismatch: expected {expected_hex}, got {actual}").into());
     }
     Ok(digest)
 }
@@ -340,7 +333,7 @@ mod tests {
         dup_ids[pos] = "a101".to_owned();
         let dup: String = dup_ids.iter().map(|id| sample_row(id, &digest)).collect();
         let err = parse_manifest(dup.as_bytes()).unwrap_err();
-        assert!(err.contains("duplicate"));
+        assert!(err.to_string().contains("duplicate"));
     }
 
     #[test]
