@@ -1,7 +1,9 @@
 [package]
 name = "subcoin-consensus"
-version = "0.1.0"
-edition = "2024"
+description = "Pure no_std Bitcoin Core v31.0 consensus rules and Script/Tapscript VM"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(subcoin_leaf)'] }
+[lints]
+workspace = true

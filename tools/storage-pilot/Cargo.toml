@@ -1,8 +1,12 @@
 [package]
 name = "storage-pilot"
-version = "0.1.0"
-edition = "2024"
-publish = false
+description = "Isolated SQLite WAL cost and late-write benchmark harness"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
-rusqlite = "=0.32.1"
+rusqlite.workspace = true
+
+[lints]
+workspace = true

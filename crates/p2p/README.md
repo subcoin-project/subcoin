@@ -20,6 +20,6 @@ use subcoin_p2p::{message, session, wire};
 Malformed frames, bad checksums, oversize payloads, and unsupported feature offers are rejected without panicking or fabricating peer authority.
 
 ## Safety & Verification
-- `unsafe`: none · **Dependencies:** `subcoin-consensus` (`default-features = false`; imports only `Crypto` and `compact`).
+- `#![forbid(unsafe_code)]` (workspace lint) · **Dependencies:** `subcoin-consensus` (`default-features = false`; imports only `Crypto` and `compact`).
 - **Verified:** Verus proofs + 1-to-1 MIR erasure (`xtask erasure --scope native`) on `budget.rs`, `serving.rs`, `options.rs`, `reservation.rs`; `NET-*` conformance rules (`xtask check-rule`); live two-Core-peer scenarios and malformed-frame controls.
 - **Trusted boundary:** OS TCP transport and socket timing (`TR-NET`), and public-internet DoS hardening (out of current scope).

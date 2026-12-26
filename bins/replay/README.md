@@ -20,6 +20,6 @@ subcoin-replay \
 Returns exit code `0` only when the full stream, manifest hashes, exact EOF, checkpoints, and trace sync succeed.
 
 ## Safety & Verification
-- `unsafe`: none · **Dependencies:** `subcoin-node` (`default-features = false`).
+- `#![forbid(unsafe_code)]` (workspace lint) · **Dependencies:** `subcoin-node` (`default-features = false`).
 - **Verified:** CLI argument unit tests, full mainnet differential replay against Bitcoin Core `v31.0` (synchronized UTXO cuts + reject controls), and TLC `fork` trace projection (`xtask model --suite all`).
 - **Trusted boundary:** external block-fetching scripts and OS I/O (`TR-IO`, `TR-HISTORY`).

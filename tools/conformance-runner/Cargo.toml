@@ -1,8 +1,12 @@
 [package]
 name = "conformance-runner"
-version = "0.1.0"
-edition = "2024"
-publish = false
+description = "UTXO-001 conformance fixture runner for subcoin-consensus"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
-subcoin-consensus = { path = "../../crates/consensus", default-features = false }
+subcoin-consensus.workspace = true
+
+[lints]
+workspace = true

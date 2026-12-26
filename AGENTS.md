@@ -21,6 +21,7 @@ Whenever a change establishes or modifies a boundary, term, convention, lint, tr
 
 ## Required Checks Before Merging Code Changes
 ```bash
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo test --workspace --all-targets --offline --locked
 cargo run --release --offline --locked -p xtask -- boundaries

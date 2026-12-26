@@ -1,10 +1,14 @@
 [package]
 name = "subcoind"
-version = "0.1.0"
-edition = "2024"
-publish = false
+description = "Subcoin v2 full-node daemon shell (outbound-only P2P and local RPC)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
-subcoin-node = { path = "../../crates/node", default-features = false }
-subcoin-p2p = { path = "../../crates/p2p", default-features = false }
-subcoin-rpc = { path = "../../crates/rpc", default-features = false }
+subcoin-node.workspace = true
+subcoin-p2p.workspace = true
+subcoin-rpc.workspace = true
+
+[lints]
+workspace = true

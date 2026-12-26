@@ -22,6 +22,6 @@ let anchor = direct.issue(now_secs)?;
 Errors are typed via `Fault` (`Busy`, `Stale`, `Unavailable`, `Expired`, `Fenced`, `Conflict`, `Retired`, `Corrupt`, `Overflow`, `Unsupported`, `NoService`).
 
 ## Safety & Verification
-- `#![no_std]` (with `alloc`) · `unsafe`: none · **Dependencies:** `subcoin-consensus` (`default-features = false`).
+- `#![no_std]` (with `alloc`) · `#![forbid(unsafe_code)]` (workspace lint) · **Dependencies:** `subcoin-consensus` (`default-features = false`).
 - **Verified:** Verus proofs for selection (`verify --scope selection`), publication/atomic/journal/undo/outcomes/readers (`verify --scope fragments`), and `9` native chainstate leaf modules; 1-to-1 MIR erasure (`xtask erasure --scope native`); TLC models (`Node`, `Storage`, `Ledger`, `NativeTrace`).
 - **Trusted boundary:** physical SQLite atomicity/fsync (`TR-SQLITE`) and host scheduling (`TR-IO`, `TR-NET`).

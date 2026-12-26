@@ -16,3 +16,36 @@ members = [
     "tools/storage-pilot",
     "tools/xtask",
 ]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+subcoin-chainstate = { path = "crates/chainstate", default-features = false }
+subcoin-consensus = { path = "crates/consensus", default-features = false }
+subcoin-node = { path = "crates/node", default-features = false }
+subcoin-p2p = { path = "crates/p2p", default-features = false }
+subcoin-rpc = { path = "crates/rpc", default-features = false }
+subcoin-storage = { path = "crates/storage", default-features = false }
+
+csv = "=1.4.0"
+ripemd = "=0.1.3"
+rusqlite = "=0.32.1"
+secp256k1 = { version = "=0.31.1", default-features = false, features = ["alloc"] }
+serde_json = "=1.0.157"
+sha1 = "=0.10.7"
+sha2 = "=0.10.9"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(subcoin_leaf)'] }
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

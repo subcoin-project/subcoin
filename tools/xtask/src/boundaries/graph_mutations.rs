@@ -57,4 +57,22 @@ fn graph_mutations() {
     let sha = package_id(&meta, "sha2");
     node(&mut bad, &sha)["deps"][0]["dep_kinds"][0]["kind"] = json!("build");
     reject(&root, &bad, "unapproved registry build code");
+
+    let mut bad = meta.clone();
+    bad["packages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["name"] == "subcoin-consensus")
+        .unwrap()["publish"] = Value::Null;
+    reject(&root, &bad, "member must set publish = false");
+
+    let mut bad = meta.clone();
+    bad["packages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["name"] == "subcoin-consensus")
+        .unwrap()["description"] = json!("   ");
+    reject(&root, &bad, "member missing description");
 }

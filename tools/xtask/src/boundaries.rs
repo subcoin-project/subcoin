@@ -31,6 +31,7 @@ impl Dep {
 struct Member {
     name: &'static str,
     dir: &'static str,
+    no_std: bool,
     deps: &'static [Dep],
 }
 
@@ -38,6 +39,7 @@ const MEMBERS: [Member; 14] = [
     Member {
         name: "subcoind",
         dir: "bins/subcoind",
+        no_std: false,
         deps: &[
             Dep::Local("subcoin-node", "crates/node", false),
             Dep::Local("subcoin-p2p", "crates/p2p", false),
@@ -47,6 +49,7 @@ const MEMBERS: [Member; 14] = [
     Member {
         name: "subcoin-rpc",
         dir: "crates/rpc",
+        no_std: false,
         deps: &[
             Dep::Local("subcoin-consensus", "crates/consensus", false),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
@@ -55,11 +58,13 @@ const MEMBERS: [Member; 14] = [
     Member {
         name: "subcoin-p2p",
         dir: "crates/p2p",
+        no_std: false,
         deps: &[Dep::Local("subcoin-consensus", "crates/consensus", false)],
     },
     Member {
         name: "subcoin-node",
         dir: "crates/node",
+        no_std: false,
         deps: &[
             Dep::Local("subcoin-consensus", "crates/consensus", false),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
@@ -73,11 +78,13 @@ const MEMBERS: [Member; 14] = [
     Member {
         name: "subcoin-replay",
         dir: "bins/replay",
+        no_std: false,
         deps: &[Dep::Local("subcoin-node", "crates/node", false)],
     },
     Member {
         name: "scenarios",
         dir: "tests/scenarios",
+        no_std: false,
         deps: &[
             Dep::Local("subcoin-p2p", "crates/p2p", false),
             Dep::Local("subcoin-consensus", "crates/consensus", false),
@@ -90,6 +97,7 @@ const MEMBERS: [Member; 14] = [
     Member {
         name: "fault-driver",
         dir: "tools/fault-driver",
+        no_std: false,
         deps: &[
             Dep::Local("subcoin-consensus", "crates/consensus", false),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
@@ -101,16 +109,19 @@ const MEMBERS: [Member; 14] = [
     Member {
         name: "oracle",
         dir: "tools/oracle",
+        no_std: false,
         deps: &[Dep::CratesIo("sha2", "0.10.9")],
     },
     Member {
         name: "subcoin-chainstate",
         dir: "crates/chainstate",
+        no_std: true,
         deps: &[Dep::Local("subcoin-consensus", "crates/consensus", false)],
     },
     Member {
         name: "subcoin-storage",
         dir: "crates/storage",
+        no_std: false,
         deps: &[
             Dep::CratesIo("rusqlite", "0.32.1"),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
@@ -120,6 +131,7 @@ const MEMBERS: [Member; 14] = [
     Member {
         name: "xtask",
         dir: "tools/xtask",
+        no_std: false,
         deps: &[
             Dep::Local("subcoin-storage", "crates/storage", false),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
@@ -135,16 +147,19 @@ const MEMBERS: [Member; 14] = [
     Member {
         name: "storage-pilot",
         dir: "tools/storage-pilot",
+        no_std: false,
         deps: &[Dep::CratesIo("rusqlite", "0.32.1")],
     },
     Member {
         name: "subcoin-consensus",
         dir: "crates/consensus",
+        no_std: true,
         deps: &[],
     },
     Member {
         name: "conformance-runner",
         dir: "tools/conformance-runner",
+        no_std: false,
         deps: &[Dep::Local("subcoin-consensus", "crates/consensus", false)],
     },
 ];
@@ -343,7 +358,32 @@ fn validate(root: &Path, meta: &Value) -> Result<(), Box<dyn Error>> {
                     "duplicate workspace member",
                 )?;
                 by_id.insert(id, idx);
-                check_manifest_deps(p, &MEMBERS[idx], root)?;
+                let publish_disabled = p
+                    .get("publish")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+                ok(publish_disabled, "member must set publish = false")?;
+                let has_desc = p
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| !d.trim().is_empty());
+                ok(has_desc, "member missing description")?;
+                let m = &MEMBERS[idx];
+                if m.dir.starts_with("crates/") || m.dir.starts_with("bins/") {
+                    let readme = root.join(m.dir).join("README.md");
+                    let has_readme = fs::read_to_string(&readme)
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    ok(has_readme, "member missing README.md")?;
+                }
+                if m.no_std {
+                    let lib = fs::read_to_string(root.join(m.dir).join("src/lib.rs"))?;
+                    ok(
+                        lib.lines().any(|line| line.trim() == "#![no_std]"),
+                        "pure member missing #![no_std]",
+                    )?;
+                }
+                check_manifest_deps(p, m, root)?;
             }
             Some(Value::String(src)) if src == CRATES_IO && !members.contains(id) => {
                 ok(!forbidden(name), "forbidden package")?;
