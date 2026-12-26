@@ -197,8 +197,13 @@ fn read_fixture(path: &Path, limit: u64) -> Result<Vec<u8>> {
     )?;
     let mut opts = OpenOptions::new();
     opts.read(true);
+    // Prevent FIFO stalls and symlink races at open time (Darwin / Linux UAPI fcntl.h).
     #[cfg(target_os = "macos")]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, 0x0104); // Darwin O_NOFOLLOW | O_NONBLOCK
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, 0x0104);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, 0o4000 | 0o400000);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, 0o4000 | 0o100000);
     let file = opts.open(path).map_err(err)?;
     let meta = file.metadata().map_err(err)?;
     ensure(

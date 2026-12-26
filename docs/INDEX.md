@@ -52,5 +52,5 @@ Single navigation hub and canonical-home map for all repository documentation. *
 ## 5. Verification, Trust & Mechanical Gates
 - **Trust & correspondence:** [verification/trusted.csv](../verification/trusted.csv) · [verification/correspondence.csv](../verification/correspondence.csv) · [verification/pins.toml](../verification/pins.toml)
 - **Formal models:** `verification/verus/` · `verification/tla/`
-- **Resource & dependency gates:** [budgets.toml](../budgets.toml) · [tools/xtask/src/boundaries.rs](../tools/xtask/src/boundaries.rs) · [tools/xtask/src/boundaries/build-code.txt](../tools/xtask/src/boundaries/build-code.txt)
+- **Resource & dependency gates:** [verification/budgets.toml](../verification/budgets.toml) · [tools/xtask/src/boundaries.rs](../tools/xtask/src/boundaries.rs) · [tools/xtask/src/boundaries/build-code.txt](../tools/xtask/src/boundaries/build-code.txt)
 - **Language profile & fixtures:** `profiles/rust/` · [fixtures/reference/history.md](../fixtures/reference/history.md) · [fixtures/reference/regtest.md](../fixtures/reference/regtest.md) · [fixtures/script/core/README.md](../fixtures/script/core/README.md)

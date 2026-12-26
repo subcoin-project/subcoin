@@ -3,9 +3,7 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::{Result, btc};
@@ -156,12 +154,13 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
 
     let mut opts = OpenOptions::new();
     opts.read(true);
+    // Prevent FIFO stalls and symlink races at open time (Darwin / Linux UAPI fcntl.h).
     #[cfg(target_os = "macos")]
-    {
-        const O_NONBLOCK: i32 = 0x0004;
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NONBLOCK | O_NOFOLLOW);
-    }
+    opts.custom_flags(0x0004 | 0x0100);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    opts.custom_flags(0o4000 | 0o400000);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    opts.custom_flags(0o4000 | 0o100000);
     let mut file = opts.open(path).map_err(|e| format!("{e:?}"))?;
     let fmeta = file.metadata().map_err(|e| format!("{e:?}"))?;
     check_regular_metadata(&fmeta, max_bytes, path)?;

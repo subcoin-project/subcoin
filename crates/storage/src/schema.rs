@@ -87,14 +87,15 @@ pub(crate) fn connect(path: &Path, fresh: bool, read_only: bool) -> Result<Conne
     let mode: String = db.query_row(mode_sql, [], |row| row.get(0))?;
     require(mode.eq_ignore_ascii_case("wal"))?;
 
-    db.execute_batch(
+    let mmap_bytes = sqlite_mmap_bytes();
+    db.execute_batch(&format!(
         "PRAGMA synchronous = FULL;
          PRAGMA fullfsync = ON;
          PRAGMA checkpoint_fullfsync = ON;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = 34359738368;",
-    )?;
+         PRAGMA mmap_size = {mmap_bytes};"
+    ))?;
     require(pragma_i64(&db, "PRAGMA synchronous")? == 2)?;
     require(pragma_i64(&db, "PRAGMA fullfsync")? == 1)?;
     require(pragma_i64(&db, "PRAGMA checkpoint_fullfsync")? == 1)?;
@@ -103,15 +104,37 @@ pub(crate) fn connect(path: &Path, fresh: bool, read_only: bool) -> Result<Conne
     if read_only {
         db.execute_batch("PRAGMA query_only = ON;")?;
     } else {
-        db.execute_batch(
-            "PRAGMA cache_size = -8388608;
-             PRAGMA wal_autocheckpoint = 131072;",
-        )?;
+        let cache_kib = sqlite_cache_kib();
+        db.execute_batch(&format!(
+            "PRAGMA cache_size = -{cache_kib};
+             PRAGMA wal_autocheckpoint = 131072;"
+        ))?;
     }
     require(pragma_i64(&db, "PRAGMA query_only")? == i64::from(read_only))?;
     require(db.is_autocommit())?;
 
     Ok(db)
+}
+
+const DEFAULT_MMAP_BYTES: u64 = 34_359_738_368;
+const DEFAULT_CACHE_KIB: u64 = 8_388_608;
+const MAX_MMAP_BYTES: u64 = 137_438_953_472;
+const MAX_CACHE_KIB: u64 = 67_108_864;
+
+fn parse_bounded_u64(raw: Option<&str>, default: u64, max: u64) -> u64 {
+    raw.and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n <= max)
+        .unwrap_or(default)
+}
+
+fn sqlite_mmap_bytes() -> u64 {
+    let raw = std::env::var("SUBCOIN_SQLITE_MMAP_BYTES").ok();
+    parse_bounded_u64(raw.as_deref(), DEFAULT_MMAP_BYTES, MAX_MMAP_BYTES)
+}
+
+fn sqlite_cache_kib() -> u64 {
+    let raw = std::env::var("SUBCOIN_SQLITE_CACHE_KIB").ok();
+    parse_bounded_u64(raw.as_deref(), DEFAULT_CACHE_KIB, MAX_CACHE_KIB)
 }
 
 pub(crate) fn create(db: &Connection, genesis: sc::Tip) -> Result<()> {

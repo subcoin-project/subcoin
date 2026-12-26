@@ -37,12 +37,13 @@ impl Index {
         }
         let mut opts = OpenOptions::new();
         opts.read(true);
+        // Prevent FIFO stalls and symlink races at open time (Darwin / Linux UAPI fcntl.h).
         #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Darwin O_NONBLOCK | O_NOFOLLOW. A replaced FIFO must not stall replay.
-            opts.custom_flags(0x0004 | 0x0100);
-        }
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, 0x0004 | 0x0100);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, 0o4000 | 0o400000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, 0o4000 | 0o100000);
         let file = opts.open(path).map_err(|e| e.to_string())?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
         #[cfg(unix)]

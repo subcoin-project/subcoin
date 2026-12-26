@@ -8,7 +8,12 @@ use std::process::Command;
 use std::{env, fs};
 
 pub(super) const SLICE_SHA256: &str = include_str!("../../../verification/verus/slice.sha256");
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) const VERUS_TOOLCHAIN: &str = "1.100.1-aarch64-apple-darwin";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) const VERUS_TOOLCHAIN: &str = "1.100.1-x86_64-unknown-linux-gnu";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) const VERUS_TOOLCHAIN: &str = "1.100.1-aarch64-unknown-linux-gnu";
 const VERUS_COMMIT: &str = "7c69201dc9760da87be2306d74fc2f281a4fbf50";
 const SLICE_FILES: [&str; 7] = [
     "crates/consensus/src/codec.rs",

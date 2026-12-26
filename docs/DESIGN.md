@@ -29,7 +29,7 @@ Keep consensus and P2P vocabulary aligned with Bitcoin Core and BIPs, and keep S
 
 ## 4. Storage & Performance Guardrails
 - Subcoin uses embedded SQLite ([crates/storage/README.md](../crates/storage/README.md)) rather than a client/server DB (such as PostgreSQL) to maintain single-directory exclusive ownership, in-process durability verification, and a minimal TCB.
-- Performance optimizations (`ScriptCrypto::verify_batch`, SQLite `cache_size`/`mmap_size`/`wal_autocheckpoint`, `prepare_cached`) must preserve sequential observable semantics, all durability invariants in [crates/storage/README.md](../crates/storage/README.md), and [budgets.toml](../budgets.toml).
+- Performance optimizations (`ScriptCrypto::verify_batch`, SQLite `cache_size`/`mmap_size`/`wal_autocheckpoint`, `prepare_cached`) must preserve sequential observable semantics, all durability invariants in [crates/storage/README.md](../crates/storage/README.md), and [verification/budgets.toml](../verification/budgets.toml).
 
 ## 5. `UTXO-001` Slice Boundary
 - Keep the allocation-free `UTXO-001` (`#[cfg(subcoin_leaf)]`) slice isolated from native production paths until native correspondence ([correspondence.csv](../verification/correspondence.csv)) and `xtask` supersede every `UTXO-001` obligation.

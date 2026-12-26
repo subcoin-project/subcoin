@@ -11,7 +11,7 @@ When engineering tradeoffs conflict, resolve them strictly in this order:
 2. **Crash safety & durability** (enforced by [crates/storage](../crates/storage/README.md) and [docs/ARCHITECTURE.md](ARCHITECTURE.md)).
 3. **Formal verification & auditability** (Verus proofs, MIR erasure, TLC models, minimal TCB in [docs/SECURITY.md](SECURITY.md)).
 4. **Clarity & idiomatic Bitcoin/Rust structure** ([docs/DESIGN.md](DESIGN.md)).
-5. **Throughput & resource efficiency** — optimize freely **only** when priorities 1–3 remain completely intact and resource usage fits [budgets.toml](../budgets.toml).
+5. **Throughput & resource efficiency** — optimize freely **only** when priorities 1–3 remain completely intact and resource usage fits [verification/budgets.toml](../verification/budgets.toml).
 
 ## Supported Scope
 - **Networks & Rules:** `mainnet-v31` and `regtest-v31` (plus the bounded `regtest-v31-plain` `UTXO-001` slice).
