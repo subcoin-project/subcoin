@@ -1,0 +1,34 @@
+# subcoin-storage
+
+Single-process SQLite v4 WAL persistence backend owning one private chainstate directory per `Store` instance.
+
+## Scope
+- **Owns:** exclusive `owner.lock`, SQLite v4 schema (`active`, `blocks`, `coins`, `meta`, `outcomes`, `pending`, `staging`), atomic execution of authorized `subcoin_chainstate::Write` permits, crash recovery (`reopen_native`, `resume_stream`), lease-bounded read-only WAL snapshots (`Gate`, `5,000 ms` deadline), and canonical `subcoin/coins/1` checkpoint export (`write_checkpoint`).
+- **Out of scope:** consensus validation, branch selection, multi-process shared writes, networking, and RPC framing.
+
+## Durability Pragmas (Canonical Home)
+Every connection enforces and reads back:
+- `PRAGMA journal_mode = WAL`
+- `PRAGMA synchronous = FULL` (`2`)
+- `PRAGMA fullfsync = ON` (`1`)
+- `PRAGMA checkpoint_fullfsync = ON` (`1`)
+- `PRAGMA foreign_keys = ON` (`1`)
+- `PRAGMA query_only = ON` on read-only snapshot connections
+
+Non-durability memory/checkpoint tuning: `PRAGMA temp_store = MEMORY`, `PRAGMA mmap_size = 34359738368` (`32 GiB`), writer `PRAGMA cache_size = -8388608` (`8 GiB` lazy), writer `PRAGMA wal_autocheckpoint = 131072` (`512 MiB`).
+
+## Usage
+```rust,ignore
+use subcoin_storage::Store;
+
+let (store, boot) = Store::create_native(dir, &genesis_lineage)?;
+let receipt = store.persist(write_permit)?; // atomic WAL commit; fence on StoreError::Uncertain
+let pin = store.pin_native()?;              // query_only=ON WAL snapshot with 5,000 ms deadline
+```
+
+Datadirs must be private (`0700`) with no external file truncation while open; callers must fence on `StoreError::Uncertain` until exclusive reopen.
+
+## Safety & Verification
+- `#![forbid(unsafe_code)]` · **Dependencies:** `rusqlite = "=0.32.1"`, `subcoin-chainstate`, `subcoin-consensus`.
+- **Verified:** `62` storage fault cuts (`xtask faults --suite storage`), crash-cut fault-driver matrix + outcome retirement + negative controls, schema DDL + `PRAGMA quick_check(1)` at open, and mainnet differential replay.
+- **Trusted boundary:** SQLite/OS filesystem implementation (`TR-SQLITE` in [trusted.csv](../../verification/trusted.csv)).

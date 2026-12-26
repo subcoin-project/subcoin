@@ -1,0 +1,34 @@
+# Product Principles & Scope (`subcoin-v2`)
+
+Canonical home for Subcoin v2's mission, reference pin, tradeoff priority order, supported scope, permanent non-goals, and deferred future scope.
+
+## Mission & Reference Pin
+Subcoin v2 is a clean-room, formally verified Bitcoin full validation node in Rust with a minimal trusted computing base (TCB), targeting exact consensus equivalence with **Bitcoin Core `v31.0`** (commit `6574cb40869b96b9ffc79c19dc8f4e467d60f321`; see [spec/mainnet.md](../spec/mainnet.md) and [spec/references/pins.csv](../spec/references/pins.csv)).
+
+## Priority Order (How to Resolve Tradeoffs)
+When engineering tradeoffs conflict, resolve them strictly in this order:
+1. **Consensus equivalence** with Bitcoin Core `v31.0` (`assumevalid=0`, full Script/Tapscript execution, deterministic error precedence).
+2. **Crash safety & durability** (enforced by [crates/storage](../crates/storage/README.md) and [docs/ARCHITECTURE.md](ARCHITECTURE.md)).
+3. **Formal verification & auditability** (Verus proofs, MIR erasure, TLC models, minimal TCB in [docs/SECURITY.md](SECURITY.md)).
+4. **Clarity & idiomatic Bitcoin/Rust structure** ([docs/DESIGN.md](DESIGN.md)).
+5. **Throughput & resource efficiency** — optimize freely **only** when priorities 1–3 remain completely intact and resource usage fits [budgets.toml](../budgets.toml).
+
+## Supported Scope
+- **Networks & Rules:** `mainnet-v31` and `regtest-v31` (plus the bounded `regtest-v31-plain` `UTXO-001` slice).
+- **Executables:**
+  - [subcoin-replay](../bins/replay/README.md) — deterministic offline historical replay with synchronized UTXO checkpoints.
+  - [subcoind](../bins/subcoind/README.md) — full-node daemon with outbound-only Bitcoin v1 P2P to explicit peer addresses, fork/reorg handling, block pruning (`288`-block floor), and local NDJSON `LOCAL-RPC`.
+- **Verification Tooling:** `xtask`, `fault-driver`, `oracle`, `conformance-runner`, and `storage-pilot`.
+
+## Permanent Non-Goals
+These contradict Subcoin v2's mission and are intentionally excluded:
+- **No `assumevalid`, hardcoded checkpoints, or assumeUTXO validation shortcuts** — every block validates fully from genesis.
+- **No custom networks or consensus/wire deviations** from pinned Bitcoin Core `v31.0` rules.
+- **No external blockchain SDKs** (`rust-bitcoin`, Substrate/Polkadot) or unreviewed build-time/proc-macro dependencies ([boundaries.rs](../tools/xtask/src/boundaries.rs)).
+
+## Not Yet Implemented (Deferred Future Scope)
+These are outside the current implementation ([spec/mainnet.md](../spec/mainnet.md)), though they may be designed, threat-modeled in [docs/SECURITY.md](SECURITY.md), and added in future phases:
+- **Public-internet P2P networking** (inbound listeners, DNS seed discovery, peer bucketing, eclipse/DoS hardening, compact blocks).
+- **Mempool, transaction relay, fee estimation, and mining/block templates.**
+- **Bitcoin Core JSON-RPC compatibility layer** ([crates/rpc](../crates/rpc/README.md) currently serves narrow, snapshot-pinned NDJSON `LOCAL-RPC` over a local socket).
+- **Wallet / key management** (or external wallet interfaces).
