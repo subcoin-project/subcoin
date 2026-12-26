@@ -18,7 +18,7 @@ fn checked_floor(db: &Connection, m: Meta) -> Result<u32> {
 
 fn read_retained_body(pin: &Pin, height: u32, hash: btc::Hash, audit: bool) -> Result<Vec<u8>> {
     pin.check()?;
-    let mut stmt = pin.db.prepare_cached(
+    let mut stmt = pin.db().prepare_cached(
         "SELECT b.tip,b.parent,b.body,CASE WHEN ?3 THEN b.undo END
          FROM active a JOIN blocks b ON b.hash=a.hash
          JOIN active p ON p.height=a.height-1 AND p.hash=b.parent
@@ -95,7 +95,7 @@ impl Store {
             if (pin.meta.tip, pin.meta.generation) != (tip, generation) {
                 return Err(Fault::Stale.into());
             }
-            read(&pin, checked_floor(&pin.db, pin.meta)?)
+            read(&pin, checked_floor(pin.db(), pin.meta)?)
         })();
         // An uncertain rollback overrides even a stale or expired request.
         pin.release()?;

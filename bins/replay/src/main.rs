@@ -182,7 +182,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> subcoin_node::Result<()> {
             &args.manifest,
             &args.datadir,
             &args.trace,
-            std::io::stdin().lock(),
+            std::io::BufReader::with_capacity(4 << 20, std::io::stdin()),
         ),
         Mode::Fixture(case) => {
             subcoin_node::regtest_fixture::replay(&args.manifest, case, &args.datadir, &args.trace)

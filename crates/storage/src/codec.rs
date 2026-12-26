@@ -174,10 +174,15 @@ pub(crate) fn parse_tip(bytes: &[u8]) -> Result<sc::Tip> {
     Ok(tip)
 }
 
-pub(crate) fn key(v: &btc::OutPoint) -> Vec<u8> {
-    let mut out = Vec::with_capacity(KEY_LEN);
-    write_key(&mut out, v);
+pub(crate) fn key_bytes(v: &btc::OutPoint) -> [u8; KEY_LEN] {
+    let mut out = [0u8; KEY_LEN];
+    out[..HASH_LEN].copy_from_slice(&v.txid);
+    out[HASH_LEN..].copy_from_slice(&v.vout.to_be_bytes());
     out
+}
+
+pub(crate) fn key(v: &btc::OutPoint) -> Vec<u8> {
+    key_bytes(v).to_vec()
 }
 
 pub(crate) fn parse_key(bytes: &[u8]) -> Result<btc::OutPoint> {

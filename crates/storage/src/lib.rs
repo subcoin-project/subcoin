@@ -88,11 +88,11 @@ struct Meta {
     namespace: u64,
 }
 
-// Truncate WAL in reader-free gaps at 512 MiB; engage non-blocking reader backpressure at 4 GiB;
-// refuse new write reservations at 16 GiB if a pinned reader prevents checkpointing.
-const WAL_SOFT_BYTES: u64 = 512 * 1024 * 1024;
+// Truncate WAL in reader-free gaps at configured soft limit (default 512 MiB, max 2 GiB);
+// engage non-blocking reader backpressure at 4 GiB; refuse new write reservations at 16 GiB.
 const WAL_HARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const WAL_CEILING_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub(crate) const MAX_POOLED_READERS: usize = 4;
 
 pub struct Store {
     network: Option<btc::flags::Network>,
@@ -104,6 +104,8 @@ pub struct Store {
     clock: Instant,
     boot: u64,
     writer: Mutex<Connection>,
+    // Pooled verified query_only=ON connections; must drop before gate/owner.lock.
+    readers: Arc<Mutex<Vec<Connection>>>,
     interrupt: rusqlite::InterruptHandle,
     gate: Arc<Gate>,
 }
@@ -196,13 +198,14 @@ impl Store {
                 network,
                 path,
                 wal_path,
-                wal_soft_bytes: WAL_SOFT_BYTES,
+                wal_soft_bytes: schema::sqlite_wal_soft_bytes(),
                 wal_hard_bytes: WAL_HARD_BYTES,
                 wal_ceiling_bytes: WAL_CEILING_BYTES,
                 clock: Instant::now(),
                 boot,
                 interrupt: db.get_interrupt_handle(),
                 writer: Mutex::new(db),
+                readers: Arc::new(Mutex::new(Vec::with_capacity(MAX_POOLED_READERS))),
                 gate,
             },
             boot,

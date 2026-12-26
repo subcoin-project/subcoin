@@ -3,7 +3,7 @@
 Single-process SQLite v4 WAL persistence backend owning one private chainstate directory per `Store` instance.
 
 ## Scope
-- **Owns:** exclusive `owner.lock`, SQLite v4 schema (`active`, `blocks`, `coins`, `meta`, `outcomes`, `pending`, `staging`), atomic execution of authorized `subcoin_chainstate::Write` permits, crash recovery (`reopen_native`, `resume_stream`), lease-bounded read-only WAL snapshots (`Gate`, `5,000 ms` deadline), and canonical `subcoin/coins/1` checkpoint export (`write_checkpoint`).
+- **Owns:** exclusive `owner.lock`, SQLite v5 schema (`active`, `blocks`, `coins` `WITHOUT ROWID`, `meta`, `outcomes`, `pending`, `staging`), atomic execution of authorized `subcoin_chainstate::Write` permits, crash recovery (`reopen_native`, `resume_stream`), pooled lease-bounded read-only WAL snapshots (`Gate`, `5,000 ms` deadline), and canonical `subcoin/coins/1` checkpoint export (`write_checkpoint`).
 - **Out of scope:** consensus validation, branch selection, multi-process shared writes, networking, and RPC framing.
 
 ## Durability Pragmas (Canonical Home)
@@ -15,7 +15,7 @@ Every connection enforces and reads back:
 - `PRAGMA foreign_keys = ON` (`1`)
 - `PRAGMA query_only = ON` on read-only snapshot connections
 
-Non-durability memory/checkpoint tuning: `PRAGMA temp_store = MEMORY`, `PRAGMA mmap_size = 34359738368` (`32 GiB`; override via `SUBCOIN_SQLITE_MMAP_BYTES` in `0..=137438953472` bytes), writer `PRAGMA cache_size = -8388608` (`8 GiB` lazy; override via `SUBCOIN_SQLITE_CACHE_KIB` in `0..=67108864` KiB), writer `PRAGMA wal_autocheckpoint = 131072` (`512 MiB`). Unset, non-numeric, or out-of-range env values fall back to the defaults without affecting any durability pragma. After commits, when the WAL reaches `512 MiB` with zero active readers, `Store` runs `PRAGMA wal_checkpoint(TRUNCATE)`; at `4 GiB`, query snapshots and overlapping validation snapshots return `Fault::Busy` immediately (non-blocking) until active readers release and the next snapshot or commit truncates the WAL; at `16 GiB`, `wal_at_ceiling()` reports busy and `persist()` refuses new write reservations with `Fault::Busy` before starting a transaction until readers release and the WAL truncates.
+Non-durability memory/checkpoint tuning: `PRAGMA temp_store = MEMORY`, `PRAGMA mmap_size = 34359738368` (`32 GiB`; override via `SUBCOIN_SQLITE_MMAP_BYTES` in `0..=137438953472` bytes), writer `PRAGMA cache_size = -8388608` (`8 GiB` lazy; override via `SUBCOIN_SQLITE_CACHE_KIB` in `0..=67108864` KiB), pooled read-only `PRAGMA cache_size = -262144` (`256 MiB` lazy; override via `SUBCOIN_SQLITE_READER_CACHE_KIB` in `0..=16777216` KiB), writer `PRAGMA wal_autocheckpoint` and soft truncate threshold (`512 MiB` default; override via `SUBCOIN_SQLITE_WAL_MIB` in `64..=2048` MiB). Unset, non-numeric, or out-of-range env values fall back to the defaults without affecting any durability pragma. After commits, when the WAL reaches the soft threshold with zero active readers, `Store` runs `PRAGMA wal_checkpoint(TRUNCATE)`; at `4 GiB`, query snapshots and overlapping validation snapshots return `Fault::Busy` immediately (non-blocking) until active readers release and the next snapshot or commit truncates the WAL; at `16 GiB`, `wal_at_ceiling()` reports busy and `persist()` refuses new write reservations with `Fault::Busy` before starting a transaction until readers release and the WAL truncates.
 
 ## Usage
 ```rust,ignore

@@ -7,7 +7,7 @@ use crate::btc::{flags::Network, genesis_hash};
 use crate::{Meta, Result, codec, require, sc};
 
 const BUSY_TIMEOUT_MS: u32 = 5_000;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const RULES: &str = "regtest-v31-plain";
 const FLOOR: i64 = 0;
 const MAINNET: &str = "mainnet-v31";
@@ -24,11 +24,11 @@ const TABLES: [(&str, &str); 7] = [
     ),
     (
         "coins",
-        "CREATE TABLE coins (namespace BLOB NOT NULL CHECK (length(namespace) = 8), k BLOB NOT NULL CHECK (length(k) = 36), v BLOB NOT NULL CHECK (length(v) BETWEEN 14 AND 10015), PRIMARY KEY (namespace, k)) STRICT",
+        "CREATE TABLE coins (namespace BLOB NOT NULL CHECK (length(namespace) = 8), k BLOB NOT NULL CHECK (length(k) = 36), v BLOB NOT NULL CHECK (length(v) BETWEEN 14 AND 10015), PRIMARY KEY (namespace, k)) STRICT, WITHOUT ROWID",
     ),
     (
         "meta",
-        "CREATE TABLE meta (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), version INTEGER NOT NULL CHECK (version = 4), rules TEXT NOT NULL CHECK (rules IN ('regtest-v31-plain','mainnet-v31','regtest-v31')), genesis BLOB NOT NULL CHECK (length(genesis) = 32), boot BLOB NOT NULL CHECK (length(boot) = 8), generation BLOB NOT NULL CHECK (length(generation) = 8), tip BLOB NOT NULL CHECK (length(tip) = 68), seq BLOB NOT NULL CHECK (length(seq) = 8), retired BLOB NOT NULL CHECK (length(retired) = 8), floor INTEGER NOT NULL CHECK (floor BETWEEN 0 AND 2147483647), namespace BLOB NOT NULL CHECK (length(namespace) = 8)) STRICT",
+        "CREATE TABLE meta (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), version INTEGER NOT NULL CHECK (version = 5), rules TEXT NOT NULL CHECK (rules IN ('regtest-v31-plain','mainnet-v31','regtest-v31')), genesis BLOB NOT NULL CHECK (length(genesis) = 32), boot BLOB NOT NULL CHECK (length(boot) = 8), generation BLOB NOT NULL CHECK (length(generation) = 8), tip BLOB NOT NULL CHECK (length(tip) = 68), seq BLOB NOT NULL CHECK (length(seq) = 8), retired BLOB NOT NULL CHECK (length(retired) = 8), floor INTEGER NOT NULL CHECK (floor BETWEEN 0 AND 2147483647), namespace BLOB NOT NULL CHECK (length(namespace) = 8)) STRICT",
     ),
     (
         "outcomes",
@@ -44,11 +44,10 @@ const TABLES: [(&str, &str); 7] = [
     ),
 ];
 
-const AUTOINDEXES: [(&str, &str); 6] = [
+const AUTOINDEXES: [(&str, &str); 5] = [
     ("sqlite_autoindex_active_1", "active"),
     ("sqlite_autoindex_blocks_1", "blocks"),
     ("sqlite_autoindex_blocks_2", "blocks"),
-    ("sqlite_autoindex_coins_1", "coins"),
     ("sqlite_autoindex_outcomes_1", "outcomes"),
     ("sqlite_autoindex_staging_1", "staging"),
 ];
@@ -102,12 +101,17 @@ pub(crate) fn connect(path: &Path, fresh: bool, read_only: bool) -> Result<Conne
     require(pragma_i64(&db, "PRAGMA foreign_keys")? == 1)?;
 
     if read_only {
-        db.execute_batch("PRAGMA query_only = ON;")?;
+        let reader_cache_kib = sqlite_reader_cache_kib();
+        db.execute_batch(&format!(
+            "PRAGMA query_only = ON;
+             PRAGMA cache_size = -{reader_cache_kib};"
+        ))?;
     } else {
         let cache_kib = sqlite_cache_kib();
+        let wal_pages = sqlite_wal_autocheckpoint_pages();
         db.execute_batch(&format!(
             "PRAGMA cache_size = -{cache_kib};
-             PRAGMA wal_autocheckpoint = 131072;"
+             PRAGMA wal_autocheckpoint = {wal_pages};"
         ))?;
     }
     require(pragma_i64(&db, "PRAGMA query_only")? == i64::from(read_only))?;
@@ -118,23 +122,49 @@ pub(crate) fn connect(path: &Path, fresh: bool, read_only: bool) -> Result<Conne
 
 const DEFAULT_MMAP_BYTES: u64 = 34_359_738_368;
 const DEFAULT_CACHE_KIB: u64 = 8_388_608;
+const DEFAULT_READER_CACHE_KIB: u64 = 262_144;
+const DEFAULT_WAL_MIB: u64 = 512;
 const MAX_MMAP_BYTES: u64 = 137_438_953_472;
 const MAX_CACHE_KIB: u64 = 67_108_864;
+const MAX_READER_CACHE_KIB: u64 = 16_777_216;
+const MIN_WAL_MIB: u64 = 64;
+const MAX_WAL_MIB: u64 = 2_048;
 
-fn parse_bounded_u64(raw: Option<&str>, default: u64, max: u64) -> u64 {
+fn parse_bounded_u64(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
     raw.and_then(|v| v.parse::<u64>().ok())
-        .filter(|&n| n <= max)
+        .filter(|&n| (min..=max).contains(&n))
         .unwrap_or(default)
 }
 
 fn sqlite_mmap_bytes() -> u64 {
     let raw = std::env::var("SUBCOIN_SQLITE_MMAP_BYTES").ok();
-    parse_bounded_u64(raw.as_deref(), DEFAULT_MMAP_BYTES, MAX_MMAP_BYTES)
+    parse_bounded_u64(raw.as_deref(), DEFAULT_MMAP_BYTES, 0, MAX_MMAP_BYTES)
 }
 
 fn sqlite_cache_kib() -> u64 {
     let raw = std::env::var("SUBCOIN_SQLITE_CACHE_KIB").ok();
-    parse_bounded_u64(raw.as_deref(), DEFAULT_CACHE_KIB, MAX_CACHE_KIB)
+    parse_bounded_u64(raw.as_deref(), DEFAULT_CACHE_KIB, 0, MAX_CACHE_KIB)
+}
+
+fn sqlite_reader_cache_kib() -> u64 {
+    let raw = std::env::var("SUBCOIN_SQLITE_READER_CACHE_KIB").ok();
+    parse_bounded_u64(
+        raw.as_deref(),
+        DEFAULT_READER_CACHE_KIB,
+        0,
+        MAX_READER_CACHE_KIB,
+    )
+}
+
+pub(crate) fn sqlite_wal_soft_bytes() -> u64 {
+    let raw = std::env::var("SUBCOIN_SQLITE_WAL_MIB").ok();
+    let mib = parse_bounded_u64(raw.as_deref(), DEFAULT_WAL_MIB, MIN_WAL_MIB, MAX_WAL_MIB);
+    mib * 1024 * 1024
+}
+
+fn sqlite_wal_autocheckpoint_pages() -> u64 {
+    // 4 KiB default SQLite page size: 256 pages per MiB.
+    sqlite_wal_soft_bytes() / 4096
 }
 
 pub(crate) fn create(db: &Connection, genesis: sc::Tip) -> Result<()> {
@@ -349,41 +379,43 @@ mod tests {
     #[test]
     fn bounded_sqlite_tuning_bounds_and_fallback() {
         assert_eq!(
-            parse_bounded_u64(None, DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            parse_bounded_u64(None, DEFAULT_CACHE_KIB, 0, MAX_CACHE_KIB),
             DEFAULT_CACHE_KIB
         );
         assert_eq!(
-            parse_bounded_u64(Some(""), DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            parse_bounded_u64(Some(""), DEFAULT_CACHE_KIB, 0, MAX_CACHE_KIB),
             DEFAULT_CACHE_KIB
         );
         assert_eq!(
-            parse_bounded_u64(Some("abc"), DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            parse_bounded_u64(Some("abc"), DEFAULT_CACHE_KIB, 0, MAX_CACHE_KIB),
             DEFAULT_CACHE_KIB
         );
         assert_eq!(
-            parse_bounded_u64(Some("-1"), DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            parse_bounded_u64(Some("-1"), DEFAULT_CACHE_KIB, 0, MAX_CACHE_KIB),
             DEFAULT_CACHE_KIB
         );
         assert_eq!(
             parse_bounded_u64(
                 Some("99999999999999999999999"),
                 DEFAULT_CACHE_KIB,
+                0,
                 MAX_CACHE_KIB
             ),
             DEFAULT_CACHE_KIB
         );
         assert_eq!(
-            parse_bounded_u64(Some("0"), DEFAULT_MMAP_BYTES, MAX_MMAP_BYTES),
+            parse_bounded_u64(Some("0"), DEFAULT_MMAP_BYTES, 0, MAX_MMAP_BYTES),
             0
         );
         assert_eq!(
-            parse_bounded_u64(Some("262144"), DEFAULT_CACHE_KIB, MAX_CACHE_KIB),
+            parse_bounded_u64(Some("262144"), DEFAULT_CACHE_KIB, 0, MAX_CACHE_KIB),
             262_144
         );
         assert_eq!(
             parse_bounded_u64(
                 Some(&MAX_CACHE_KIB.to_string()),
                 DEFAULT_CACHE_KIB,
+                0,
                 MAX_CACHE_KIB
             ),
             MAX_CACHE_KIB
@@ -392,6 +424,7 @@ mod tests {
             parse_bounded_u64(
                 Some(&(MAX_CACHE_KIB + 1).to_string()),
                 DEFAULT_CACHE_KIB,
+                0,
                 MAX_CACHE_KIB
             ),
             DEFAULT_CACHE_KIB
@@ -400,9 +433,26 @@ mod tests {
             parse_bounded_u64(
                 Some(&(MAX_MMAP_BYTES + 1).to_string()),
                 DEFAULT_MMAP_BYTES,
+                0,
                 MAX_MMAP_BYTES
             ),
             DEFAULT_MMAP_BYTES
+        );
+        assert_eq!(
+            parse_bounded_u64(Some("63"), DEFAULT_WAL_MIB, MIN_WAL_MIB, MAX_WAL_MIB),
+            DEFAULT_WAL_MIB
+        );
+        assert_eq!(
+            parse_bounded_u64(Some("64"), DEFAULT_WAL_MIB, MIN_WAL_MIB, MAX_WAL_MIB),
+            64
+        );
+        assert_eq!(
+            parse_bounded_u64(Some("2048"), DEFAULT_WAL_MIB, MIN_WAL_MIB, MAX_WAL_MIB),
+            2048
+        );
+        assert_eq!(
+            parse_bounded_u64(Some("2049"), DEFAULT_WAL_MIB, MIN_WAL_MIB, MAX_WAL_MIB),
+            DEFAULT_WAL_MIB
         );
     }
 
@@ -421,6 +471,14 @@ mod tests {
             pragma_i64(&db, "PRAGMA cache_size").unwrap(),
             -(sqlite_cache_kib() as i64)
         );
+        db.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
+        let ro = connect(&dir.join("state.sqlite"), false, true).unwrap();
+        assert_eq!(pragma_i64(&ro, "PRAGMA query_only").unwrap(), 1);
+        assert_eq!(
+            pragma_i64(&ro, "PRAGMA cache_size").unwrap(),
+            -(sqlite_reader_cache_kib() as i64)
+        );
+        drop(ro);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

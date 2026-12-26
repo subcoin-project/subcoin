@@ -156,14 +156,16 @@ impl ScriptCrypto for ScriptVerifier {
         check: &(dyn Fn(usize) -> Result<(), Error> + Sync),
     ) -> Result<(), Error> {
         const MIN_PARALLEL_JOBS: usize = 8;
-        const MAX_WORKERS: usize = 16;
+        let max_workers = std::thread::available_parallelism()
+            .map_or(16, |n| n.get())
+            .clamp(1, 24);
         if count < MIN_PARALLEL_JOBS {
             for i in 0..count {
                 check(i)?;
             }
             return Ok(());
         }
-        let workers = count.min(MAX_WORKERS);
+        let workers = count.min(max_workers);
         let next = AtomicUsize::new(0);
         let first_err = AtomicUsize::new(usize::MAX);
         let err_slot: Mutex<Option<(usize, Error)>> = Mutex::new(None);

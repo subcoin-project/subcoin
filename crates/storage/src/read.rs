@@ -20,7 +20,7 @@ pub(crate) fn raw_coin(
     k: &btc::OutPoint,
 ) -> Result<Option<Vec<u8>>> {
     let ns = namespace.to_be_bytes();
-    let key = codec::key(k);
+    let key = codec::key_bytes(k);
     let mut stmt = db.prepare_cached("SELECT v FROM coins WHERE namespace = ?1 AND k = ?2")?;
     let raw: Option<Vec<u8>> = stmt
         .query_row(params![ns.as_slice(), key.as_slice()], |row| row.get(0))

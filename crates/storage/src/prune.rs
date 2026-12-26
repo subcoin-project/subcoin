@@ -121,7 +121,7 @@ mod tests {
 
     const WINDOW: Window = Window { first: 1, last: 16 };
 
-    // Structural rows exercise the v4 schema and index links. Chainstate checks the hashes.
+    // Structural rows exercise the v5 schema and index links. Chainstate checks the hashes.
     fn seed() -> (Connection, Meta, sc::Request) {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("BEGIN").unwrap();

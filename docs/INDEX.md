@@ -19,7 +19,7 @@ Single navigation hub and canonical-home map for all repository documentation. *
   - [crates/script/README.md](../crates/script/README.md) — pure `#![no_std]` Bitcoin Core `v31.0` Script, SegWit v0, and Taproot/Tapscript VM
   - [crates/consensus/README.md](../crates/consensus/README.md) — pure `#![no_std]` Bitcoin header, transaction, and block consensus validation & `UTXO-001` slice
   - [crates/chainstate/README.md](../crates/chainstate/README.md) — pure `#![no_std]` branch selection, lineage, staged reorgs, pruning plans, journal, and read plans
-  - [crates/storage/README.md](../crates/storage/README.md) — single-process SQLite v4 schema, durability pragmas, `owner.lock`, and snapshot lease gate
+  - [crates/storage/README.md](../crates/storage/README.md) — single-process SQLite v5 schema, durability pragmas, `owner.lock`, and snapshot lease gate
   - [crates/p2p/README.md](../crates/p2p/README.md) — pure Bitcoin v1 peer framing, sessions, serving budgets, and reservation windows
   - [crates/rpc/README.md](../crates/rpc/README.md) — bounded NDJSON `LOCAL-RPC` codec
   - [crates/crypto/README.md](../crates/crypto/README.md) — isolated trusted cryptographic adapter (`secp256k1`, `sha2`, `sha1`, `ripemd`)

@@ -292,3 +292,47 @@ fn persist_truncates_wal_blocks_overlapping_pins_and_checks_ceiling() {
     drop(store);
     let _ = fs::remove_dir_all(&dir3);
 }
+
+#[test]
+fn pooled_readers_reuse_connections_without_blocking_wal_truncation_and_coins_is_clustered() {
+    let dir = path("reader-pool");
+    let (mut store, _, cancel) = open_with_pending_cancel(&dir);
+    store.wal_soft_bytes = 1;
+
+    // Verify coins uses clustered WITHOUT ROWID primary key scan (no DeferredSeek).
+    let plan: String = store
+        .writer
+        .lock()
+        .unwrap()
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT k, v FROM coins WHERE namespace = X'0000000000000000' ORDER BY k",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("USING PRIMARY KEY"),
+        "unexpected plan: {plan}"
+    );
+
+    // Dropping a snapshot pools the verified autocommit connection.
+    let p1 = store.snapshot(true).unwrap();
+    drop(p1);
+    assert_eq!(store.readers.lock().unwrap().len(), 1);
+
+    // Reusing the pooled connection succeeds and returns it on drop.
+    let p2 = store.snapshot(true).unwrap();
+    assert_eq!(store.readers.lock().unwrap().len(), 0);
+    drop(p2);
+    assert_eq!(store.readers.lock().unwrap().len(), 1);
+
+    // An idle pooled connection holds zero WAL read-mark, so persist() truncates WAL to 0 bytes.
+    store.persist(*cancel).unwrap();
+    assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
+    assert_eq!(store.readers.lock().unwrap().len(), 1);
+
+    // Dropping store closes pooled connections before releasing owner.lock.
+    drop(store);
+    let _ = Store::open(&dir).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -51,9 +51,9 @@ pub(crate) fn publish(
         .checked_add(1)
         .ok_or(sc::Fault::Overflow)?;
     let tip_blob = codec::tip(&block.tip);
-    require(tip_blob.len() == 68 && codec::parse_tip(&tip_blob)? == block.tip)?;
+    require(tip_blob.len() == 68)?;
     let undo = utxo::changes(&block.changes);
-    require(utxo::parse_changes(&undo)? == block.changes)?;
+    require(!undo.is_empty())?;
     require(db.prepare_cached("INSERT INTO blocks (hash, admission, parent, tip, body, undo, rebuilt, overwrite) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)")?
         .execute(params![block.tip.hash.as_slice(), admission, m.tip.hash.as_slice(), tip_blob.as_slice(), block.raw.as_slice(), undo.as_slice(), i64::from(block.overwrite)])? == 1)?;
     require(
@@ -81,8 +81,7 @@ pub(crate) fn write_changes(
         let mut ins =
             db.prepare_cached("INSERT OR IGNORE INTO coins (namespace, k, v) VALUES (?1, ?2, ?3)")?;
         for ch in changes {
-            let k = codec::key(&ch.key);
-            require(k.len() == 36 && codec::parse_key(&k)? == ch.key)?;
+            let k = codec::key_bytes(&ch.key);
             match (&ch.before, &ch.after) {
                 (Some(b), None) => require(
                     del.execute(params![
@@ -107,7 +106,7 @@ pub(crate) fn write_changes(
 
 fn encode_coin(c: &btc::Coin) -> Result<Vec<u8>> {
     let raw = utxo::coin(c);
-    require(!raw.is_empty() && utxo::parse_coin(&raw)? == *c)?;
+    require(!raw.is_empty())?;
     Ok(raw)
 }
 

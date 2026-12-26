@@ -1,16 +1,20 @@
 use crate::{
-    Meta, Result, Store, StoreError,
+    MAX_POOLED_READERS, Meta, Result, Store, StoreError,
     barrier::{Gate, Lease},
-    btc, read, require, sc, schema, utxo,
+    btc, codec, read, require, sc, schema, utxo,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use sc::extension::{RequestId, Step};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Instant,
+};
 
 mod body;
 
 pub(crate) struct Pin {
-    db: Connection,
+    db: Option<Connection>,
+    readers: Weak<Mutex<Vec<Connection>>>,
     gate: Arc<Gate>,
     // The lease must outlive the SQLite connection, including on cancellation.
     _lease: Lease,
@@ -20,6 +24,10 @@ pub(crate) struct Pin {
 }
 
 impl Pin {
+    pub(crate) fn db(&self) -> &Connection {
+        self.db.as_ref().expect("pin connection live until drop")
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         self.gate.check()?;
         if self.clock.elapsed().as_millis() >= u128::from(self.start_ms) + 5000 {
@@ -29,7 +37,10 @@ impl Pin {
     }
 
     fn release(&self) -> Result<()> {
-        if !self.db.is_autocommit() && self.db.execute_batch("ROLLBACK").is_err() {
+        let Some(db) = self.db.as_ref() else {
+            return Ok(());
+        };
+        if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
             self.gate.fence();
             return Err(StoreError::Uncertain);
         }
@@ -39,7 +50,18 @@ impl Pin {
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        let _ = self.release();
+        let ok = self.release().is_ok();
+        // Return clean autocommit reader before _lease drops so active_readers()==0 has no read-mark.
+        if let Some(db) = self.db.take()
+            && ok
+            && db.is_autocommit()
+            && self.gate.check().is_ok()
+            && let Some(readers) = self.readers.upgrade()
+            && let Ok(mut pool) = readers.lock()
+            && pool.len() < MAX_POOLED_READERS
+        {
+            pool.push(db);
+        }
     }
 }
 
@@ -75,7 +97,16 @@ impl Store {
             self.clear_wal_pressure()?;
         }
         let ((db, meta, start_ms), lease) = self.gate.pin(validation, || {
-            let db = schema::connect(&self.path, false, true)?;
+            let pooled = self
+                .readers
+                .lock()
+                .ok()
+                .and_then(|mut pool| pool.pop())
+                .filter(Connection::is_autocommit);
+            let db = match pooled {
+                Some(db) => db,
+                None => schema::connect(&self.path, false, true)?,
+            };
             db.execute_batch("BEGIN")?;
             let start_ms = self.now_ms();
             let meta = schema::meta(&db)?;
@@ -85,7 +116,8 @@ impl Store {
             Ok((db, meta, start_ms))
         })?;
         Ok(Pin {
-            db,
+            db: Some(db),
+            readers: Arc::downgrade(&self.readers),
             meta,
             clock: self.clock,
             start_ms,
@@ -156,16 +188,16 @@ impl NativePin {
             let value = match plan.query() {
                 Query::Tip => Value::Tip,
                 Query::ActiveHash(height) => Value::ActiveHash(
-                    read::header(&pin.db, m, height)?.ok_or(sc::Fault::Unavailable)?,
+                    read::header(pin.db(), m, height)?.ok_or(sc::Fault::Unavailable)?,
                 ),
                 Query::Coin(k) => Value::Coin(
-                    read::raw_coin(&pin.db, m.namespace, &k)?
+                    read::raw_coin(pin.db(), m.namespace, &k)?
                         .as_deref()
                         .map(utxo::parse_coin)
                         .transpose()?,
                 ),
                 Query::Header(h) => {
-                    let raw = pin.db.query_row("SELECT a.height,substr(b.body,1,80) FROM active a LEFT JOIN blocks b ON b.hash=a.hash WHERE a.hash=?1",[h.as_slice()],|r| Ok((r.get::<_,u32>(0)?,r.get::<_,Option<Vec<u8>>>(1)?))).optional()?;
+                    let raw = pin.db().query_row("SELECT a.height,substr(b.body,1,80) FROM active a LEFT JOIN blocks b ON b.hash=a.hash WHERE a.hash=?1",[h.as_slice()],|r| Ok((r.get::<_,u32>(0)?,r.get::<_,Option<Vec<u8>>>(1)?))).optional()?;
                     Value::Header(match raw {
                         None => None,
                         Some((0, _)) => Some(
@@ -226,7 +258,7 @@ impl SnapshotHandle {
     pub fn finish(self) -> Result<(sc::QueryPlan, sc::SnapshotReply)> {
         let Self { pin, plan } = self;
         pin.check()?;
-        let value = read::answer(&pin.db, pin.meta, plan.query())?;
+        let value = read::answer(pin.db(), pin.meta, plan.query())?;
         pin.release()?;
         pin.check()?;
         let reply = sc::SnapshotReply {
@@ -247,7 +279,7 @@ impl ValidationHandle {
     pub fn finish(self) -> Result<sc::ActiveRead> {
         let Self { pin, plan } = self;
         pin.check()?;
-        let reply = read::validation(&pin.db, pin.meta, &plan)?;
+        let reply = read::validation(pin.db(), pin.meta, &plan)?;
         pin.release()?;
         pin.check()?;
         Ok(reply)
@@ -293,12 +325,12 @@ impl Store {
             if (m.boot, m.generation, m.tip) != (anchor.boot, anchor.generation, base) {
                 return Err(sc::Fault::Stale.into());
             }
-            let fork = crate::fork::reconstruct(&pin.db, &pin.db, m, crypto, parent, anchor.now)?;
+            let fork = crate::fork::reconstruct(pin.db(), pin.db(), m, crypto, parent, anchor.now)?;
             pin.check()?;
             let view = crate::HistoricalReads {
                 fork: Some(&fork),
-                scratch: &pin.db,
-                history: &pin.db,
+                scratch: pin.db(),
+                history: pin.db(),
                 parent: fork.parent.tip().height,
                 namespace: m.namespace,
             };
@@ -346,13 +378,32 @@ impl BranchReads {
             return Err(sc::Fault::Stale.into());
         }
         require(keys.len() <= 120_000 && keys.is_sorted_by(|a, b| a < b))?;
+        self.pin.check()?;
         let mut reply = Vec::with_capacity(keys.len());
         let m = self.pin.meta;
-        for key in keys {
-            self.pin.check()?;
-            let value = read::raw_coin(&self.pin.db, m.namespace, key)?
-                .as_deref()
-                .map(utxo::parse_coin)
+        let ns = m.namespace.to_be_bytes();
+        let mut stmt = self
+            .pin
+            .db()
+            .prepare_cached("SELECT v FROM coins WHERE namespace = ?1 AND k = ?2")?;
+        for (idx, key) in keys.iter().enumerate() {
+            if (idx & 63) == 0 {
+                self.pin.check()?;
+            }
+            let raw_key = codec::key_bytes(key);
+            let value = stmt
+                .query_row(params![ns.as_slice(), raw_key.as_slice()], |row| {
+                    Ok(utxo::parse_coin(row.get_ref(0)?.as_blob().map_err(
+                        |_| {
+                            rusqlite::Error::InvalidColumnType(
+                                0,
+                                "v".into(),
+                                rusqlite::types::Type::Blob,
+                            )
+                        },
+                    )?))
+                })
+                .optional()?
                 .transpose()?;
             require(value.as_ref().is_none_or(|c| c.height <= m.tip.height))?;
             reply.push((*key, value));
@@ -377,7 +428,7 @@ impl BranchReads {
         let mut reply = Vec::with_capacity(heights.len());
         let mut q = self
             .pin
-            .db
+            .db()
             .prepare_cached("SELECT mtp FROM active WHERE height=?1")?;
         for &height in heights {
             self.pin.check()?;
