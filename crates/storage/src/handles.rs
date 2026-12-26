@@ -71,6 +71,9 @@ fn native_fault(error: StoreError) -> sc::Fault {
 
 impl Store {
     fn snapshot(&self, validation: bool) -> Result<Pin> {
+        if !validation && self.gate.has_wal_pressure() {
+            self.clear_wal_pressure()?;
+        }
         let ((db, meta, start_ms), lease) = self.gate.pin(validation, || {
             let db = schema::connect(&self.path, false, true)?;
             db.execute_batch("BEGIN")?;

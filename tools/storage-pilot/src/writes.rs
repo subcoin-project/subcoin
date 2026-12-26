@@ -16,6 +16,9 @@ const MAX_LINE_BYTES: usize = 2 + KEY_HEX_LEN + 1 + MAX_VAL_HEX_LEN + 1;
 
 // BIP141 permits at most 1 MB stripped. Each spend uses at least 41 bytes, each output 9.
 const MAX_BLOCK_OPS: usize = 1_000_000 / 9;
+const WAL_CHECKPOINT_BYTES: u64 = 512 * 1024 * 1024;
+const STAGE_BATCH_ROWS: i64 = 65_536;
+const DELETE_BATCH_ROWS: i64 = 65_536;
 
 #[derive(PartialEq, Eq)]
 struct Meta {
@@ -52,7 +55,16 @@ struct Block {
     ops: Vec<Op>,
 }
 
-pub(super) fn run(dir: &Path, mut input: impl BufRead, seeded: bool) -> Result<(), Box<dyn Error>> {
+pub(super) fn run(dir: &Path, input: impl BufRead, seeded: bool) -> Result<(), Box<dyn Error>> {
+    run_with_wal_limit(dir, input, seeded, WAL_CHECKPOINT_BYTES)
+}
+
+fn run_with_wal_limit(
+    dir: &Path,
+    mut input: impl BufRead,
+    seeded: bool,
+    wal_limit: u64,
+) -> Result<(), Box<dyn Error>> {
     fs::create_dir(dir)?;
     let started = Instant::now();
     let db_path = dir.join("pilot.sqlite");
@@ -62,7 +74,9 @@ pub(super) fn run(dir: &Path, mut input: impl BufRead, seeded: bool) -> Result<(
     init_schema(&mut writer)?;
     let mut reader = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut cur = if seeded {
-        seed(&mut writer, &mut input)?
+        let meta = seed(&mut writer, &mut input)?;
+        checkpoint_wal(&writer, &wal_path, 1)?;
+        meta
     } else {
         read_meta(&writer)?
     };
@@ -103,7 +117,11 @@ pub(super) fn run(dir: &Path, mut input: impl BufRead, seeded: bool) -> Result<(
         wal_peak = wal_peak.max(fs::metadata(&wal_path)?.len());
         read_tx.finish()?;
         if target_ns != cur.ns {
-            writer.execute("DELETE FROM coins WHERE ns = ?1", params![cur.ns])?;
+            // Truncate rebuild WAL before deleting the retired namespace so both peaks do not stack.
+            checkpoint_wal(&writer, &wal_path, 1)?;
+            delete_namespace(&mut writer, &wal_path, cur.ns, wal_limit, &mut wal_peak)?;
+        } else {
+            checkpoint_wal(&writer, &wal_path, wal_limit)?;
         }
 
         let db_bytes = fs::metadata(&db_path)?.len();
@@ -252,7 +270,6 @@ fn stage_copy(
     block: &Block,
     target_ns: i64,
 ) -> Result<u64, Box<dyn Error>> {
-    const STAGE_BATCH_ROWS: i64 = 1024;
     if block.mode != Mode::Rebuild {
         return Err("stage copy requires rebuild block".into());
     }
@@ -330,33 +347,87 @@ fn stage_copy(
     if read_meta(&val_tx)? != *cur {
         return Err("stage validation meta mismatch".into());
     }
-    let (src_count, dst_count): (i64, i64) = val_tx.query_row(
-        "SELECT (SELECT COUNT(*) FROM coins WHERE ns = ?1), \
-                (SELECT COUNT(*) FROM coins WHERE ns = ?2)",
-        params![cur.ns, target_ns],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if src_count != copied || dst_count != copied {
-        return Err("stage copy row count mismatch".into());
-    }
-    let has_diff: i64 = val_tx.query_row(
-        "SELECT EXISTS(\
-             SELECT 1 FROM coins s \
-             WHERE s.ns = ?1 \
-               AND NOT EXISTS (\
-                   SELECT 1 FROM coins d \
-                   WHERE d.ns = ?2 AND d.k = s.k AND d.v = s.v\
-               )\
-         )",
-        params![cur.ns, target_ns],
-        |r| r.get(0),
-    )?;
-    if has_diff != 0 {
-        return Err("stage destination record mismatch".into());
-    }
+    verify_namespace_copy(&val_tx, cur.ns, target_ns, copied)?;
     val_tx.finish()?;
 
     Ok(batches)
+}
+
+fn verify_namespace_copy(
+    conn: &Connection,
+    src_ns: i64,
+    dst_ns: i64,
+    expected_rows: i64,
+) -> Result<(), Box<dyn Error>> {
+    let mut src_stmt = conn.prepare("SELECT k, v FROM coins WHERE ns = ?1 ORDER BY k")?;
+    let mut dst_stmt = conn.prepare("SELECT k, v FROM coins WHERE ns = ?1 ORDER BY k")?;
+    let mut src_rows = src_stmt.query(params![src_ns])?;
+    let mut dst_rows = dst_stmt.query(params![dst_ns])?;
+    let mut verified = 0i64;
+    loop {
+        match (src_rows.next()?, dst_rows.next()?) {
+            (Some(src), Some(dst)) => {
+                if src.get_ref(0)?.as_bytes()? != dst.get_ref(0)?.as_bytes()?
+                    || src.get_ref(1)?.as_bytes()? != dst.get_ref(1)?.as_bytes()?
+                {
+                    return Err("stage destination record mismatch".into());
+                }
+                verified = verified.checked_add(1).ok_or("stage row count overflow")?;
+            }
+            (None, None) => break,
+            _ => return Err("stage copy row count mismatch".into()),
+        }
+    }
+    if verified != expected_rows {
+        return Err("stage copy row count mismatch".into());
+    }
+    Ok(())
+}
+
+fn checkpoint_wal(
+    writer: &Connection,
+    wal_path: &Path,
+    min_bytes: u64,
+) -> Result<(), Box<dyn Error>> {
+    let wal_bytes = fs::metadata(wal_path)?.len();
+    if wal_bytes < min_bytes {
+        return Ok(());
+    }
+    let (busy, log, ckpt): (i64, i64, i64) =
+        writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 || log < 0 || ckpt != log {
+        return Err(format!(
+            "incomplete WAL truncate checkpoint busy={busy} log={log} ckpt={ckpt}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn delete_namespace(
+    writer: &mut Connection,
+    wal_path: &Path,
+    ns: i64,
+    wal_limit: u64,
+    wal_peak: &mut u64,
+) -> Result<(), Box<dyn Error>> {
+    loop {
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM coins WHERE rowid IN (SELECT rowid FROM coins WHERE ns = ?1 LIMIT ?2)",
+            params![ns, DELETE_BATCH_ROWS],
+        )?;
+        tx.commit()?;
+        *wal_peak = (*wal_peak).max(fs::metadata(wal_path)?.len());
+        if deleted == 0 {
+            break;
+        }
+        checkpoint_wal(writer, wal_path, wal_limit)?;
+    }
+    checkpoint_wal(writer, wal_path, 1)?;
+    Ok(())
 }
 
 fn publish_block(
@@ -636,7 +707,12 @@ fn is_lower_hex(s: &str) -> bool {
 
 #[cfg(test)]
 mod limits {
-    use super::{MAX_BLOCK_OPS, read_block};
+    use super::{
+        MAX_BLOCK_OPS, checkpoint_wal, init_schema, read_block, run_with_wal_limit,
+        verify_namespace_copy,
+    };
+    use rusqlite::{Connection, OpenFlags, params};
+    use std::fs;
     #[test]
     fn reject_truncated_footer() {
         let data = format!("B 1 {:064x} D\nE", 1);
@@ -663,6 +739,106 @@ mod limits {
                 assert!(input.is_empty());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_namespace_copy_catches_mismatch_and_count_drift()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut conn = Connection::open_in_memory()?;
+        init_schema(&mut conn)?;
+        let k1 = vec![1u8; 36];
+        let k2 = vec![2u8; 36];
+        let v1 = vec![0xaa_u8; 13];
+        let v2 = vec![0xbb_u8; 13];
+        conn.execute(
+            "INSERT INTO coins (ns, k, v) VALUES (1, ?1, ?2), (1, ?3, ?4), (2, ?1, ?2), (2, ?3, ?4)",
+            params![&k1, &v1, &k2, &v2],
+        )?;
+        verify_namespace_copy(&conn, 1, 2, 2)?;
+        assert!(verify_namespace_copy(&conn, 1, 2, 1).is_err());
+
+        conn.execute(
+            "UPDATE coins SET v = ?1 WHERE ns = 2 AND k = ?2",
+            params![&v1, &k2],
+        )?;
+        assert_eq!(
+            verify_namespace_copy(&conn, 1, 2, 2)
+                .unwrap_err()
+                .to_string(),
+            "stage destination record mismatch"
+        );
+
+        conn.execute("DELETE FROM coins WHERE ns = 2 AND k = ?1", params![&k2])?;
+        assert_eq!(
+            verify_namespace_copy(&conn, 1, 2, 2)
+                .unwrap_err()
+                .to_string(),
+            "stage copy row count mismatch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delta_and_rebuild_checkpoint_wal_between_blocks() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("subcoin-pilot-wal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let k1 = format!("{:072x}", 1);
+        let k2 = format!("{:072x}", 2);
+        let k3 = format!("{:072x}", 3);
+        let v = format!("{:026x}", 0x11);
+        let input = format!(
+            "B 1 {:064x} D\nP {k1} {v}\nE\n\
+             B 2 {:064x} R\nP {k2} {v}\nE\n\
+             B 3 {:064x} D\nP {k3} {v}\nE\n",
+            1, 2, 3
+        );
+        // With a 1-byte limit, every zero-reader window must truncate the WAL cleanly.
+        run_with_wal_limit(&dir, input.as_bytes(), false, 1)?;
+        let conn = Connection::open(dir.join("pilot.sqlite"))?;
+        let ns_counts: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coins WHERE ns = 0), \
+                    (SELECT COUNT(*) FROM coins WHERE ns = 1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(ns_counts, (0, 3));
+        assert_eq!(
+            fs::read_to_string(dir.join("coins.csv"))?.lines().count(),
+            3
+        );
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_wal_fails_closed_while_reader_is_pinned() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir =
+            std::env::temp_dir().join(format!("subcoin-pilot-busy-wal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir)?;
+        let db_path = dir.join("pilot.sqlite");
+        let wal_path = dir.join("pilot.sqlite-wal");
+        let (mut writer, _) = crate::open_writer(&db_path)?;
+        init_schema(&mut writer)?;
+        let mut reader = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let read_tx = reader.transaction()?;
+        let _: i64 = read_tx.query_row("SELECT gen FROM meta WHERE id = 1", [], |r| r.get(0))?;
+        writer.execute("UPDATE meta SET gen = 1 WHERE id = 1", [])?;
+        assert!(
+            checkpoint_wal(&writer, &wal_path, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete WAL truncate checkpoint")
+        );
+        read_tx.finish()?;
+        checkpoint_wal(&writer, &wal_path, 1)?;
+        assert_eq!(fs::metadata(&wal_path)?.len(), 0);
+        drop(reader);
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -15,7 +15,7 @@ Every connection enforces and reads back:
 - `PRAGMA foreign_keys = ON` (`1`)
 - `PRAGMA query_only = ON` on read-only snapshot connections
 
-Non-durability memory/checkpoint tuning: `PRAGMA temp_store = MEMORY`, `PRAGMA mmap_size = 34359738368` (`32 GiB`; override via `SUBCOIN_SQLITE_MMAP_BYTES` in `0..=137438953472` bytes), writer `PRAGMA cache_size = -8388608` (`8 GiB` lazy; override via `SUBCOIN_SQLITE_CACHE_KIB` in `0..=67108864` KiB), writer `PRAGMA wal_autocheckpoint = 131072` (`512 MiB`). Unset, non-numeric, or out-of-range env values fall back to the defaults without affecting any durability pragma.
+Non-durability memory/checkpoint tuning: `PRAGMA temp_store = MEMORY`, `PRAGMA mmap_size = 34359738368` (`32 GiB`; override via `SUBCOIN_SQLITE_MMAP_BYTES` in `0..=137438953472` bytes), writer `PRAGMA cache_size = -8388608` (`8 GiB` lazy; override via `SUBCOIN_SQLITE_CACHE_KIB` in `0..=67108864` KiB), writer `PRAGMA wal_autocheckpoint = 131072` (`512 MiB`). Unset, non-numeric, or out-of-range env values fall back to the defaults without affecting any durability pragma. After commits, when the WAL reaches `512 MiB` with zero active readers, `Store` runs `PRAGMA wal_checkpoint(TRUNCATE)`; if active readers keep the WAL at or above `4 GiB`, new query snapshots receive `Fault::Busy` until active readers drain and the WAL truncates cleanly.
 
 ## Usage
 ```rust,ignore

@@ -139,3 +139,58 @@ fn interrupted_sql_transaction_keeps_old_generation() {
     assert_eq!((boot, image.generation, image.tip.height), (2, 1, 0));
     assert!(image.coins.is_empty());
 }
+
+#[test]
+fn wal_maintenance_truncates_and_breaks_reader_starvation() {
+    let dir = path("wal-pressure");
+    let _ = fs::remove_dir_all(&dir);
+    let (mut store, boot, _) = Store::create(&dir).unwrap();
+    store.wal_soft_bytes = 1;
+    store.wal_hard_bytes = 1;
+
+    // With zero active readers, maintain_wal truncates WAL to 0 bytes immediately.
+    {
+        let mut db = store.writer.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO outcomes(seq, result) VALUES (X'0000000000000001', zeroblob(194))",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(fs::metadata(&store.wal_path).unwrap().len() > 0);
+        store.maintain_wal(&db);
+    }
+    assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
+    assert!(!store.gate.has_wal_pressure());
+
+    // With an active reader pin, WAL cannot truncate and query backpressure engages.
+    let mut state = State::genesis(boot).unwrap();
+    let pin = store.pin(state.plan_query(Query::Tip).unwrap()).unwrap();
+    {
+        let mut db = store.writer.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO outcomes(seq, result) VALUES (X'0000000000000002', zeroblob(194))",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        store.maintain_wal(&db);
+    }
+    assert!(fs::metadata(&store.wal_path).unwrap().len() > 0);
+    assert!(store.gate.has_wal_pressure());
+    assert!(matches!(
+        store.pin(state.plan_query(Query::Tip).unwrap()),
+        Err(StoreError::Fault(Fault::Busy))
+    ));
+
+    // Dropping the blocking pin lets the next query clear backpressure and truncate WAL to 0.
+    drop(pin);
+    let recovered = store.pin(state.plan_query(Query::Tip).unwrap()).unwrap();
+    assert!(!store.gate.has_wal_pressure());
+    assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
+    drop(recovered);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}

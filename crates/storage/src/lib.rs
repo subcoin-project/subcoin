@@ -88,9 +88,16 @@ struct Meta {
     namespace: u64,
 }
 
+// Truncate WAL in reader-free gaps at 512 MiB; pause new queries at 4 GiB to prevent starvation.
+const WAL_SOFT_BYTES: u64 = 512 * 1024 * 1024;
+const WAL_HARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 pub struct Store {
     network: Option<btc::flags::Network>,
     path: PathBuf,
+    wal_path: PathBuf,
+    wal_soft_bytes: u64,
+    wal_hard_bytes: u64,
     clock: Instant,
     boot: u64,
     writer: Mutex<Connection>,
@@ -132,6 +139,7 @@ impl Store {
         let root = dir.canonicalize()?;
         let owner = root.join("owner.lock");
         let path = root.join("state.sqlite");
+        let wal_path = root.join("state.sqlite-wal");
         if !fresh {
             require(owner.symlink_metadata()?.is_file() && path.symlink_metadata()?.is_file())?;
         }
@@ -184,6 +192,9 @@ impl Store {
             Self {
                 network,
                 path,
+                wal_path,
+                wal_soft_bytes: WAL_SOFT_BYTES,
+                wal_hard_bytes: WAL_HARD_BYTES,
                 clock: Instant::now(),
                 boot,
                 interrupt: db.get_interrupt_handle(),
@@ -217,6 +228,7 @@ impl Store {
             match result {
                 Ok(result) => {
                     tx.commit().map_err(|_| StoreError::Uncertain)?;
+                    self.maintain_wal(&db);
                     Ok(sc::Receipt { ticket, result })
                 }
                 Err(error) => {
@@ -255,6 +267,45 @@ impl Store {
             let m = schema::meta(&db)?;
             require(m.boot == self.boot && m.network == self.network)?;
             Ok(recover::journal(&db, m)?.resolve(sequence, digest, m.generation, m.tip)?)
+        })
+    }
+
+    // Must run under gate.writer() with writer locked so no new reader pin can race active_readers().
+    fn maintain_wal(&self, db: &Connection) {
+        let wal_len = fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0);
+        if wal_len < self.wal_soft_bytes {
+            self.gate.set_wal_pressure(false);
+            return;
+        }
+        if self.gate.active_readers() == 0 {
+            let truncated = db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .is_ok_and(|(busy, log, ckpt)| busy == 0 && log >= 0 && ckpt == log);
+            if truncated {
+                self.gate.set_wal_pressure(false);
+                return;
+            }
+        }
+        if wal_len >= self.wal_hard_bytes {
+            self.gate.set_wal_pressure(true);
+        }
+    }
+
+    // Runs under the same gate -> writer lock order as persist() to avoid deadlock.
+    pub(crate) fn clear_wal_pressure(&self) -> Result<()> {
+        if !self.gate.has_wal_pressure() || self.gate.active_readers() > 0 {
+            return Ok(());
+        }
+        self.gate.writer(|| {
+            let db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
+            self.maintain_wal(&db);
+            Ok(())
         })
     }
 }

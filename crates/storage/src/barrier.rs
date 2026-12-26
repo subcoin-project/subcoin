@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{Result, StoreError, sc};
@@ -12,6 +12,7 @@ pub(crate) struct Gate {
     fenced: Mutex<bool>,
     query: AtomicUsize,
     validation: AtomicUsize,
+    wal_pressure: AtomicBool,
     _lock: File,
 }
 
@@ -27,8 +28,21 @@ impl Gate {
             fenced: Mutex::new(false),
             query: AtomicUsize::new(0),
             validation: AtomicUsize::new(0),
+            wal_pressure: AtomicBool::new(false),
             _lock: lock,
         }
+    }
+
+    pub(crate) fn active_readers(&self) -> usize {
+        self.query.load(Ordering::Acquire) + self.validation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_wal_pressure(&self) -> bool {
+        self.wal_pressure.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_wal_pressure(&self, on: bool) {
+        self.wal_pressure.store(on, Ordering::Release);
     }
 
     fn counter(&self, validation: bool) -> (&AtomicUsize, usize) {
@@ -76,6 +90,10 @@ impl Gate {
         f: impl FnOnce() -> Result<T>,
     ) -> Result<(T, Lease)> {
         let mut fenced = self.lock_active()?;
+        // Pause new query snapshots while WAL backpressure waits for active readers to drain.
+        if !validation && self.wal_pressure.load(Ordering::Acquire) {
+            return Err(sc::Fault::Busy.into());
+        }
         let (counter, limit) = self.counter(validation);
         // The writer lock serializes admission. Only releases can race this check.
         if counter.load(Ordering::Relaxed) >= limit {
@@ -253,5 +271,22 @@ mod tests {
         });
         worker.unwrap().join().unwrap();
         result.unwrap().expect("lease cleanup waited on gate");
+    }
+
+    #[test]
+    fn wal_pressure_blocks_new_queries_only() {
+        let g = gate();
+        g.set_wal_pressure(true);
+        assert!(g.has_wal_pressure());
+        assert!(matches!(
+            g.pin(false, || Ok(())),
+            Err(StoreError::Fault(sc::Fault::Busy))
+        ));
+        let (_, v) = g.pin(true, || Ok(())).unwrap();
+        assert_eq!(g.active_readers(), 1);
+        drop(v);
+        assert_eq!(g.active_readers(), 0);
+        g.set_wal_pressure(false);
+        drop(g.pin(false, || Ok(())).unwrap());
     }
 }
