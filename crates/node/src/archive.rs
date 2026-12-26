@@ -150,7 +150,7 @@ pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> 
             Ok(raw)
         })?
     } else {
-        Replay::create(dir, NETWORK, genesis)?
+        Replay::create_buffered(dir, NETWORK, genesis)?
     };
     let mut tip = position(&r, &index, cursor)?;
     writeln!(log, "open\t{}", describe(tip)).map_err(|e| e.to_string())?;
@@ -192,6 +192,7 @@ pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> 
         return Err("trailing archive bytes".into());
     }
     let count = checkpoint(&mut r, &coins)?;
+    r.flush_coins()?;
     drop(r);
     parent(trace)?.sync_all().map_err(|e| e.to_string())?;
     writeln!(log, "finish\t{id}\t{}\t{count}", describe(tip))

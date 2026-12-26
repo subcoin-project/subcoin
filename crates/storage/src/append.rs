@@ -9,6 +9,23 @@ pub(crate) fn publish(
     m: Meta,
     block: &sc::append::Append,
 ) -> Result<(u64, sc::Tip)> {
+    publish_inner(db, m, block, true)
+}
+
+pub(crate) fn publish_metadata(
+    db: &Connection,
+    m: Meta,
+    block: &sc::append::Append,
+) -> Result<(u64, sc::Tip)> {
+    publish_inner(db, m, block, false)
+}
+
+fn publish_inner(
+    db: &Connection,
+    m: Meta,
+    block: &sc::append::Append,
+    write_coins: bool,
+) -> Result<(u64, sc::Tip)> {
     require(!db.is_autocommit() && m.network == Some(block.network))?;
     let next_gen = m.generation.checked_add(1).ok_or(sc::Fault::Overflow)?;
     let next_h = m.tip.height.checked_add(1).ok_or(sc::Fault::Overflow)?;
@@ -65,7 +82,9 @@ pub(crate) fn publish(
             ])?
             == 1,
     )?;
-    write_changes(db, m.namespace, &block.changes)?;
+    if write_coins {
+        write_changes(db, m.namespace, &block.changes)?;
+    }
     Ok((next_gen, block.tip))
 }
 

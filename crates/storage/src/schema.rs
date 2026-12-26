@@ -28,7 +28,7 @@ const TABLES: [(&str, &str); 7] = [
     ),
     (
         "meta",
-        "CREATE TABLE meta (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), version INTEGER NOT NULL CHECK (version = 5), rules TEXT NOT NULL CHECK (rules IN ('regtest-v31-plain','mainnet-v31','regtest-v31')), genesis BLOB NOT NULL CHECK (length(genesis) = 32), boot BLOB NOT NULL CHECK (length(boot) = 8), generation BLOB NOT NULL CHECK (length(generation) = 8), tip BLOB NOT NULL CHECK (length(tip) = 68), seq BLOB NOT NULL CHECK (length(seq) = 8), retired BLOB NOT NULL CHECK (length(retired) = 8), floor INTEGER NOT NULL CHECK (floor BETWEEN 0 AND 2147483647), namespace BLOB NOT NULL CHECK (length(namespace) = 8)) STRICT",
+        "CREATE TABLE meta (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), version INTEGER NOT NULL CHECK (version = 5), rules TEXT NOT NULL CHECK (rules IN ('regtest-v31-plain','mainnet-v31','regtest-v31')), genesis BLOB NOT NULL CHECK (length(genesis) = 32), boot BLOB NOT NULL CHECK (length(boot) = 8), generation BLOB NOT NULL CHECK (length(generation) = 8), tip BLOB NOT NULL CHECK (length(tip) = 68), seq BLOB NOT NULL CHECK (length(seq) = 8), retired BLOB NOT NULL CHECK (length(retired) = 8), floor INTEGER NOT NULL CHECK (floor BETWEEN 0 AND 2147483647), namespace BLOB NOT NULL CHECK (length(namespace) = 8), coins_synced INTEGER NOT NULL DEFAULT 1 CHECK (coins_synced IN (0, 1))) STRICT",
     ),
     (
         "outcomes",
@@ -271,7 +271,7 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
 
 pub(crate) fn meta(db: &Connection) -> Result<Meta> {
     let mut stmt = db.prepare_cached(
-        "SELECT id, version, rules, genesis, boot, generation, tip, seq, retired, floor, namespace \
+        "SELECT id, version, rules, genesis, boot, generation, tip, seq, retired, floor, namespace, coins_synced \
          FROM meta",
     )?;
     let mut rows = stmt.query([])?;
@@ -290,6 +290,7 @@ pub(crate) fn meta(db: &Connection) -> Result<Meta> {
     let retired: Vec<u8> = row.get(8)?;
     let floor: i64 = row.get(9)?;
     let namespace: Vec<u8> = row.get(10)?;
+    let coins_synced: i64 = row.get(11)?;
 
     require(rows.next()?.is_none())?;
     drop(rows);
@@ -297,6 +298,8 @@ pub(crate) fn meta(db: &Connection) -> Result<Meta> {
 
     require(id == 1)?;
     require(version == SCHEMA_VERSION)?;
+    require(coins_synced == 0 || coins_synced == 1)?;
+    let coins_synced = coins_synced == 1;
     let network = match rules.as_str() {
         RULES => None,
         MAINNET => Some(Network::Mainnet),
@@ -369,6 +372,7 @@ pub(crate) fn meta(db: &Connection) -> Result<Meta> {
         seq,
         retired,
         namespace,
+        coins_synced,
     })
 }
 

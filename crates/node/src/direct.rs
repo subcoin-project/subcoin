@@ -262,11 +262,32 @@ impl Replay {
     }
 
     pub fn create(dir: &Path, network: btc::flags::Network, genesis: &[u8]) -> Result<Self> {
+        Self::create_inner(dir, network, genesis, false)
+    }
+
+    pub(crate) fn create_buffered(
+        dir: &Path,
+        network: btc::flags::Network,
+        genesis: &[u8],
+    ) -> Result<Self> {
+        Self::create_inner(dir, network, genesis, true)
+    }
+
+    fn create_inner(
+        dir: &Path,
+        network: btc::flags::Network,
+        genesis: &[u8],
+        buffered: bool,
+    ) -> Result<Self> {
         let crypto = ScriptVerifier::new();
         let lineage = sc::lineage::Lineage::genesis(&crypto, network, genesis)
             .map_err(|e| format!("admission: genesis: {e:?}"))?;
-        let (store, boot) =
-            db::Store::create_native(dir, &lineage).map_err(|e| format!("host: store: {e:?}"))?;
+        let (store, boot) = if buffered {
+            db::Store::create_native_buffered(dir, &lineage)
+        } else {
+            db::Store::create_native(dir, &lineage)
+        }
+        .map_err(|e| format!("host: store: {e:?}"))?;
         let direct = sc::append::Direct::open(boot, 1, lineage, Default::default())
             .map_err(|e| format!("host: direct: {e:?}"))?;
         Ok(Self {
@@ -407,6 +428,16 @@ impl Replay {
             .ok_or("checkpoint: worker active")?
             .write_checkpoint(tip, generation, out)
             .map_err(|e| self.fence(format!("checkpoint: {e}")))
+    }
+
+    pub(crate) fn flush_coins(&mut self) -> Result<()> {
+        if self.fenced {
+            return Err(NodeError::Fenced("host: fenced".into()));
+        }
+        Arc::get_mut(&mut self.store)
+            .ok_or("flush_coins: worker active")?
+            .flush_coins()
+            .map_err(|e| self.fence(format!("flush_coins: {e}")))
     }
 
     /// Delete at most one eligible batch. Reopening requires a verified history source.

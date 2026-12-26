@@ -1,12 +1,12 @@
 use crate::{
     MAX_POOLED_READERS, Meta, Result, Store, StoreError,
     barrier::{Gate, Lease},
-    btc, codec, read, require, sc, schema, utxo,
+    btc, cache, codec, read, require, sc, schema, utxo,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sc::extension::{RequestId, Step};
 use std::{
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Instant,
 };
 
@@ -15,6 +15,7 @@ mod body;
 pub(crate) struct Pin {
     db: Option<Connection>,
     readers: Weak<Mutex<Vec<Connection>>>,
+    coin_cache: Option<Arc<RwLock<cache::CoinCache>>>,
     gate: Arc<Gate>,
     // The lease must outlive the read transaction/read-mark and any unpooled connection cleanup.
     _lease: Lease,
@@ -110,7 +111,10 @@ impl Store {
             db.execute_batch("BEGIN")?;
             let start_ms = self.now_ms();
             let meta = schema::meta(&db)?;
-            if meta.boot != self.boot || meta.network != self.network {
+            if meta.boot != self.boot
+                || meta.network != self.network
+                || meta.coins_synced != self.coin_cache.is_none()
+            {
                 return Err(sc::Fault::Stale.into());
             }
             Ok((db, meta, start_ms))
@@ -118,6 +122,7 @@ impl Store {
         Ok(Pin {
             db: Some(db),
             readers: Arc::downgrade(&self.readers),
+            coin_cache: self.coin_cache.as_ref().map(Arc::clone),
             meta,
             clock: self.clock,
             start_ms,
@@ -190,12 +195,24 @@ impl NativePin {
                 Query::ActiveHash(height) => Value::ActiveHash(
                     read::header(pin.db(), m, height)?.ok_or(sc::Fault::Unavailable)?,
                 ),
-                Query::Coin(k) => Value::Coin(
-                    read::raw_coin(pin.db(), m.namespace, &k)?
-                        .as_deref()
-                        .map(utxo::parse_coin)
-                        .transpose()?,
-                ),
+                Query::Coin(k) => {
+                    let coin = if let Some(ref cache) = pin.coin_cache {
+                        let guard = cache.read().map_err(|_| StoreError::Uncertain)?;
+                        if guard.generation() != m.generation {
+                            return Err(sc::Fault::Stale.into());
+                        }
+                        guard
+                            .get(&codec::key_bytes(&k))
+                            .map(utxo::parse_coin)
+                            .transpose()?
+                    } else {
+                        read::raw_coin(pin.db(), m.namespace, &k)?
+                            .as_deref()
+                            .map(utxo::parse_coin)
+                            .transpose()?
+                    };
+                    Value::Coin(coin)
+                }
                 Query::Header(h) => {
                     let raw = pin.db().query_row("SELECT a.height,substr(b.body,1,80) FROM active a LEFT JOIN blocks b ON b.hash=a.hash WHERE a.hash=?1",[h.as_slice()],|r| Ok((r.get::<_,u32>(0)?,r.get::<_,Option<Vec<u8>>>(1)?))).optional()?;
                     Value::Header(match raw {
@@ -319,6 +336,9 @@ impl Store {
         parent: btc::Hash,
         read: impl FnOnce(&crate::HistoricalReads<'_>, &sc::lineage::Lineage) -> T,
     ) -> Result<(T, sc::append::Branch)> {
+        if self.coin_cache.is_some() {
+            return Err(sc::Fault::Unsupported.into());
+        }
         let pin = self.snapshot(true)?;
         let result = (|| {
             let m = pin.meta;
@@ -381,32 +401,48 @@ impl BranchReads {
         self.pin.check()?;
         let mut reply = Vec::with_capacity(keys.len());
         let m = self.pin.meta;
-        let ns = m.namespace.to_be_bytes();
-        let mut stmt = self
-            .pin
-            .db()
-            .prepare_cached("SELECT v FROM coins WHERE namespace = ?1 AND k = ?2")?;
-        for (idx, key) in keys.iter().enumerate() {
-            if (idx & 63) == 0 {
-                self.pin.check()?;
+        if let Some(ref cache) = self.pin.coin_cache {
+            let guard = cache.read().map_err(|_| StoreError::Uncertain)?;
+            if guard.generation() != m.generation {
+                return Err(sc::Fault::Stale.into());
             }
-            let raw_key = codec::key_bytes(key);
-            let value = stmt
-                .query_row(params![ns.as_slice(), raw_key.as_slice()], |row| {
-                    Ok(utxo::parse_coin(row.get_ref(0)?.as_blob().map_err(
-                        |_| {
-                            rusqlite::Error::InvalidColumnType(
-                                0,
-                                "v".into(),
-                                rusqlite::types::Type::Blob,
-                            )
-                        },
-                    )?))
-                })
-                .optional()?
-                .transpose()?;
-            require(value.as_ref().is_none_or(|c| c.height <= m.tip.height))?;
-            reply.push((*key, value));
+            for (idx, key) in keys.iter().enumerate() {
+                if (idx & 255) == 0 {
+                    self.pin.check()?;
+                }
+                let raw_key = codec::key_bytes(key);
+                let value = guard.get(&raw_key).map(utxo::parse_coin).transpose()?;
+                require(value.as_ref().is_none_or(|c| c.height <= m.tip.height))?;
+                reply.push((*key, value));
+            }
+        } else {
+            let ns = m.namespace.to_be_bytes();
+            let mut stmt = self
+                .pin
+                .db()
+                .prepare_cached("SELECT v FROM coins WHERE namespace = ?1 AND k = ?2")?;
+            for (idx, key) in keys.iter().enumerate() {
+                if (idx & 63) == 0 {
+                    self.pin.check()?;
+                }
+                let raw_key = codec::key_bytes(key);
+                let value = stmt
+                    .query_row(params![ns.as_slice(), raw_key.as_slice()], |row| {
+                        Ok(utxo::parse_coin(row.get_ref(0)?.as_blob().map_err(
+                            |_| {
+                                rusqlite::Error::InvalidColumnType(
+                                    0,
+                                    "v".into(),
+                                    rusqlite::types::Type::Blob,
+                                )
+                            },
+                        )?))
+                    })
+                    .optional()?
+                    .transpose()?;
+                require(value.as_ref().is_none_or(|c| c.height <= m.tip.height))?;
+                reply.push((*key, value));
+            }
         }
         self.pin.check()?;
         self.read_coins = true;

@@ -181,3 +181,81 @@ fn workers_pin_before_publish_and_reject_other_stores_with_matching_counters() {
     assert_eq!((answer.tip, answer.generation), before);
     assert_eq!(after.unwrap().1, before.1 + 1);
 }
+
+#[test]
+fn buffered_replay_matches_write_through_checkpoints_and_reopens_only_after_flush() {
+    let now = 1_780_000_000;
+    let network = Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis_bytes(network);
+    let c001 = include_bytes!("../../../../fixtures/regtest/plain/c001.bin");
+    let c002 = include_bytes!("../../../../fixtures/regtest/plain/c002.bin");
+    let root = std::env::temp_dir().join(format!(
+        "buffered-replay-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+
+    let dir_wt = root.join("wt");
+    let dir_buf = root.join("buf");
+    let dir_unflushed = root.join("unflushed");
+
+    let mut wt = Replay::create(&dir_wt, network, genesis).unwrap();
+    let mut buf = Replay::create_buffered(&dir_buf, network, genesis).unwrap();
+
+    let o_wt = wt.connect(c001.to_vec(), now).unwrap();
+    let o_buf = buf.connect(c001.to_vec(), now).unwrap();
+    assert_eq!((o_buf.tip, o_buf.generation), (o_wt.tip, o_wt.generation));
+
+    // A Coin query pinned at height 1 fails closed with Fault::Stale after height 2 commits to CoinCache.
+    let stale_coin = buf
+        .begin_query(Query::Coin(btc::OutPoint {
+            txid: [0; 32],
+            vout: 0,
+        }))
+        .unwrap();
+
+    let o_wt = wt.connect(c002.to_vec(), now).unwrap();
+    let o_buf = buf.connect(c002.to_vec(), now).unwrap();
+    assert_eq!((o_buf.tip, o_buf.generation), (o_wt.tip, o_wt.generation));
+    assert!(matches!(
+        buf.complete_query(stale_coin.read()),
+        Err(ReadFailure::Pinned {
+            fault: Fault::Stale,
+            ..
+        })
+    ));
+
+    let (tip2, gen2) = buf.position().unwrap();
+    assert_eq!((tip2.height, gen2), (2, 3));
+
+    let mut ckpt_wt = Vec::new();
+    let mut ckpt_buf = Vec::new();
+    assert_eq!(wt.write_checkpoint(&mut ckpt_wt).unwrap(), 2);
+    assert_eq!(buf.write_checkpoint(&mut ckpt_buf).unwrap(), 2);
+    assert_eq!(ckpt_buf, ckpt_wt);
+
+    // Flush buffered store -> coins_synced = 1 -> checkpoint matches and Replay::open succeeds.
+    buf.flush_coins().unwrap();
+    let mut ckpt_flushed = Vec::new();
+    assert_eq!(buf.write_checkpoint(&mut ckpt_flushed).unwrap(), 2);
+    assert_eq!(ckpt_flushed, ckpt_wt);
+    drop(buf);
+    let mut reopened = Replay::open(&dir_buf, network, genesis, now).unwrap();
+    assert_eq!(reopened.position().unwrap(), (tip2, gen2));
+    let mut ckpt_reopened = Vec::new();
+    assert_eq!(reopened.write_checkpoint(&mut ckpt_reopened).unwrap(), 2);
+    assert_eq!(ckpt_reopened, ckpt_wt);
+    drop((wt, reopened));
+
+    // Unflushed buffered store fails closed on Replay::open.
+    let mut unflushed = Replay::create_buffered(&dir_unflushed, network, genesis).unwrap();
+    unflushed.connect(c001.to_vec(), now).unwrap();
+    drop(unflushed);
+    assert!(Replay::open(&dir_unflushed, network, genesis, now).is_err());
+
+    std::fs::remove_dir_all(root).unwrap();
+}

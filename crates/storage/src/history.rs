@@ -60,7 +60,7 @@ impl Store {
         mut fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
         mut validate: impl FnMut(&HistoricalReads<'_>, &Lineage, Anchor, &[u8]) -> Result<Extension>,
     ) -> Result<(Self, u64, Recovered)> {
-        Self::start(dir, false, Some(genesis), |db, m| {
+        Self::start(dir, false, false, Some(genesis), |db, m| {
             require(m.network == Some(btc::flags::Network::Mainnet))?;
             crate::stream::audit(db, m, genesis, crypto, now, &mut fetch, &mut validate)
         })
@@ -75,7 +75,7 @@ impl Store {
         mut fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
         mut validate: impl FnMut(&HistoricalReads<'_>, &Lineage, Anchor, &[u8]) -> Result<Extension>,
     ) -> Result<(Self, u64, Recovered)> {
-        Self::start(dir, false, Some(genesis), |db, m| {
+        Self::start(dir, false, false, Some(genesis), |db, m| {
             let journal = recover::journal(db, m)?;
             crate::restore::prefix(db, m, genesis, crypto, now, &mut validate, &mut fetch)?;
             let network = m.network.ok_or(sc::Fault::Corrupt)?;

@@ -4,7 +4,12 @@ use crate::{Meta, Result, apply, codec, require, sc};
 
 const MAX_OUTCOMES: u64 = 4096;
 
-pub(crate) fn execute(db: &Connection, m: Meta, write: &sc::Write) -> Result<sc::ResultKind> {
+pub(crate) fn execute(
+    db: &Connection,
+    m: Meta,
+    write: &sc::Write,
+    skip_coins: bool,
+) -> Result<sc::ResultKind> {
     require(m.boot != 0)?;
     require(m.generation != 0)?;
     require(m.retired <= m.seq)?;
@@ -18,6 +23,9 @@ pub(crate) fn execute(db: &Connection, m: Meta, write: &sc::Write) -> Result<sc:
     match write {
         sc::Write::ReserveExtension(p) => {
             require(m.network == Some(*p.payload()))?;
+            if skip_coins && !matches!(req.kind, sc::Kind::Apply | sc::Kind::Prune) {
+                return Err(sc::Fault::Unsupported.into());
+            }
             require(matches!(
                 req.kind,
                 sc::Kind::Apply | sc::Kind::Catalog | sc::Kind::Stage | sc::Kind::Prune
@@ -34,6 +42,9 @@ pub(crate) fn execute(db: &Connection, m: Meta, write: &sc::Write) -> Result<sc:
             })
         }
         sc::Write::AdvanceBranch(p) => {
+            if skip_coins {
+                return Err(sc::Fault::Unsupported.into());
+            }
             require(m.network == Some(p.payload().network))?;
             check_kind(req.kind, sc::Kind::Stage)?;
             check_current(req, m)?;
@@ -44,6 +55,9 @@ pub(crate) fn execute(db: &Connection, m: Meta, write: &sc::Write) -> Result<sc:
         }
         sc::Write::Extend(p) => {
             if p.payload().branch.is_some() {
+                if skip_coins {
+                    return Err(sc::Fault::Unsupported.into());
+                }
                 require(
                     m.network == Some(p.payload().network)
                         && matches!(req.kind, sc::Kind::Apply | sc::Kind::Catalog),
@@ -69,7 +83,11 @@ pub(crate) fn execute(db: &Connection, m: Meta, write: &sc::Write) -> Result<sc:
             check_kind(req.kind, sc::Kind::Apply)?;
             check_current(req, m)?;
             terminal(db, m, req, sc::Kind::Apply, || {
-                crate::append::publish(db, m, p.payload())
+                if skip_coins {
+                    crate::append::publish_metadata(db, m, p.payload())
+                } else {
+                    crate::append::publish(db, m, p.payload())
+                }
             })
         }
         _ if m.network.is_some() && !matches!(write, sc::Write::Cancel(_)) => {

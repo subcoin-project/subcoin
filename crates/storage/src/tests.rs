@@ -364,3 +364,162 @@ fn reader_pool_enforces_cap_and_open_rejects_v4_schema() {
     ));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
+    let dir = path("buffered-lifecycle");
+    let _ = fs::remove_dir_all(&dir);
+    let network = btc::flags::Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis(
+        &DummyCrypto,
+        network,
+        sc::lineage::Lineage::genesis_bytes(network),
+    )
+    .unwrap();
+    let (mut store, boot) = Store::create_native_buffered(&dir, &genesis).unwrap();
+
+    // Buffered mode rejects branch reconstruction.
+    let anchor = sc::extension::Anchor {
+        boot,
+        generation: 1,
+        snapshot: 1,
+        job: 1,
+        now: 1,
+    };
+    assert!(matches!(
+        store.with_branch(
+            &DummyCrypto,
+            genesis.tip(),
+            anchor,
+            genesis.tip().hash,
+            |_, _| ()
+        ),
+        Err(StoreError::Fault(Fault::Unsupported))
+    ));
+
+    // Seed two coins across distinct shards (key[0] = 0xff vs 0x01) at height 1 / generation 2.
+    let tip1 = sc::Tip {
+        hash: [0x11; 32],
+        height: 1,
+        work: [4, 0, 0, 0],
+    };
+    let req = sc::Request {
+        sequence: 1,
+        digest: [0x22; 32],
+        generation: 1,
+        base: genesis.tip(),
+        kind: sc::Kind::Apply,
+    };
+    let out = sc::Outcome {
+        request: req,
+        kind: sc::Kind::Apply,
+        generation: 2,
+        tip: tip1,
+    };
+    {
+        let db = store.writer.lock().unwrap();
+        db.execute(
+            "INSERT INTO outcomes (seq, result) VALUES (?1, ?2)",
+            params![
+                1u64.to_be_bytes().as_slice(),
+                codec::outcome(&out).as_slice()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE meta SET seq = ?1, generation = ?2, tip = ?3 WHERE id = 1",
+            params![
+                1u64.to_be_bytes().as_slice(),
+                2u64.to_be_bytes().as_slice(),
+                codec::tip(&tip1).as_slice()
+            ],
+        )
+        .unwrap();
+    }
+    let k_hi = btc::OutPoint {
+        txid: [0xff; 32],
+        vout: 7,
+    };
+    let k_lo = btc::OutPoint {
+        txid: [0x01; 32],
+        vout: 0,
+    };
+    let c_hi = btc::Coin {
+        sats: 1234,
+        height: 1,
+        coinbase: false,
+        script: vec![0x51, 0x52],
+    };
+    let c_lo = btc::Coin {
+        sats: 5000,
+        height: 1,
+        coinbase: true,
+        script: vec![0x53],
+    };
+    {
+        let mut cache = store.coin_cache.as_ref().unwrap().write().unwrap();
+        let prep = cache
+            .prepare_changes(&[
+                btc::Change {
+                    key: k_hi,
+                    before: None,
+                    after: Some(c_hi.clone()),
+                },
+                btc::Change {
+                    key: k_lo,
+                    before: None,
+                    after: Some(c_lo.clone()),
+                },
+            ])
+            .unwrap();
+        cache.apply_prepared(prep, 2);
+    }
+
+    // Checkpoint from RAM CoinCache streams shards in canonical (txid, vout_be) order.
+    let mut cached_ckpt = Vec::new();
+    assert_eq!(
+        store.write_checkpoint(tip1, 2, &mut cached_ckpt).unwrap(),
+        2
+    );
+
+    // Dropping an unflushed buffered store leaves coins_synced=0; reopen MUST fail closed.
+    let dir_crash = path("buffered-unflushed");
+    let _ = fs::remove_dir_all(&dir_crash);
+    let (unflushed, _) = Store::create_native_buffered(&dir_crash, &genesis).unwrap();
+    drop(unflushed);
+    assert!(matches!(
+        Store::reopen_native(
+            &dir_crash,
+            &genesis,
+            &DummyCrypto,
+            1,
+            |_, _| Err(StoreError::Fault(Fault::Unavailable)),
+            |_, _, _, _| Err(StoreError::Fault(Fault::Corrupt)),
+        ),
+        Err(StoreError::Fault(Fault::Corrupt))
+    ));
+    let _ = fs::remove_dir_all(&dir_crash);
+
+    // Flushing coins writes sorted rows into SQLite, sets coins_synced=1, clears RAM cache,
+    // and produces a byte-identical SQLite checkpoint.
+    store.flush_coins().unwrap();
+    assert!(store.coin_cache.is_none());
+    let mut flushed_ckpt = Vec::new();
+    assert_eq!(
+        store.write_checkpoint(tip1, 2, &mut flushed_ckpt).unwrap(),
+        2
+    );
+    assert_eq!(cached_ckpt, flushed_ckpt);
+    let synced: i64 = store
+        .writer
+        .lock()
+        .unwrap()
+        .query_row("SELECT coins_synced FROM meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(synced, 1);
+
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}

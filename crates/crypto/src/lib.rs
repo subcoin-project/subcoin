@@ -156,10 +156,8 @@ impl ScriptCrypto for ScriptVerifier {
         check: &(dyn Fn(usize) -> Result<(), Error> + Sync),
     ) -> Result<(), Error> {
         const MIN_PARALLEL_JOBS: usize = 8;
-        let max_workers = std::thread::available_parallelism()
-            .map_or(16, |n| n.get())
-            .clamp(1, 24);
-        if count < MIN_PARALLEL_JOBS {
+        let max_workers = script_worker_limit();
+        if count < MIN_PARALLEL_JOBS || max_workers <= 1 {
             for i in 0..count {
                 check(i)?;
             }
@@ -194,6 +192,23 @@ impl ScriptCrypto for ScriptVerifier {
             None => Ok(()),
         }
     }
+}
+
+const MAX_SCRIPT_WORKERS: usize = 30;
+const DEFAULT_MAX_SCRIPT_WORKERS: usize = 24;
+
+fn parse_script_workers(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| (1..=MAX_SCRIPT_WORKERS).contains(&n))
+        .unwrap_or(default)
+}
+
+fn script_worker_limit() -> usize {
+    let default = std::thread::available_parallelism()
+        .map_or(16, |n| n.get())
+        .clamp(1, DEFAULT_MAX_SCRIPT_WORKERS);
+    let raw = std::env::var("SUBCOIN_SCRIPT_THREADS").ok();
+    parse_script_workers(raw.as_deref(), default)
 }
 
 #[cfg(test)]
@@ -376,5 +391,16 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err, Error::Invalid("ERR_2"));
+    }
+
+    #[test]
+    fn script_worker_limit_bounds_and_fallback() {
+        assert_eq!(parse_script_workers(None, 24), 24);
+        assert_eq!(parse_script_workers(Some("0"), 24), 24);
+        assert_eq!(parse_script_workers(Some("1"), 24), 1);
+        assert_eq!(parse_script_workers(Some("15"), 24), 15);
+        assert_eq!(parse_script_workers(Some("30"), 24), 30);
+        assert_eq!(parse_script_workers(Some("31"), 24), 24);
+        assert_eq!(parse_script_workers(Some("bad"), 24), 24);
     }
 }
