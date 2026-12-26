@@ -42,7 +42,7 @@ pub(crate) fn image(db: &Connection, m: Meta) -> Result<sc::Image> {
     require(m.generation >= 1)?;
     require(m.tip.height <= MAX_HEIGHT)?;
 
-    let genesis = btc::Context::genesis().tip();
+    let genesis = btc::REGTEST_GENESIS_HASH;
     let journal = journal(db, m)?;
     require(
         journal.pending.is_none_or(|r| r.kind != sc::Kind::Prune)

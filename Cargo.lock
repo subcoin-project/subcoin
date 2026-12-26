@@ -426,6 +426,10 @@ dependencies = [
 [[package]]
 name = "subcoin-consensus"
 version = "0.1.0"
+dependencies = [
+ "subcoin-primitives",
+ "subcoin-script",
+]
 
 [[package]]
 name = "subcoin-crypto"
@@ -435,7 +439,7 @@ dependencies = [
  "secp256k1",
  "sha1",
  "sha2",
- "subcoin-consensus",
+ "subcoin-primitives",
 ]
 
 [[package]]
@@ -452,8 +456,12 @@ dependencies = [
 name = "subcoin-p2p"
 version = "0.1.0"
 dependencies = [
- "subcoin-consensus",
+ "subcoin-primitives",
 ]
+
+[[package]]
+name = "subcoin-primitives"
+version = "0.1.0"
 
 [[package]]
 name = "subcoin-replay"
@@ -467,7 +475,14 @@ name = "subcoin-rpc"
 version = "0.1.0"
 dependencies = [
  "subcoin-chainstate",
- "subcoin-consensus",
+ "subcoin-primitives",
+]
+
+[[package]]
+name = "subcoin-script"
+version = "0.1.0"
+dependencies = [
+ "subcoin-primitives",
 ]
 
 [[package]]
@@ -476,7 +491,7 @@ version = "0.1.0"
 dependencies = [
  "rusqlite",
  "subcoin-chainstate",
- "subcoin-consensus",
+ "subcoin-primitives",
 ]
 
 [[package]]

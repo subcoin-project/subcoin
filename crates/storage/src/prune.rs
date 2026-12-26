@@ -117,7 +117,7 @@ pub(crate) fn check(db: &Connection, m: Meta) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btc::{flags::Network, native::genesis_hash};
+    use crate::btc::{flags::Network, genesis_hash};
 
     const WINDOW: Window = Window { first: 1, last: 16 };
 

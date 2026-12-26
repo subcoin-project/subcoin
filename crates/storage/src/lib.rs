@@ -33,7 +33,7 @@ use std::{
     time::Instant,
 };
 use subcoin_chainstate as sc;
-use subcoin_consensus as btc;
+use subcoin_primitives as btc;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -153,7 +153,7 @@ impl Store {
             schema::create(
                 &tx,
                 sc::Tip {
-                    hash: btc::Context::genesis().tip(),
+                    hash: btc::REGTEST_GENESIS_HASH,
                     height: 0,
                     work: [2, 0, 0, 0],
                 },

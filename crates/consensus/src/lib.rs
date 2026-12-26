@@ -75,29 +75,28 @@ mod header;
 pub mod overlay;
 #[cfg(not(subcoin_leaf))]
 mod script;
-#[cfg(not(subcoin_leaf))]
-mod types_block;
 
 #[cfg(not(subcoin_leaf))]
 pub use context::Context;
 #[cfg(not(subcoin_leaf))]
-pub use decision::{
-    Decision, Input, Need, Pending, ReadReply, RulesId, Validated, View, ViewId, ancestry, begin,
-    bip30, buried, checker, compact, control, deployment, der, difficulty, ecdsa_args, encoding,
-    engine, eval, flags, fragment, legacy, locks, math, median, merkle, money, native, number,
-    operand, precheck, push, readset, resume, sanity, signature, sigops, spend, spend_step, stack,
-    tapsighash, target, timelock, timestamp, truth, v0_bytes, wiretx, witness,
-};
+pub(crate) use decision::limits;
 #[cfg(not(subcoin_leaf))]
-pub(crate) use decision::{
-    advance, arithmetic, cost, decode_num, drive, encode_num, fetch, initial, limits, result_stack,
-    stack_index, step,
+pub use decision::{
+    Decision, Input, Need, Pending, ReadReply, Validated, View, ViewId, ancestry, begin, bip30,
+    deployment, difficulty, locks, median, merkle, money, native, precheck, readset, resume,
+    sanity, spend_step, target, timestamp,
 };
 #[cfg(not(subcoin_leaf))]
 use header::Header;
 #[cfg(not(subcoin_leaf))]
-pub use types_block::{
-    BlockHash, Change, Coin, Crypto, Error, Hash, HexError, OutPoint, Txid, Wtxid,
+pub use subcoin_primitives::{
+    BlockHash, Change, Coin, Crypto, Error, Hash, HexError, OutPoint, RulesId, ScriptCrypto, Txid,
+    Wtxid, buried, compact, flags, wiretx,
 };
 #[cfg(not(subcoin_leaf))]
-pub(crate) use types_block::{MAX_MONEY, OP_TRUE};
+pub(crate) use subcoin_primitives::{MAX_MONEY, OP_TRUE};
+#[cfg(not(subcoin_leaf))]
+pub use subcoin_script::{
+    checker, control, der, ecdsa_args, encoding, engine, eval, fragment, legacy, math, number,
+    operand, push, signature, sigops, spend, stack, tapsighash, timelock, truth, v0_bytes, witness,
+};

@@ -15,7 +15,9 @@ Single navigation hub and canonical-home map for all repository documentation. *
 
 ## 2. Crates & Binaries (Canonical Home for Per-Crate APIs, Usage & Schemas)
 - **Library crates:**
-  - [crates/consensus/README.md](../crates/consensus/README.md) — pure `#![no_std]` Bitcoin consensus rules & Script/Tapscript VM
+  - [crates/primitives/README.md](../crates/primitives/README.md) — pure `#![no_std]` Bitcoin wire types, typed hashes, coins, `CompactSize`, flags, and crypto traits
+  - [crates/script/README.md](../crates/script/README.md) — pure `#![no_std]` Bitcoin Core `v31.0` Script, SegWit v0, and Taproot/Tapscript VM
+  - [crates/consensus/README.md](../crates/consensus/README.md) — pure `#![no_std]` Bitcoin header, transaction, and block consensus validation & `UTXO-001` slice
   - [crates/chainstate/README.md](../crates/chainstate/README.md) — pure `#![no_std]` branch selection, lineage, staged reorgs, pruning plans, journal, and read plans
   - [crates/storage/README.md](../crates/storage/README.md) — single-process SQLite v4 schema, durability pragmas, `owner.lock`, and snapshot lease gate
   - [crates/p2p/README.md](../crates/p2p/README.md) — pure Bitcoin v1 peer framing, sessions, serving budgets, and reservation windows

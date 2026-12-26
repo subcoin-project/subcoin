@@ -99,7 +99,7 @@ fn stage_bounded(
         .ok_or(sc::Fault::Overflow)?;
     require((1..=MAX_BATCH).contains(&count))?;
 
-    let genesis = btc::native::genesis_hash(b.network);
+    let genesis = btc::genesis_hash(b.network);
     require(
         b.target.height >= 1
             && i32::try_from(b.target.height).is_ok()
@@ -388,7 +388,7 @@ pub(crate) fn merge(
         .optional()?;
     require(dup.is_none())?;
 
-    let genesis = btc::native::genesis_hash(block.network);
+    let genesis = btc::genesis_hash(block.network);
     check_active_top_and_fork(db, m, branch.fork, genesis)?;
 
     let rows = load_stage_rows(db)?;
@@ -983,7 +983,7 @@ mod tests {
 
     fn genesis_tip() -> sc::Tip {
         sc::Tip {
-            hash: btc::native::genesis_hash(NET),
+            hash: btc::genesis_hash(NET),
             height: 0,
             work: [2, 0, 0, 0],
         }

@@ -5,8 +5,8 @@ use crate::sync::{
     BlockHash, HeaderLocator, InvVector, MAX_BLOCKS_IN_TRANSIT_PER_PEER, MAX_GETDATA_SZ,
     MAX_HEADERS_RESULTS, MAX_INV_SZ, MAX_LOCATOR_HASHES, MIN_BLOCK_LEN, MSG_WITNESS_BLOCK,
 };
-use subcoin_consensus::Crypto;
-use subcoin_consensus::compact::{self, CompactSizeError, MAX_SIZE};
+use subcoin_primitives::Crypto;
+use subcoin_primitives::compact::{self, CompactSizeError, MAX_SIZE};
 
 const HEADER_LEN: usize = 80;
 const HASH_LEN: usize = 32;
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn block_header_length_bounds() {
-        // Offline gap: concrete `subcoin_consensus::Crypto` impl is not supplied here,
+        // Offline gap: concrete `subcoin_primitives::Crypto` impl is not supplied here,
         // so tests cover `block_header` bounds directly; `block_hash` delegates to `crypto.sha256d`.
         assert_eq!(block_header(&[]), Err(PacketError::InvalidBlockLength));
         assert_eq!(

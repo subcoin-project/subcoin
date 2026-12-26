@@ -351,9 +351,9 @@ pub fn check_native() -> Result<(), Box<dyn Error>> {
     // Stamp representative shared executable functions across consensus, chainstate, and p2p.
     const STAMP_TARGETS: [(&str, &str); 6] = [
         ("crates/consensus/src/tx/money.rs", "in_money_range"),
-        ("crates/consensus/src/script/step.rs", "check_script_size"),
-        ("crates/consensus/src/script/step.rs", "finish_step"),
-        ("crates/consensus/src/codec/compact.rs", "decode"),
+        ("crates/script/src/step.rs", "check_script_size"),
+        ("crates/script/src/step.rs", "finish_step"),
+        ("crates/primitives/src/codec/compact.rs", "decode"),
         ("crates/chainstate/src/retention.rs", "may_prune"),
         ("crates/p2p/src/serving.rs", "serve_block_bytes"),
     ];

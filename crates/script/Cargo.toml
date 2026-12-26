@@ -1,0 +1,12 @@
+[package]
+name = "subcoin-script"
+description = "Pure no_std Bitcoin Core v31.0 Script, SegWit v0, and Taproot/Tapscript VM"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+subcoin-primitives.workspace = true
+
+[lints]
+workspace = true

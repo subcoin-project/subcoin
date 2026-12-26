@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::str::FromStr;
 
 use subcoin_chainstate::Tip;
-use subcoin_consensus::{Coin, Hash, OutPoint};
+use subcoin_primitives::{Coin, Hash, OutPoint};
 use subcoin_rpc::codec::{
     Found, HEADER_BYTES, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, Malformed, Method, PinContext,
     PostPin, PostPinStatus, PrePinError, Reply, decode, encode,

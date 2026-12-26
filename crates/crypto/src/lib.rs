@@ -1,8 +1,8 @@
-//! Trusted cryptographic adapter for `subcoin-consensus`.
+//! Trusted cryptographic adapter for `subcoin-primitives`.
 //!
 //! ```
-//! use subcoin_consensus::Crypto;
 //! use subcoin_crypto::ScriptVerifier;
+//! use subcoin_primitives::Crypto;
 //!
 //! let verifier = ScriptVerifier::new();
 //! let empty_dhash = verifier.sha256d(b"");
@@ -19,7 +19,7 @@ use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
 };
-use subcoin_consensus::{Crypto, Error, Hash, engine::ScriptCrypto};
+use subcoin_primitives::{Crypto, Error, Hash, ScriptCrypto};
 
 /// Computes a single SHA-256 digest.
 pub fn sha256(data: &[u8]) -> Hash {

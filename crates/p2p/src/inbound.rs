@@ -3,7 +3,7 @@
 
 use crate::session::{FrameHeader, Network};
 use crate::wire::{WireError, can_read, parse_header};
-use subcoin_consensus::Crypto;
+use subcoin_primitives::Crypto;
 
 const DISCARD_CHUNK: usize = 64 * 1024;
 type StreamHash<'a> = dyn FnMut(&[u8], bool) -> [u8; 32] + 'a;

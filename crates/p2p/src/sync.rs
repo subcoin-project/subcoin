@@ -949,7 +949,7 @@ impl SyncScheduler {
             Err(e) => {
                 let reason = match e {
                     crate::packets::PacketError::CompactSize(
-                        subcoin_consensus::compact::CompactSizeError::LimitExceeded,
+                        subcoin_primitives::compact::CompactSizeError::LimitExceeded,
                     ) => DisconnectReason::OversizeHeaders,
                     _ => DisconnectReason::InvalidHeaders,
                 };

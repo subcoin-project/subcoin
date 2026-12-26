@@ -21,6 +21,6 @@ use subcoin_consensus::{Crypto, engine::ScriptCrypto, flags::Network};
 All validation functions are pure and deterministic, returning `Result<_, Error>` without panicking on untrusted bytes.
 
 ## Safety & Verification
-- `#![no_std]` (`alloc` when `not(subcoin_leaf)`) · `#![forbid(unsafe_code)]` (workspace lint) · **Dependencies:** none ([boundaries.rs](../../tools/xtask/src/boundaries.rs)).
+- `#![no_std]` (`alloc` when `not(subcoin_leaf)`) · `#![forbid(unsafe_code)]` (workspace lint) · **Dependencies:** `subcoin-primitives`, `subcoin-script` (`default-features = false`; zero external deps, [boundaries.rs](../../tools/xtask/src/boundaries.rs)).
 - **Verified:** strict Verus proofs across the `UTXO-001` slice and `42` native consensus leaf modules, 1-to-1 MIR erasure (`xtask erasure --scope leaf|native`), `48`-rule conformance suite, and Core `v31.0` mainnet differential replay.
 - **Trusted boundary:** concrete hash/signature primitives (`TR-CRYPTO` in [trusted.csv](../../verification/trusted.csv)) and caller view authentication ([subcoin-chainstate](../chainstate/README.md), [subcoin-storage](../storage/README.md)).

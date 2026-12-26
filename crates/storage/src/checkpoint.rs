@@ -27,7 +27,7 @@ impl Store {
                 r.get(0)
             })?;
         out.write_all(b"subcoin/coins/1\0")?;
-        out.write_all(&btc::native::genesis_hash(network))?;
+        out.write_all(&btc::genesis_hash(network))?;
         out.write_all(&tip.hash)?;
         out.write_all(&count.to_le_bytes())?;
         // The stored key uses big-endian vout. BLOB order gives numeric vout order.

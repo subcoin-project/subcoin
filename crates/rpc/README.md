@@ -18,6 +18,6 @@ let bytes = codec::encode(&reply)?;   // returns `Result<Vec<u8>, EncodeError>`
 Rejects malformed, oversize, or non-canonical JSON lines cleanly without panicking.
 
 ## Safety & Verification
-- `#![forbid(unsafe_code)]` · **Dependencies:** `subcoin-consensus`, `subcoin-chainstate` (`default-features = false`).
+- `#![forbid(unsafe_code)]` · **Dependencies:** `subcoin-primitives`, `subcoin-chainstate` (`default-features = false`).
 - **Verified:** `LOCAL-RPC` conformance rule checks (`xtask check-rule`), unit tests, and live two-Core-peer RPC-while-syncing/refusal tests.
 - **Trusted boundary:** local socket framing and timeouts (`TR-NET`, owned by [bins/subcoind](../../bins/subcoind/README.md)).

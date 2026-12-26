@@ -6,7 +6,7 @@ Canonical home for Subcoin v2's verifiable-by-construction design, layer-to-veri
 
 Subcoin v2 is **designed to be verifiable from day one**, not retrofitted with proofs after implementation. Every architectural boundary exists to keep the formally verified core small, pure, deterministic, and mechanically tied to the compiled binaries:
 
-- **Pure `#![no_std]` core (`consensus`, `chainstate`):** Zero filesystem I/O, sockets, clocks, randomness, or C FFI, keeping the Verus SMT verification boundary self-contained.
+- **Pure `#![no_std]` core (`primitives`, `script`, `consensus`, `chainstate`):** Zero filesystem I/O, sockets, clocks, randomness, or C FFI, keeping the Verus SMT verification boundary self-contained.
 - **Trait-isolated cryptography (`Crypto`, `ScriptCrypto`):** Hash and curve implementations live behind pure traits in a thin adapter (`TR-CRYPTO`), separating abstract consensus proofs from concrete C/Rust crypto code.
 - **Pure permit / thin executor split (`chainstate` -> `storage`):** Fork choice, state transitions, pruning plans, and recovery rules are computed purely as typed `Write` permits and executed atomically by a thin SQLite WAL backend (`TR-SQLITE`), enabling TLC model checking and Verus refinement proofs.
 - **Mechanically enforced TCB:** Dependency edges and lockfile integrity are gated by [boundaries.rs](../tools/xtask/src/boundaries.rs), and verified native leaf functions are checked for 1-to-1 MIR equivalence (`xtask erasure --scope native`).
@@ -17,7 +17,7 @@ Pure, I/O-free logic crates carry formal proofs (Verus + MIR erasure + TLC); thi
 
 | Layer | Crates / Binaries | Formally Verified? | Primary Assurance Mechanisms | Trust Boundary ([trusted.csv](../verification/trusted.csv)) |
 |---|---|:---:|---|---|
-| **1. Pure Consensus** | [crates/consensus](../crates/consensus/README.md) (`#![no_std]` + `alloc`, 0 deps) | **Yes** | Verus leaves, `xtask erasure` MIR bijection, `48`-rule conformance, Bitcoin Core `v31.0` mainnet differential replay | `TR-BUILD`, `TR-U1-FRAME`, `TR-CORE` |
+| **1. Pure Consensus** | [crates/primitives](../crates/primitives/README.md), [crates/script](../crates/script/README.md), [crates/consensus](../crates/consensus/README.md) (`#![no_std]` + `alloc`, 0 external deps) | **Yes** | Verus leaves, `xtask erasure` MIR bijection, `48`-rule conformance, Bitcoin Core `v31.0` mainnet differential replay | `TR-BUILD`, `TR-U1-FRAME`, `TR-CORE` |
 | **2. Pure Chainstate** | [crates/chainstate](../crates/chainstate/README.md) (`#![no_std]` + `alloc`) | **Yes** | Verus selection/publication/journal/undo/reader proofs, MIR erasure, TLC (`Node`, `Storage`, `Ledger`, `NativeTrace`) | `TR-MODEL`, `TR-BUILD` |
 | **3. Protocol & Codec Shells** | [crates/p2p](../crates/p2p/README.md), [crates/rpc](../crates/rpc/README.md) (pure, no sockets) | **Bounds (`p2p`)** | Verus leaves (`budget`, `serving`, `options`, `reservation`) + MIR erasure, `NET-*`/`LOCAL-RPC` conformance | `TR-NET` |
 | **4. Physical Adapters** | [crates/crypto](../crates/crypto/README.md), [crates/storage](../crates/storage/README.md), [crates/node](../crates/node/README.md) | **No (TCB)** | Storage fault cuts, crash-cut fault-driver matrix, late-chain capacity pilot, historical crypto binding controls | `TR-SQLITE`, `TR-CRYPTO`, `TR-IO`, `TR-CAP` |
@@ -28,15 +28,17 @@ Pure, I/O-free logic crates carry formal proofs (Verus + MIR erasure + TLC); thi
 Dependencies flow strictly downward; cycles, upward edges, and forbidden external packages are rejected mechanically:
 
 ```
-subcoin-consensus (0 external deps, #![no_std])
+subcoin-primitives (0 external deps, #![no_std])
   ├── subcoin-crypto (secp256k1/sha2/sha1/ripemd — sole crypto FFI crate)
   ├── subcoin-p2p
-  ├── subcoin-chainstate (#![no_std])
-  │     ├── subcoin-rpc (+ consensus)
-  │     └── subcoin-storage (+ consensus, rusqlite =0.32.1)
-  │           └── subcoin-node (+ consensus, chainstate, crypto)
-  │                 ├── subcoin-replay
-  │                 └── subcoind (+ crypto, p2p, rpc)
+  ├── subcoin-script (#![no_std])
+  │     └── subcoin-consensus (#![no_std], + primitives)
+  │           └── subcoin-chainstate (#![no_std])
+  │                 ├── subcoin-rpc (+ primitives)
+  │                 └── subcoin-storage (+ primitives, rusqlite =0.32.1)
+  │                       └── subcoin-node (+ consensus, chainstate, crypto)
+  │                             ├── subcoin-replay
+  │                             └── subcoind (+ crypto, p2p, rpc)
 ```
 
 Verification and qualification tools (`tools/{xtask,fault-driver,oracle,conformance-runner,storage-pilot}`, `tests/scenarios`) sit outside shipped runtime binaries and are independently allowlisted.

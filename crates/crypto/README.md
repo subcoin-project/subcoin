@@ -16,6 +16,6 @@ let digest = verifier.sha256d(b"hello");
 ```
 
 ## Safety & Verification
-- `#![forbid(unsafe_code)]` (workspace lint) · **Dependencies:** `subcoin-consensus` (`default-features = false`), `secp256k1 = "=0.31.1"` (`default-features = false, features = ["alloc"]`), `sha2 = "=0.10.9"`, `sha1 = "=0.10.7"`, `ripemd = "=0.1.3"`.
+- `#![forbid(unsafe_code)]` (workspace lint) · **Dependencies:** `subcoin-primitives` (`default-features = false`), `secp256k1 = "=0.31.1"` (`default-features = false, features = ["alloc"]`), `sha2 = "=0.10.9"`, `sha1 = "=0.10.7"`, `ripemd = "=0.1.3"`.
 - **Verified:** unit vectors (SHA-256, SHA-1, RIPEMD-160, ECDSA low/high-S/hybrid keys, BIP340 Schnorr, Taproot tweaks, parallel earliest-error determinism) and historical mainnet block `935000` binding cross-check (`tests/scenarios/examples/binding.rs`).
 - **Trusted boundary:** sole production crate holding cryptographic FFI dependencies (`TR-CRYPTO` in [trusted.csv](../../verification/trusted.csv)).

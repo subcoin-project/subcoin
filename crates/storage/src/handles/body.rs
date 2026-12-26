@@ -153,7 +153,7 @@ mod tests {
         fn sha256d(&self, msg: &[u8]) -> btc::Hash {
             let bytes = sc::lineage::Lineage::genesis_bytes(Network::Regtest);
             if msg == &bytes[..80] {
-                btc::native::genesis_hash(Network::Regtest)
+                btc::genesis_hash(Network::Regtest)
             } else {
                 assert_eq!(msg, &bytes[81..]);
                 bytes[36..68].try_into().unwrap()

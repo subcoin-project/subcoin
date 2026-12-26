@@ -2,7 +2,9 @@ use alloc::vec::Vec;
 
 use crate::flags::Network;
 use crate::sigops::{SigOpCost, SigOpError, WITNESS_SCALE_FACTOR as SIGOP_SCALE};
-use crate::target::{self, POW_LIMIT_MAINNET, POW_LIMIT_REGTEST};
+use crate::target;
+#[cfg(test)]
+use crate::target::{POW_LIMIT_MAINNET, POW_LIMIT_REGTEST};
 use crate::wiretx::{Tx, decode_block};
 use crate::{Crypto, Error, Hash, compact, merkle, sanity};
 
@@ -11,15 +13,6 @@ pub const MAX_BLOCK_WIRE_BYTES: usize = 4_000_000;
 const HEADER_BYTES: usize = 80;
 const WITNESS_SCALE_FACTOR: usize = SIGOP_SCALE as usize;
 const MUTATION_TX_SIZE: usize = 64;
-
-impl Network {
-    pub const fn pow_limit(self) -> &'static [u8; 32] {
-        match self {
-            Self::Mainnet => &POW_LIMIT_MAINNET,
-            Self::Regtest => &POW_LIMIT_REGTEST,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrecheckError {

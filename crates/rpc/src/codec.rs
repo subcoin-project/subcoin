@@ -3,7 +3,7 @@
 use std::fmt;
 
 use subcoin_chainstate::Tip;
-use subcoin_consensus::{Coin, Hash, OutPoint};
+use subcoin_primitives::{Coin, Hash, OutPoint};
 
 pub const MAX_REQUEST_BYTES: usize = 4_096;
 

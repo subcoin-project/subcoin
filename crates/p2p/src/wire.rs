@@ -1,6 +1,6 @@
 pub use crate::budget::can_read;
 use crate::session::{FrameHeader, MAX_PROTOCOL_MESSAGE_LENGTH, Network, is_valid_command};
-use subcoin_consensus::Crypto;
+use subcoin_primitives::Crypto;
 
 const HEADER: usize = 24;
 

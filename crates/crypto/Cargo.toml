@@ -1,6 +1,6 @@
 [package]
 name = "subcoin-crypto"
-description = "Trusted cryptographic adapter implementing subcoin-consensus Crypto and ScriptCrypto"
+description = "Trusted cryptographic adapter implementing subcoin-primitives Crypto and ScriptCrypto"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -10,7 +10,7 @@ ripemd.workspace = true
 secp256k1.workspace = true
 sha1.workspace = true
 sha2.workspace = true
-subcoin-consensus.workspace = true
+subcoin-primitives.workspace = true
 
 [lints]
 workspace = true

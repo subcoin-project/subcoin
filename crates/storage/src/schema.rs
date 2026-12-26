@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::btc::{flags::Network, native::genesis_hash};
+use crate::btc::{flags::Network, genesis_hash};
 use crate::{Meta, Result, codec, require, sc};
 
 const BUSY_TIMEOUT_MS: u32 = 5_000;
@@ -254,7 +254,7 @@ pub(crate) fn meta(db: &Connection) -> Result<Meta> {
         genesis
             == network
                 .map(genesis_hash)
-                .unwrap_or_else(|| crate::btc::Context::genesis().tip()),
+                .unwrap_or_else(|| crate::btc::REGTEST_GENESIS_HASH),
     )?;
     require(floor == FLOOR || network.is_some())?;
 

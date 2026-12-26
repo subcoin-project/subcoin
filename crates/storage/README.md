@@ -29,6 +29,6 @@ let pin = store.pin_native()?;              // query_only=ON WAL snapshot with 5
 Datadirs must be private (`0700`) with no external file truncation while open; callers must fence on `StoreError::Uncertain` until exclusive reopen.
 
 ## Safety & Verification
-- `#![forbid(unsafe_code)]` · **Dependencies:** `rusqlite = "=0.32.1"`, `subcoin-chainstate`, `subcoin-consensus`.
+- `#![forbid(unsafe_code)]` · **Dependencies:** `rusqlite = "=0.32.1"`, `subcoin-chainstate`, `subcoin-primitives`.
 - **Verified:** `62` storage fault cuts (`xtask faults --suite storage`), crash-cut fault-driver matrix + outcome retirement + negative controls, schema DDL + `PRAGMA quick_check(1)` at open, and mainnet differential replay.
 - **Trusted boundary:** SQLite/OS filesystem implementation (`TR-SQLITE` in [trusted.csv](../../verification/trusted.csv)).

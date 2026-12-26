@@ -1,7 +1,7 @@
 //! Bitcoin P2P v1 session payload codecs (`version`, `verack`, `ping`, `pong`, `sendheaders`).
 
 use crate::session::{BIP31_MIN_VERSION, MAX_USER_AGENT_LEN, OutboundVersion, PeerVersion};
-use subcoin_consensus::compact::{self, CompactSizeError};
+use subcoin_primitives::compact::{self, CompactSizeError};
 
 pub const NET_ADDR_LEN: usize = 26;
 pub const VERSION_MIN_LEN: usize = 46;

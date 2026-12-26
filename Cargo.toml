@@ -8,7 +8,9 @@ members = [
     "crates/crypto",
     "crates/node",
     "crates/p2p",
+    "crates/primitives",
     "crates/rpc",
+    "crates/script",
     "crates/storage",
     "tests/scenarios",
     "tools/conformance-runner",
@@ -29,7 +31,9 @@ subcoin-consensus = { path = "crates/consensus", default-features = false }
 subcoin-crypto = { path = "crates/crypto", default-features = false }
 subcoin-node = { path = "crates/node", default-features = false }
 subcoin-p2p = { path = "crates/p2p", default-features = false }
+subcoin-primitives = { path = "crates/primitives", default-features = false }
 subcoin-rpc = { path = "crates/rpc", default-features = false }
+subcoin-script = { path = "crates/script", default-features = false }
 subcoin-storage = { path = "crates/storage", default-features = false }
 
 csv = "=1.4.0"

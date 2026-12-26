@@ -1,9 +1,13 @@
 [package]
 name = "subcoin-consensus"
-description = "Pure no_std Bitcoin Core v31.0 consensus rules and Script/Tapscript VM"
+description = "Pure no_std Bitcoin Core v31.0 block, transaction, and header consensus validation"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+subcoin-primitives.workspace = true
+subcoin-script.workspace = true
 
 [lints]
 workspace = true

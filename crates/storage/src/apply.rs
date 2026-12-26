@@ -70,7 +70,7 @@ fn apply_stage(
     require(req.sequence == expected_seq)?;
 
     let genesis = if stage.rebuild {
-        btc::Context::genesis().tip()
+        btc::REGTEST_GENESIS_HASH
     } else {
         verify_active(db, m)?
     };
@@ -563,7 +563,7 @@ fn failed_before_image_rolls_back_the_verified_prefix() {
     let mut db = Connection::open_in_memory().unwrap();
     let genesis = sc::Tip {
         height: 0,
-        hash: btc::Context::genesis().tip(),
+        hash: btc::REGTEST_GENESIS_HASH,
         work: [2, 0, 0, 0],
     };
     let setup = db.transaction().unwrap();

@@ -1,59 +1,15 @@
-#[path = "script/advance.rs"]
-pub(crate) mod advance;
 #[path = "context/ancestry.rs"]
 pub mod ancestry;
-#[path = "script/arithmetic.rs"]
-pub(crate) mod arithmetic;
 #[path = "context/bip30.rs"]
 pub mod bip30;
-#[path = "context/buried.rs"]
-pub mod buried;
-#[path = "script/checker.rs"]
-pub mod checker;
-#[path = "codec/compact.rs"]
-pub mod compact;
-#[path = "script/control.rs"]
-pub mod control;
-#[path = "script/cost.rs"]
-pub(crate) mod cost;
-#[path = "script/decode_num.rs"]
-pub(crate) mod decode_num;
 #[path = "context/deployment.rs"]
 pub mod deployment;
-#[path = "script/der.rs"]
-pub mod der;
 #[path = "header/difficulty.rs"]
 pub mod difficulty;
-#[path = "script/drive.rs"]
-pub(crate) mod drive;
-#[path = "script/ecdsa_args.rs"]
-pub mod ecdsa_args;
-#[path = "script/encode_num.rs"]
-pub(crate) mod encode_num;
-#[path = "script/encoding.rs"]
-pub mod encoding;
-#[path = "script/engine.rs"]
-pub mod engine;
-#[path = "script/eval.rs"]
-pub mod eval;
-#[path = "script/eval_one.rs"]
-pub(crate) mod eval_one;
-#[path = "script/fetch.rs"]
-pub(crate) mod fetch;
-#[path = "context/flags.rs"]
-pub mod flags;
-#[path = "../../../verification/verus/fragment.rs"]
-pub mod fragment;
-#[path = "script/initial.rs"]
-pub(crate) mod initial;
-#[path = "script/legacy.rs"]
-pub mod legacy;
 #[path = "tx/limits.rs"]
 pub(crate) mod limits;
 #[path = "tx/locks.rs"]
 pub mod locks;
-#[path = "script/math.rs"]
-pub mod math;
 #[path = "context/median.rs"]
 pub mod median;
 #[path = "header/merkle.rs"]
@@ -62,71 +18,28 @@ pub mod merkle;
 pub mod money;
 #[path = "native.rs"]
 pub mod native;
-#[path = "script/number.rs"]
-pub mod number;
-#[path = "script/dispatch.rs"]
-mod opcode;
-#[path = "script/operand.rs"]
-pub mod operand;
 #[path = "precheck.rs"]
 pub mod precheck;
-#[path = "script/push.rs"]
-pub mod push;
 #[path = "readset.rs"]
 pub mod readset;
-#[path = "script/result_stack.rs"]
-pub(crate) mod result_stack;
 #[path = "tx/sanity.rs"]
 pub mod sanity;
-#[path = "script/sighash_plan.rs"]
-mod sighash_plan;
-#[path = "script/signature.rs"]
-pub mod signature;
-#[path = "script/sigops.rs"]
-pub mod sigops;
-#[path = "script/spend.rs"]
-pub mod spend;
 #[path = "tx/spend_step.rs"]
 pub mod spend_step;
-#[path = "script/stack.rs"]
-pub mod stack;
-#[path = "script/stack_index.rs"]
-pub(crate) mod stack_index;
-#[path = "script/step.rs"]
-pub(crate) mod step;
-#[path = "script/tapsighash.rs"]
-pub mod tapsighash;
 #[path = "header/target.rs"]
 pub mod target;
-#[path = "script/timelock.rs"]
-pub mod timelock;
 #[path = "header/timestamp.rs"]
 pub mod timestamp;
-#[path = "script/truth.rs"]
-pub mod truth;
-#[path = "script/v0_bind.rs"]
-mod v0_bind;
-#[path = "script/v0_bytes.rs"]
-pub mod v0_bytes;
-#[path = "wiretx.rs"]
-pub mod wiretx;
-#[path = "script/witness.rs"]
-pub mod witness;
 
 use alloc::vec::Vec;
 
 use crate::block::{self, Transaction};
-use crate::{Change, Coin, Context, Crypto, Error, Hash, MAX_MONEY, OutPoint};
+use crate::{Change, Coin, Context, Crypto, Error, Hash, MAX_MONEY, OutPoint, RulesId};
 use crate::{header, overlay, script};
 
 const MAX_INPUT_BYTES: usize = 4096;
 const BLOCK_WORK: [u64; 4] = [2, 0, 0, 0];
 const BASE_READ_STEP: u32 = 1;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RulesId {
-    RegtestV31Plain,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewId {

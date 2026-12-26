@@ -139,7 +139,7 @@ fn validate(
     if branch.disconnect.len().saturating_add(branch.connect.len()) > sc::staging::MAX_STEPS {
         return Err(sc::Fault::Unavailable.into());
     }
-    let (genesis, fork) = (btc::native::genesis_hash(block.network), branch.fork);
+    let (genesis, fork) = (btc::genesis_hash(block.network), branch.fork);
     require(
         fork.height
             .checked_add(u32::try_from(branch.disconnect.len()).map_err(|_| sc::Fault::Corrupt)?)
@@ -286,7 +286,7 @@ mod tests {
     fn catalog_apply_cold_switch_and_bounds() {
         let net = btc::flags::Network::Regtest;
         let genesis = sc::Tip {
-            hash: btc::native::genesis_hash(net),
+            hash: btc::genesis_hash(net),
             height: 0,
             work: [2, 0, 0, 0],
         };

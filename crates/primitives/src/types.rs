@@ -1,6 +1,51 @@
+use crate::flags::Network;
 use core::fmt;
 
 pub type Hash = [u8; 32];
+
+/// Mainnet genesis hash in internal wire byte order.
+pub const MAINNET_GENESIS_HASH: Hash = [
+    0x6f, 0xe2, 0x8c, 0x0a, 0xb6, 0xf1, 0xb3, 0x72, 0xc1, 0xa6, 0xa2, 0x46, 0xae, 0x63, 0xf7, 0x4f,
+    0x93, 0x1e, 0x83, 0x65, 0xe1, 0x5a, 0x08, 0x9c, 0x68, 0xd6, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Default regtest genesis hash in internal wire byte order.
+pub const REGTEST_GENESIS_HASH: Hash = [
+    0x06, 0x22, 0x6e, 0x46, 0x11, 0x1a, 0x0b, 0x59, 0xca, 0xaf, 0x12, 0x60, 0x43, 0xeb, 0x5b, 0xbf,
+    0x28, 0xc3, 0x4f, 0x3a, 0x5e, 0x33, 0x2a, 0x1f, 0xc7, 0xb2, 0xb7, 0x3c, 0xf1, 0x88, 0x91, 0x0f,
+];
+
+// Bitcoin Core v31.0 `powLimit` constants (`src/kernel/chainparams.cpp`).
+const POW_LIMIT_MAINNET: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+];
+const POW_LIMIT_REGTEST: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+];
+
+impl Network {
+    pub const fn pow_limit(self) -> &'static [u8; 32] {
+        match self {
+            Self::Mainnet => &POW_LIMIT_MAINNET,
+            Self::Regtest => &POW_LIMIT_REGTEST,
+        }
+    }
+}
+
+/// Returns the genesis block hash in wire byte order for the given network.
+pub const fn genesis_hash(network: Network) -> Hash {
+    match network {
+        Network::Mainnet => MAINNET_GENESIS_HASH,
+        Network::Regtest => REGTEST_GENESIS_HASH,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulesId {
+    RegtestV31Plain,
+}
 
 /// Error returned when decoding a 64-character lowercase hexadecimal hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +158,7 @@ define_hash_newtype!(
     /// [`BlockHash::from_display_hex`] use Bitcoin Core's reversed display order.
     ///
     /// ```
-    /// use subcoin_consensus::BlockHash;
+    /// use subcoin_primitives::BlockHash;
     ///
     /// let hex = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
     /// let hash = BlockHash::from_display_hex(hex).unwrap();
@@ -142,6 +187,30 @@ define_hash_newtype!(
 
 pub trait Crypto {
     fn sha256d(&self, msg: &[u8]) -> Hash;
+}
+
+/// Deterministic digest and signature verification primitives required by Script execution.
+pub trait ScriptCrypto: Crypto {
+    fn sha256(&self, data: &[u8]) -> Hash;
+    fn sha1(&self, data: &[u8]) -> [u8; 20];
+    fn ripemd160(&self, data: &[u8]) -> [u8; 20];
+    fn verify_ecdsa(&self, digest: Hash, rs: &[u8; 64], pubkey: &[u8]) -> bool;
+    fn verify_schnorr(&self, digest: Hash, sig: &[u8; 64], key: &Hash) -> bool;
+    fn check_tweak(&self, internal: &Hash, tweak: Hash, output: &Hash, odd: bool) -> bool;
+
+    /// Executes `count` independent verification jobs and returns the earliest
+    /// index's error if any fails. Default is sequential; `std` hosts may run
+    /// jobs in parallel while preserving earliest-index error precedence.
+    fn verify_batch(
+        &self,
+        count: usize,
+        check: &(dyn Fn(usize) -> Result<(), Error> + Sync),
+    ) -> Result<(), Error> {
+        for i in 0..count {
+            check(i)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -217,8 +286,8 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-pub(crate) const MAX_MONEY: u64 = 2_100_000_000_000_000;
-pub(crate) const OP_TRUE: u8 = 0x51;
+pub const MAX_MONEY: u64 = 2_100_000_000_000_000;
+pub const OP_TRUE: u8 = 0x51;
 
 #[cfg(test)]
 mod tests {

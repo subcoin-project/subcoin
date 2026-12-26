@@ -35,7 +35,7 @@ struct Member {
     deps: &'static [Dep],
 }
 
-const MEMBERS: [Member; 15] = [
+const MEMBERS: [Member; 17] = [
     Member {
         name: "subcoind",
         dir: "bins/subcoind",
@@ -48,11 +48,23 @@ const MEMBERS: [Member; 15] = [
         ],
     },
     Member {
+        name: "subcoin-primitives",
+        dir: "crates/primitives",
+        no_std: true,
+        deps: &[],
+    },
+    Member {
+        name: "subcoin-script",
+        dir: "crates/script",
+        no_std: true,
+        deps: &[Dep::Local("subcoin-primitives", "crates/primitives", false)],
+    },
+    Member {
         name: "subcoin-rpc",
         dir: "crates/rpc",
         no_std: false,
         deps: &[
-            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::Local("subcoin-primitives", "crates/primitives", false),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
         ],
     },
@@ -60,14 +72,14 @@ const MEMBERS: [Member; 15] = [
         name: "subcoin-p2p",
         dir: "crates/p2p",
         no_std: false,
-        deps: &[Dep::Local("subcoin-consensus", "crates/consensus", false)],
+        deps: &[Dep::Local("subcoin-primitives", "crates/primitives", false)],
     },
     Member {
         name: "subcoin-crypto",
         dir: "crates/crypto",
         no_std: false,
         deps: &[
-            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::Local("subcoin-primitives", "crates/primitives", false),
             Dep::CratesIo("secp256k1", "0.31.1"),
             Dep::CratesIo("sha1", "0.10.7"),
             Dep::CratesIo("ripemd", "0.1.3"),
@@ -136,7 +148,7 @@ const MEMBERS: [Member; 15] = [
         deps: &[
             Dep::CratesIo("rusqlite", "0.32.1"),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
-            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::Local("subcoin-primitives", "crates/primitives", false),
         ],
     },
     Member {
@@ -165,7 +177,10 @@ const MEMBERS: [Member; 15] = [
         name: "subcoin-consensus",
         dir: "crates/consensus",
         no_std: true,
-        deps: &[],
+        deps: &[
+            Dep::Local("subcoin-primitives", "crates/primitives", false),
+            Dep::Local("subcoin-script", "crates/script", false),
+        ],
     },
     Member {
         name: "conformance-runner",

@@ -15,7 +15,7 @@ pub(crate) fn publish(
     require(block.tip.height == next_h && block.tip.hash != m.tip.hash)?;
     require((MIN_RAW_LEN..=MAX_RAW_LEN).contains(&block.raw.len()))?;
     require(block.raw.get(4..36) == Some(m.tip.hash.as_slice()))?;
-    let genesis = btc::native::genesis_hash(block.network);
+    let genesis = btc::genesis_hash(block.network);
     require(block.tip.hash != genesis)?;
     let mut active_at = db.prepare_cached("SELECT hash FROM active WHERE height = ?1")?;
     let (top_h, top_hash): (i64, Vec<u8>) = db
@@ -120,7 +120,7 @@ mod tests {
         let tx = db.transaction().unwrap();
         let network = btc::flags::Network::Regtest;
         let genesis = sc::Tip {
-            hash: btc::native::genesis_hash(network),
+            hash: btc::genesis_hash(network),
             height: 0,
             work: [2, 0, 0, 0],
         };
