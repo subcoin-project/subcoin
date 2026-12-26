@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "bitcoin-core-v31.0",
+  "source": {
+    "project": "bitcoin/bitcoin",
+    "version": "v31.0",
+    "git_refs": {
+      "refs/tags/v31.0": "84b62e1e8dbc9bbb393d0cb50c863b161b378f35",
+      "refs/tags/v31.0^{}": "6574cb40869b96b9ffc79c19dc8f4e467d60f321"
+    },
+    "tree": "930dcf72e7b79d9d4ae709d08f8a92a143d04a33"
+  },
+  "verification": {
+    "status": "verified",
+    "reverified_during_a03": true,
+    "verified_by": "coordinator",
+    "method": "OpenPGP.js 6.3.3 over git cat-file tag bytes before armor",
+    "signer_public_fingerprint": "152812300785C96444D3334D17565732E08E5E41",
+    "independent_key_evidence": {
+      "trusted_keys_repository": "bitcoin/bitcoin",
+      "trusted_keys_ref": "v30.0",
+      "trusted_keys_path": "contrib/verify-commits/trusted-keys",
+      "builder_key_repository": "bitcoin-core/guix.sigs",
+      "builder_key_commit": "aff2cb1e8dd1e16887e6201f07321bc4d8565f1a",
+      "builder_key_path": "builder-keys/achow101.gpg",
+      "trusted_keys_ref_commit": "d0f6d9953a15d7c7111d46dcb76ab2bb18e5dee3"
+    },
+    "results": {
+      "verified_signatures": 1,
+      "mutated_first_byte_rejected": true,
+      "manual_signoff": false
+    }
+  },
+  "build": {
+    "host_platform": "studio-macos-arm64",
+    "mode": "local_offline_cmake",
+    "compiler": "Apple clang 21.0.0 (clang-2100.4.1.1)",
+    "cmake_version": "4.4.4",
+    "build_type": "Release",
+    "isolated_test_scope": {
+      "wallet": false,
+      "gui": false,
+      "daemon": false
+    },
+    "options": [
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DENABLE_IPC=OFF",
+      "-DBUILD_BITCOIN_BIN=OFF",
+      "-DBUILD_DAEMON=OFF",
+      "-DENABLE_WALLET=OFF",
+      "-DBUILD_CLI=OFF",
+      "-DBUILD_TESTS=OFF",
+      "-DBUILD_GUI=OFF",
+      "-DBUILD_KERNEL_LIB=ON",
+      "-DBUILD_KERNEL_TEST=OFF",
+      "-DBUILD_SHARED_LIBS=OFF",
+      "-DWITH_CCACHE=OFF"
+    ],
+    "target": "bitcoinkernel",
+    "boost": "depends/packages/boost.mk",
+    "static_library_sha256": "202973d4eb58fbe74fc5a45fdeb95abefc74bcff06fd9b191e8e4e7bd349b685"
+  }
+}

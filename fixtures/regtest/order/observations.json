@@ -1,0 +1,50 @@
+[
+  {
+    "stage": "immature-100",
+    "height": 100,
+    "outcome": "bad-txns-premature-spend-of-coinbase",
+    "observed": [
+      99,
+      "07fe554fb12aac2fe5c0e2c01d8fda9459c4d34395ac782a5876ea38929998f2",
+      "00000000000000000000000000000000000000000000000000000000000000c8",
+      99,
+      "a0cb9a06dfe02fcf81644fd9ce705bf0c166bc37eb3fa81b7d42632f102af4f4"
+    ]
+  },
+  {
+    "stage": "reversed-101",
+    "height": 101,
+    "outcome": "bad-txns-inputs-missingorspent",
+    "observed": [
+      100,
+      "5077ecf9a19fd0d3b3ce7e23b572c56153fb6cbe5df83f17bd1786ce42c1f7b5",
+      "00000000000000000000000000000000000000000000000000000000000000ca",
+      100,
+      "039adda9fad39beef01ccf28976d0cea91c084aed22a8005470baa1b82208353"
+    ]
+  },
+  {
+    "stage": "ordered-101",
+    "height": 101,
+    "outcome": "accepted",
+    "observed": [
+      101,
+      "0d42dba2317fbe107daf363a9a80f0c7035a224b0f32c3d55a03314d6c602cbf",
+      "00000000000000000000000000000000000000000000000000000000000000cc",
+      101,
+      "3dc93600b709dd686f0e47eccce2ecfddbe5567209413dec5dce08c785252530"
+    ]
+  },
+  {
+    "stage": "invalid-child-102",
+    "height": 102,
+    "outcome": "bad-txns-inputs-missingorspent",
+    "observed": [
+      101,
+      "58ee7dbad5d0a14344c49b82f7c3d1661280d4bd5c835ea9fc08f8f76dbf3e3a",
+      "00000000000000000000000000000000000000000000000000000000000000cc",
+      101,
+      "ea05a61204e106de7bc4fd9da409a37e48c6163b022dc36b1621ba15b1a0e531"
+    ]
+  }
+]

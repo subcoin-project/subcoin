@@ -1,0 +1,5 @@
+# TASK-SCR-340 · n1-public-3
+
+Network 1. BIP340 verification vector 3. Only public bytes.
+
+Input `010125d1dff95105f5253c4022f628a996ad3a0d95fbf21d468a1b33f8c160d8f517ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7eb0509757e246f19449885651611cb965ecc1a187dd51b64fda1edc9637d5ec97582b9cb13db3933705b32ba982af5af25fd78881ebb32771fc5922efc66ea3`. Output `00`.

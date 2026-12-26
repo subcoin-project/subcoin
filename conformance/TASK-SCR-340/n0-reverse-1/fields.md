@@ -1,0 +1,5 @@
+# TASK-SCR-340 · n0-reverse-1
+
+Network 0. Public vector 1, modify message only: reverse.
+
+Input `0100dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659896c4eec98fa2e08d0319f29223809a4447370032e8a1913d308a385886a3f246896bd60eeae296db48a229ff71dfe071bde413e6d43f917dc8dcf8c78de33418906d11ac976abccb20b091292bff4ea897efcb639ea871cfa95f6de339e4b0a`. Output `02`.

@@ -1,0 +1,5 @@
+# TASK-SCR-341 · n0-public-4-1-1
+
+Network 0. Public BIP341 scriptPubKey 4, leaf 1. Parity toggle 1. Program 77e30a5522dd9f894c3f8b8bd4c4b2cf82ca7da8a3ea6a239655c39c050ab220. Core leaf, root and commitment only.
+
+Input `0100010000020000000800000007546170726f6f7441000000c0f9f400803e683727b14f463836e1e78e1c64417638aa066919291a225f0e8dd864512fecdb5afa04f98839b50e6f0cb7b1e539bf6f205f67934083cdcc3c8d89`. Output `06`.

@@ -1,0 +1,7 @@
+# TASK-BLK-42 · n0-13440000
+
+Network 0. Height 13440000. Interval 210000.
+
+Input `01000014cd00`
+
+Output `000000000000000000`

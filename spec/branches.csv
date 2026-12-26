@@ -1,0 +1,442 @@
+clause,task_id,decision,cases
+R-BLK-141-01,TASK-BLK-141,"Reject oversized, truncated, trailing, or out-of-domain frames returning only 01",n0-empty n1-empty
+R-BLK-141-02,TASK-BLK-141,Reject coinbaseReservedShape 01 or 02 with anyWitness 00 returning 01,n0-conflict n1-conflict
+R-BLK-141-03,TASK-BLK-141,Activate enforcement on regtest or mainnet height at least 481824,n0-481823-1-1 n0-481824-1-1 n1-1-1-1
+R-BLK-141-04,TASK-BLK-141,Treat no coinbase output as applicable commitment when enforcement is inactive,n0-481823-0-1 n0-481823-1-1
+R-BLK-141-05,TASK-BLK-141,Select highest active output with length >= 38 and commitment prefix,n0-481824-1-1 n0-481824-1-4 n0-481824-1-6 n1-1-1-1 n1-1-1-6
+R-BLK-141-06,TASK-BLK-141,Return 02 when anyWitness is 01 without an applicable commitment,n0-481824-1-0 n1-1-1-0
+R-BLK-141-07,TASK-BLK-141,Return 00 plus ffffffff when anyWitness is 00 without applicable commitment,n0-481824-0-0 n1-1-0-0
+R-BLK-141-08,TASK-BLK-141,Return 05 when applicable commitment has coinbaseReservedShape other than 01,n0-481824-0-1 n0-481824-2-1 n1-1-0-1 n1-1-2-1
+R-BLK-141-09,TASK-BLK-141,"Compare SHA256d of witnessRoot and reservedValue to commitment, returning 06 on mismatch",n0-481824-1-1 n0-481824-1-2 n1-1-1-1 n1-1-1-2
+R-BLK-141-10,TASK-BLK-141,Return 00 plus selected output index as u32 LE on match,n0-481824-1-1 n1-1-1-1
+R-BLK-141-11,TASK-BLK-141,"Emit no extra bytes, host calls, or state changes",n0-481824-1-1 n0-conflict n1-1-1-1 n1-conflict
+R-BLK-34-01,TASK-BLK-34,"Reject bad length, version, network, height, or script_len returning only 01",n0-0-0 n0-one n0-too-long n0-extra n1-0-0 n1-short
+R-BLK-34-02,TASK-BLK-34,Return 00 without inspecting script_sig when mainnet height is below 227931,n0-227930-1 n0-1-1
+R-BLK-34-03,TASK-BLK-34,Enforce CScript height prefix when height reaches mainnet 227931 or regtest 1,n0-227931-0 n0-227931-1 n1-1-0 n1-1-1
+R-BLK-34-04,TASK-BLK-34,Encode heights 1..16 as single byte OP_1..OP_16 leaving trailing script bytes,n1-1-0 n1-1-1 n1-16-0 n1-16-1
+R-BLK-34-05,TASK-BLK-34,Encode heights 17..2147483647 as minimal signed LE with 1-byte length prefix,n0-2147483647-0 n1-17-0 n1-127-0 n1-128-0 n1-32768-0
+R-BLK-34-06,TASK-BLK-34,"Return 00 when script_sig begins with expect, ignoring remaining trailing bytes",n0-227931-0 n1-1-0
+R-BLK-34-07,TASK-BLK-34,"Return 02 on short script_sig, wrong height, or non-minimal height encoding",n0-227931-1 n1-1-1 n1-128-1
+R-BLK-42-01,TASK-BLK-42,"Reject wrong length, version, network, or height above 2147483647 returning 01",n0-2147483648 n1-2147483648
+R-BLK-42-02,TASK-BLK-42,Select halving interval 210000 for mainnet and 150 for default regtest,n0-210000 n1-150
+R-BLK-42-03,TASK-BLK-42,Compute halvings as exact integer floor division of height by interval,n0-209999 n0-210000 n1-149 n1-150
+R-BLK-42-04,TASK-BLK-42,Set subsidy to 0 directly without shifting when halvings >= 64,n0-13439999 n0-13440000 n1-9599 n1-9600
+R-BLK-42-05,TASK-BLK-42,Compute 5000000000 satoshis right-shifted by halvings when halvings <= 63,n0-0 n0-6720000 n0-6930000 n1-0 n1-4800 n1-4950
+R-BLK-42-06,TASK-BLK-42,Return tag 00 followed by 8-byte little-endian u64 subsidy in satoshis,n0-0 n0-210000 n1-0 n1-150
+R-BLK-BASE-01,TASK-BLK-BASE,Run CheckBlockHeader before executing any block body validation checks,@BO-pow-first @BO-root-first
+R-BLK-BASE-02,TASK-BLK-BASE,"Compute SHA256d merkle root duplicating odd leaves, returning 05 on mismatch",n0-1-0 n0-3-0 n0-3-1 n1-3-0 n1-3-1
+R-BLK-BASE-03,TASK-BLK-BASE,Return 06 on paired-sibling match at any level after root matches,n0-2-0 n0-2-1 n0-5-0 n0-8-0 n1-2-0 n1-5-0
+R-BLK-BASE-04,TASK-BLK-BASE,Reject empty vtx or vtx count above 1000000 as bad-blk-length,n0-0-0 n0-cap n1-0-0 n1-cap
+R-BLK-BASE-05,TASK-BLK-BASE,Reject non-witness serialized block size times 4 exceeding 4000000,@BND-size-1000000 @BND-size-1000001
+R-BLK-BASE-06,TASK-BLK-BASE,"Require vtx[0] coinbase and vtx[1..] non-coinbase, else reject as consensus failure",@BO-basic @BO-no-coinbase @BO-extra-coinbase
+R-BLK-BASE-07,TASK-BLK-BASE,Run CheckTransaction on every block tx including duplicate-input CVE-2018-17144 check,@BO-duplicate-input @BO-short-coinbase
+R-BLK-BASE-08,TASK-BLK-BASE,Reject sum of legacy sigop counts times 4 exceeding 80000,@BND-checks-20000 @BND-checks-20001 @BND-multi-1000 @BND-multi-1001
+R-BLK-BASE-09,TASK-BLK-BASE,"Project FMT-BLK-BASE bounds, root equality, and mutation purely without side effects",n0-1-0 n0-truncated n1-1-0 n1-truncated
+R-CODEC-SIZE-01,TASK-CODEC-SIZE,Return 01 when input frame length is less than 7 bytes,empty short length-0
+R-CODEC-SIZE-02,TASK-CODEC-SIZE,Return 01 when version is not 01 or network outside 00..01,unknown-version unknown-network
+R-CODEC-SIZE-03,TASK-CODEC-SIZE,Return 01 when caller bound max exceeds MAX_SIZE 33554432,n0-caller-invalid n1-caller-invalid
+R-CODEC-SIZE-04,TASK-CODEC-SIZE,Return 01 when input length does not equal 7 plus payload width,length-1 length-3 length-4 length-5 length-6
+R-CODEC-SIZE-05,TASK-CODEC-SIZE,Decode unsigned little-endian value from prefix byte or LE payload,n0-direct n0-u16 n0-u32 n0-u64 n1-direct n1-u16
+R-CODEC-SIZE-06,TASK-CODEC-SIZE,Return 02 when prefix is 0xfd and decoded value is below 253,n0-overlong16 n1-overlong16
+R-CODEC-SIZE-07,TASK-CODEC-SIZE,Return 02 when prefix is 0xfe and decoded value is below 65536,n0-overlong32 n1-overlong32
+R-CODEC-SIZE-08,TASK-CODEC-SIZE,Return 02 when prefix is 0xff and decoded value is below 4294967296,n0-overlong64 n1-overlong64
+R-CODEC-SIZE-09,TASK-CODEC-SIZE,Return 05 when canonical decoded value exceeds caller bound max,n0-one n0-over n0-u64 n1-one n1-over n1-max64
+R-CODEC-SIZE-10,TASK-CODEC-SIZE,Return tag 00 followed by canonical decoded value as 8-byte LE u64,n0-zero n0-ceiling n1-zero n1-ceiling
+R-COIN-30-01,TASK-COIN-30,"Enforce precedence 01 dispatch, 03 missing context, then 02 or 00",n0-absent n0-1983702-0-0-1 n0-1983702-0-1-1 n1-absent n1-1983702-0-0-1
+R-COIN-30-02,TASK-COIN-30,"Reject bad length, envelope, height, flags, or nonzero absent ancestor returning 01",n0-absent n0-collision n1-absent n1-collision
+R-COIN-30-03,TASK-COIN-30,"Require hasAncestor=00 and zero ancestor hash for height <= BIP34Height, else 01",n0-future n0-227931-0-0-0 n1-future n1-1-0-0-0
+R-COIN-30-04,TASK-COIN-30,"Require hasAncestor=01 for height > BIP34Height including >= 1983702, else 03",n0-227932-0-0-0 n0-1983702-0-0-0 n1-91722-0-0-0 n1-1983702-0-0-0
+R-COIN-30-05,TASK-COIN-30,"Set isRepeat only for exact pinned 91842/91880 repeat hashes, excluding originals",n0-91842-0-0-1 n0-91842-1-0-1 n0-91880-0-0-1 n0-91722-0-0-1 n0-91812-0-0-1 n1-91842-0-2-1
+R-COIN-30-06,TASK-COIN-30,Set bip34Match iff hasAncestor=01 and bip34AncestorHash equals network BIP34Hash,n0-227932-0-1-1 n0-227932-0-2-1 n1-227931-0-1-1 n1-227931-0-2-1
+R-COIN-30-07,TASK-COIN-30,Set enforce to (!isRepeat && !bip34Match) || (height >= 1983702),n0-1983701-0-1-1 n0-1983702-0-1-1 n1-1983701-0-1-1 n1-1983702-0-1-1
+R-COIN-30-08,TASK-COIN-30,"Return 02 when enforce=01 and anyLiveCollision=01, else return 00 plus enforce",n0-1-0-0-0 n0-1-0-0-1 n0-91842-0-0-1 n1-1-0-0-0 n1-1-0-0-1
+R-COIN-30-09,TASK-COIN-30,"Keep forward replay authoritative, allowing reverse-path loss only at mainnet 91842/91880 disconnects",@BP-repeat-91842 @BP-repeat-91880 @BR-91842 @BR-91880
+R-COIN-VIEW-01,TASK-COIN-VIEW,"Enforce precedence 01, 00 00, 02, 03, 00 02, then 00 01",n0-bad-flag n0-2-1-1-0-1-106 n0-91841-1-1-1-1-106 n0-2-1-1-0-1-81 n0-91842-1-1-1-1-81 n1-2-1-1-0-1-106
+R-COIN-VIEW-02,TASK-COIN-VIEW,"Reject bad length, envelope, height, flags, or scriptLen > 10001 returning 01",n0-bad-flag n0-bad-height n0-truncated n1-bad-flag n1-bad-height n1-truncated
+R-COIN-VIEW-03,TASK-COIN-VIEW,Return 00 00 iff scriptPubKey starts with 0x6a or exceeds 10000 bytes,n0-1-0-0-0-1-106 n0-1-0-0-0-10000-81 n0-1-0-0-0-10001-81 n1-1-0-0-0-1-106 n1-1-0-0-0-10001-81 @BND-script-10000 @BND-script-10001 @BND-script-10002
+R-COIN-VIEW-04,TASK-COIN-VIEW,Return 02 when spendable output is occupied without overwrite authorization,n0-2-1-1-0-1-81 n1-2-1-1-0-1-81
+R-COIN-VIEW-05,TASK-COIN-VIEW,Return 03 when occupied spendable authorization lacks mainnet coinbase at 91842/91880,n0-91841-1-1-1-1-81 n0-91842-0-1-1-1-81 n1-91842-1-1-1-1-81
+R-COIN-VIEW-06,TASK-COIN-VIEW,Return 00 02 when occupied spendable mainnet coinbase is authorized at 91842/91880,n0-91842-1-1-1-1-81 n0-91880-1-1-1-1-81
+R-COIN-VIEW-07,TASK-COIN-VIEW,Return 00 01 when spendable output has occupied=00,n0-1-0-0-0-0-0 n0-1-0-0-0-10000-81 n1-1-0-0-0-0-0 n1-1-0-0-0-10000-81
+R-COIN-VIEW-08,TASK-COIN-VIEW,"Keep connect/disconnect atomic in private overlay, abort missing state, forward-recover 91842/91880",@REG-INVALID-CHILD-102 @BR-91842 @BR-91880 @HE08-03 @HE08-04
+R-DEP-09-01,TASK-DEP-09,"Invalid version, network, length, or height outside 1..2147483647 returns 01",@DP-zero @DP-invalid-priority
+R-DEP-09-02,TASK-DEP-09,Regtest sets required=0 while mainnet sets required=floor(H/2016) for record count,n0-first n0-future n0-exact n1-always n1-spurious
+R-DEP-09-03,TASK-DEP-09,Excess count or validSignalCount above period returns 01 before missing-context checks,n0-count n0-future n1-spurious
+R-DEP-09-04,TASK-DEP-09,Mainnet count below required returns 03 after 01 checks pass,n0-missing n1-always
+R-DEP-09-05,TASK-DEP-09,Regtest with zero records returns 00 03 ACTIVE status,n1-first n1-always
+R-DEP-09-06,TASK-DEP-09,Mainnet starts DEFINED and folds forward over 2016-block periods with nextStart,n0-first n0-exact n0-min-709631 n0-min-709632
+R-DEP-09-07,TASK-DEP-09,DEFINED moves to STARTED if endParentMTP>=1619222400 else stays DEFINED,n0-early n0-exact n0-late-start
+R-DEP-09-08,TASK-DEP-09,"STARTED locks in at 1815 signals, else fails at timeout, else stays STARTED",n0-threshold-0 n0-threshold-1 n0-threshold-2 n0-threshold-3 n0-threshold-4
+R-DEP-09-09,TASK-DEP-09,LOCKED_IN activates when nextStart>=709632 else stays LOCKED_IN across period boundary,n0-min-709631 n0-min-709632
+R-DEP-09-10,TASK-DEP-09,"ACTIVE and FAILED stay terminal across later periods, returning 00 plus state",n0-early n0-min-709632
+R-DEP-09-11,TASK-DEP-09,Extraction computes period-end MTP and bit-2 version-masked signaling block counts,@start-minus @start @short @lock
+R-DEP-09-12,TASK-DEP-09,Valid projected status never implies full historical chain validity,@DP-delay @DP-active @DP-failed @ENTRY-script
+R-DEP-90-01,TASK-DEP-90,"Invalid length, envelope, network, or height outside 1..2147483647 returns 01 first",n0-0--1 n1-0--1
+R-DEP-90-02,TASK-DEP-90,Fixed mainnet and regtest buried heights apply with no overrides,n0-227931-2 n0-363725-3 n0-388381-4 n0-419328-4 n0-481824-4 n1-1-4
+R-DEP-90-03,TASK-DEP-90,Buried deployment bit activates iff height reaches or exceeds deployment height,n0-227930-4 n0-227931-4 n0-481823-4 n0-481824-4 n1-1-4
+R-DEP-90-04,TASK-DEP-90,"Active BIP 34, 66, or 65 rejects outdated version with 02",n0-227931-1 n0-227931-2 n0-363725-2 n0-363725-3 n0-388381-3 n0-388381-4 n1-1-3 n1-1-4
+R-DEP-90-05,TASK-DEP-90,Signed i32 version comparison rejects negative bit-31-set values under active gates,n0-1--1 n0-227931--1 n1-1--1
+R-DEP-90-06,TASK-DEP-90,Active CSV and SegWit impose no additional header minimum-version gate,n0-419328-4 n0-481824-4 n1-1-4
+R-DEP-90-07,TASK-DEP-90,Accepted header returns 00 plus 5-bit deployment mask with upper bits zero,n0-1-1 n0-227931-2 n0-363725-3 n0-388381-4 n0-419328-4 n0-481824-4 n1-1-4
+R-DEP-90-08,TASK-DEP-90,"Pure execution avoids host calls, mutations, side effects, and 03 or 04 outputs",n0-0--1 n0-227931-1 n0-227931-2 n1-1-3 n1-1-4
+R-DEP-90-09,TASK-DEP-90,Acceptance proves only projected check and never implies full historical validity,@V-neg-at @ENTRY-height @ENTRY-nonfinal
+R-HDR-DIFF-01,TASK-HDR-DIFF,"Length != 27, version != 1, or unknown network returns 01",n0-trailing n1-trailing
+R-HDR-DIFF-02,TASK-HDR-DIFF,"Out-of-range height, invalid present flag, or present=0 with nonzero firstTime returns 01",n0-bad-first n0-bad-flag n1-bad-first n1-bad-flag
+R-HDR-DIFF-03,TASK-HDR-DIFF,Regtest parentBits other than 0x207fffff returns 01 dispatch failure,n1-invalid-parent n1-0-0
+R-HDR-DIFF-04,TASK-HDR-DIFF,"Mainnet negative, overflowing, zero, or above-powLimit parentBits returns 01",n0-invalid-parent n0-0-0
+R-HDR-DIFF-05,TASK-HDR-DIFF,"Failure precedence checks 01 first, then 03, then 02 or 00",n0-invalid-parent n0-9-1 n1-invalid-parent n1-9-1
+R-HDR-DIFF-06,TASK-HDR-DIFF,Period boundary with present=0 returns 03 missing context on both networks,n0-9-0 n1-9-0
+R-HDR-DIFF-07,TASK-HDR-DIFF,Mainnet non-boundary height sets expectedBits=parentBits verbatim ignoring firstTime,n0-0-0 n0-2-0 n0-10-0
+R-HDR-DIFF-08,TASK-HDR-DIFF,"Mainnet retarget boundary clamps signed parentTime-firstTime timespan to [302400, 4838400]",n0-3-0 n0-4-0 n0-5-0 n0-6-0 n0-7-0 n0-8-0
+R-HDR-DIFF-09,TASK-HDR-DIFF,"Mainnet retarget scales target by floor division, caps powLimit, encodes compact",n0-5-0 n0-6-0 n0-7-0
+R-HDR-DIFF-10,TASK-HDR-DIFF,Regtest non-boundary height returns expectedBits=0x207fffff across min-difficulty and normal timestamps,n1-0-0 n1-1-0 n1-2-0 n1-10-0
+R-HDR-DIFF-11,TASK-HDR-DIFF,Regtest 144-block boundary with present=1 ignores firstTime and sets expectedBits=0x207fffff,n1-3-0 n1-7-0
+R-HDR-DIFF-12,TASK-HDR-DIFF,"Matching candidateBits returns 00 plus expectedBits LE, mismatch returns 02",n0-0-0 n0-0-1 n1-0-0 n1-0-1
+R-HDR-POW-01,TASK-HDR-POW,"Length != 38, version != 0x01, or unknown network returns 01 alone",empty short trailing unknown-network unknown-version
+R-HDR-POW-02,TASK-HDR-POW,Network 0x00 selects mainnet powLimit and 0x01 selects regtest powLimit,n0-1d00ffff-0 n0-1d010000-0 n1-1d010000-0 n1-207fffff-0 n1-21008000-0
+R-HDR-POW-03,TASK-HDR-POW,Compact decode extracts top byte size and 23-bit unsigned mantissa raw,n0-01010000-0 n0-03800001-0 n1-207fffff-0
+R-HDR-POW-04,TASK-HDR-POW,Decode shifts raw by size relative to 3 without bounded overflow wrap,n0-01000001-0 n0-01010000-0 n0-02000100-0 n0-03000001-0 n0-1d00ffff-0 n0-ff010000-0 n1-207fffff-0
+R-HDR-POW-05,TASK-HDR-POW,Non-zero word sets fNegative on bit 23 and fOverflow on size bounds,n0-01800000-0 n0-03800001-0 n0-21010000-0 n0-22000100-0 n0-23000001-0 n1-21010000-0 n1-22000100-0 n1-23000001-0
+R-HDR-POW-06,TASK-HDR-POW,"Negative, overflowing, zero, or above-powLimit target returns 02 alone",n0-00000000-0 n0-03800001-0 n0-1d010000-0 n0-21010000-0 n1-03800001-0 n1-21008000-0 n1-23000001-0
+R-HDR-POW-07,TASK-HDR-POW,Unsigned LE hash_u256 exceeding decoded target returns 05 alone,n0-01010000-1 n0-1d00ffff-1 n1-1d010000-1 n1-207fffff-1
+R-HDR-POW-08,TASK-HDR-POW,Valid target with hash_u256<=target returns 00 plus 32-byte LE target,n0-01010000-0 n0-01010000-2 n0-1d00ffff-0 n1-207fffff-0 n1-207fffff-2
+R-HDR-POW-09,TASK-HDR-POW,"Pure execution avoids mutations, host calls, and partial output bytes",empty n0-00000000-0 n0-1d00ffff-0 n0-1d00ffff-1 n1-207fffff-0
+R-HDR-TIME-01,TASK-HDR-TIME,"Pure deterministic check avoids host calls, state effects, and historical-validity inference",empty n0-equal n0-empty n0-late n0-parent n1-parent
+R-HDR-TIME-02,TASK-HDR-TIME,"Length < 19, version != 1, or unknown network returns 01",empty short unknown-network unknown-version
+R-HDR-TIME-03,TASK-HDR-TIME,"Out-of-range height, host_now overflow bound, count > 11, or length mismatch returns 01",n0-genesis n0-high n0-clock-range n1-genesis n1-high n1-clock-range
+R-HDR-TIME-04,TASK-HDR-TIME,"Count exceeding required=min(11, height) returns 01 local dispatch error",n0-excess n0-limit n1-excess n1-limit
+R-HDR-TIME-05,TASK-HDR-TIME,Count below required returns 03 missing context after 01 checks pass,n0-empty n0-missing n1-empty n1-missing
+R-HDR-TIME-06,TASK-HDR-TIME,Ascending u32 sort of ancestors selects upper-middle element sorted[floor(count/2)] as mtp,n0-even n0-unsorted n1-even n1-unsorted
+R-HDR-TIME-07,TASK-HDR-TIME,Candidate block_time less than or equal to mtp returns 02,n0-equal n0-even n0-parent n1-equal n1-even n1-parent
+R-HDR-TIME-08,TASK-HDR-TIME,"After MTP passes, block_time exceeding host_now+7200 returns 04 temporary failure",n0-late n0-limit n0-max-clock n1-late n1-limit n1-max-clock
+R-HDR-TIME-09,TASK-HDR-TIME,Precedence 01>03>02>04>00 returns 02 when both MTP and future checks fail,n0-high n0-both n1-high n1-both
+R-HDR-TIME-10,TASK-HDR-TIME,Valid timestamp returns 00 plus 4-byte LE mtp with no side effects,n0-parent n0-unsorted n1-parent n1-unsorted
+R-HDR-TIME-11,TASK-HDR-TIME,Mainnet and regtest enforce identical rules and constants 11 and 7200,n0-limit n0-late n1-limit n1-late
+R-HDR-TIME-12,TASK-HDR-TIME,Caller owns parent ancestry verification and external clock sampling,@TM-fork-a @TM-fork-b @TM-future @TM-retry
+R-HDR-WORK-01,TASK-HDR-WORK,"Length != 6, version != 0x01, or unknown network returns 01 alone",empty short trailing unknown-network unknown-version
+R-HDR-WORK-02,TASK-HDR-WORK,Network 0x00 selects mainnet powLimit and 0x01 selects regtest powLimit,n0-1d00ffff n0-1d010000 n1-1d010000 n1-207fffff n1-21008000
+R-HDR-WORK-03,TASK-HDR-WORK,Compact decode extracts top byte size and 23-bit unsigned mantissa raw,n0-01010000 n0-03800001 n1-207fffff
+R-HDR-WORK-04,TASK-HDR-WORK,Decode shifts raw by size relative to 3 without bounded overflow wrap,n0-01000001 n0-01010000 n0-02000100 n0-03000001 n0-1d00ffff n0-ff010000 n1-207fffff
+R-HDR-WORK-05,TASK-HDR-WORK,Non-zero word sets fNegative on bit 23 and fOverflow on size bounds,n0-01800000 n0-03800001 n0-21010000 n0-22000100 n0-23000001 n1-21010000 n1-22000100 n1-23000001
+R-HDR-WORK-06,TASK-HDR-WORK,"Negative, overflowing, zero, or above-powLimit target returns 02 alone",n0-00000000 n0-03800001 n0-1d010000 n0-21010000 n1-03800001 n1-21008000 n1-23000001
+R-HDR-WORK-07,TASK-HDR-WORK,Valid target computes unsigned 256-bit work floor(2^256/(target+1)) via (~target/(target+1))+1,n0-01010000 n0-1d00ffff n1-1d010000 n1-207fffff
+R-HDR-WORK-08,TASK-HDR-WORK,Valid nBits returns 00 plus 32-byte LE unsigned work value,n0-01010000 n0-1d00ffff n1-207fffff
+R-HDR-WORK-09,TASK-HDR-WORK,"Pure execution avoids mutations, host calls, and partial output bytes",empty n0-00000000 n0-1d00ffff n1-207fffff
+R-LOCAL-AUTH-01,TASK-LOCAL-AUTH,Pure authorization projection returns deterministic bytes without host calls or state mutation,n0-fresh n1-fresh n0-zero n1-zero
+R-LOCAL-AUTH-02,TASK-LOCAL-AUTH,"Malformed frame length, zero generation, or invalid flag fails first with 01",n0-zero n1-zero n0-invalid-flag n1-invalid-flag
+R-LOCAL-AUTH-03,TASK-LOCAL-AUTH,Pending admission returns 03 before stale checks while freezing competing admissions,n0-busy n1-busy n0-busy-stale n1-busy-stale
+R-LOCAL-AUTH-04,TASK-LOCAL-AUTH,"Stale generation, unequal tip, lost leadership, or context mismatch returns 02",n0-tip n1-tip n0-competitor n1-competitor n0-context n1-context n0-stale-before n1-stale-before
+R-LOCAL-AUTH-05,TASK-LOCAL-AUTH,Recurred tip with older plan generation still fails stale check with 02,n0-aba n1-aba
+R-LOCAL-AUTH-06,TASK-LOCAL-AUTH,Bad before-images return 05 to quarantine transition leaving active state unchanged,n0-before n1-before
+R-LOCAL-AUTH-07,TASK-LOCAL-AUTH,Valid transition bumps generation without wrap. max generation stops with 06,n0-fresh n1-fresh n0-last n1-last n0-exhausted n1-exhausted
+R-LOCAL-AUTH-08,TASK-LOCAL-AUTH,Serialized driver mints single-use permits and storage rechecks generation and before-images,@HE01-01 @HE01-05 @HE01-08 @HE01-09 @HE03-04
+R-LOCAL-AUTH-09,TASK-LOCAL-AUTH,Reconcile resolves durable state before unfreezing. fresh stale resubmission fails with 02,n0-busy n1-busy n0-aba n1-aba
+R-LOCAL-AUTH-10,TASK-LOCAL-AUTH,"Every failure tag omits nextGeneration and permit, leaving generation and state unchanged",n0-fresh n1-fresh n0-zero n1-zero n0-busy n1-busy n0-tip n1-tip n0-before n1-before n0-exhausted n1-exhausted
+R-LOCAL-HOST-01,TASK-LOCAL-HOST,"Single driver owns private event queue, dispatching one nonblocking effect per step",@HE01-08 @HE01-09 @HE05-01 @HE05-02 @PL-expire
+R-LOCAL-HOST-02,TASK-LOCAL-HOST,Stale instance or retired step returns 02 while current job identity returns 00,n0-0-10110 n1-0-10110 n0-0-11010 n1-0-11010 n0-0-11110 n1-0-11110
+R-LOCAL-HOST-03,TASK-LOCAL-HOST,"Validation results return 02 on stale identity, 05 on context mismatch, else 00",n0-0-01110 n1-0-01110 n0-0-10110 n1-0-10110 n0-0-11010 n1-0-11010 n0-0-11100 n1-0-11100 n0-0-11110 n1-0-11110
+R-LOCAL-HOST-04,TASK-LOCAL-HOST,Pinned query results admit matching pinned context 00 and reject mismatch with 05,n0-1-11110 n1-1-11110 n0-1-11111 n1-1-11111 n0-1-11100 n1-1-11100 n0-1-01110 n1-1-01110
+R-LOCAL-HOST-05,TASK-LOCAL-HOST,"Mutations and snapshots return 01 on zero identity, 03 if uncertain, else 00",n0-2-01110 n1-2-01110 n0-2-11111 n1-2-11111 n0-2-11110 n1-2-11110 n0-3-11100 n1-3-11100 n0-3-11111 n1-3-11111 n0-3-11110 n1-3-11110
+R-LOCAL-HOST-06,TASK-LOCAL-HOST,"Host bounds one writer, 2 validation handles, 32 query leases, reserved completion slots",@HE03-01 @HE03-02 @HE03-03 @HE02-01
+R-LOCAL-HOST-07,TASK-LOCAL-HOST,"Five-second query leases, separate queues, and publication barrier span commit through SELECT meta",@HE07-01 @HE07-02 @HE07-07 @HE04-01
+R-LOCAL-HOST-08,TASK-LOCAL-HOST,"Uncertain writer fences mutations and snapshots 03. host cancels, joins, and protects storage",n0-2-11111 n1-2-11111 n0-3-11111 n1-3-11111
+R-LOCAL-HOST-09,TASK-LOCAL-HOST,"Storage retains 4,096 outcomes plus reconciliation. M3 retains 288 blocks before limited service",@HE01-04 @HE08-01 @HE08-02
+R-LOCAL-HOST-10,TASK-LOCAL-HOST,Admit tag 00 gates downstream checks without proving physical adapters or historical validity,n0-0-11110 n1-0-11110 n0-2-11110 n1-2-11110 n0-2-11112 n1-2-11112
+R-LOCAL-OVERLAY-01,TASK-LOCAL-OVERLAY,"Invalid enum, satoshi overflow, or nonzero padding fails with 01. max value succeeds",n0-unknown-kind n1-unknown-kind n0-over n1-over n0-padding n1-padding n0-padding-base n1-padding-base n0-limit n1-limit
+R-LOCAL-OVERLAY-02,TASK-LOCAL-OVERLAY,Stale pinned generation or ancestor mismatch returns 02 and discards speculative state,n0-stale n1-stale n0-ancestor n1-ancestor
+R-LOCAL-OVERLAY-03,TASK-LOCAL-OVERLAY,Derive branch view via undo A to P then replay P to B,@CASE-A101 @CASE-B101 @CASE-B102 @HE08-05
+R-LOCAL-OVERLAY-04,TASK-LOCAL-OVERLAY,Reverse undo checks after-images for exact inverse and atomic Delta CommitPermit,@CASE-A101 @CASE-B102 @HE03-04 @REG-INVALID-CHILD-102
+R-LOCAL-OVERLAY-05,TASK-LOCAL-OVERLAY,Overlay tombstone returns absent 00 00 blocking reads from pinned base,n0-tombstone n1-tombstone n0-base n1-base
+R-LOCAL-OVERLAY-06,TASK-LOCAL-OVERLAY,Unmapped overlay falls through to pinned base. mapped keys override base,n0-base n1-base n0-absent n1-absent n0-different n1-different n0-zero n1-zero n0-no-base n1-no-base
+R-LOCAL-OVERLAY-07,TASK-LOCAL-OVERLAY,"Same-block spends apply in order, rejecting reversed, duplicate, or resurrected coins",@CASE-ORDER @REG-REVERSED-101 @BO-duplicate-input
+R-LOCAL-OVERLAY-08,TASK-LOCAL-OVERLAY,Coinbase maturity requires 100 confirmations. unspendable outputs and genesis coinbase are excluded,@GEN-0-0 @GEN-1-1 @REG-IMMATURE-100 @BND-script-10002
+R-LOCAL-OVERLAY-09,TASK-LOCAL-OVERLAY,Unmapped missing base returns 03. mapped overlay succeeds without base lookup,n0-unknown n1-unknown n0-no-base n1-no-base
+R-LOCAL-OVERLAY-10,TASK-LOCAL-OVERLAY,"Stage at 134217728 bytes or either suffix above 16 blocks, rebase on generation change",@HE08-06 @HE08-07 @HE08-08 @HE02-03
+R-LOCAL-OVERLAY-11,TASK-LOCAL-OVERLAY,"Missing undo, pruning, or exact mainnet BIP30 repeats trigger Rebuild with before-images",@HE08-03 @HE08-04 @HE08-09 @BR-91842 @BR-91880
+R-LOCAL-OVERLAY-12,TASK-LOCAL-OVERLAY,Isolate 2 validation handles from 32 query leases on one committed generation,@HE03-01 @HE03-02 @HE07-01
+R-LOCAL-PRUNE-01,TASK-LOCAL-PRUNE,"Bad frame length, version, or network outside 0..1 fails with 01",@FMT-LOCAL-PRUNE-0-short @FMT-LOCAL-PRUNE-1-trailing
+R-LOCAL-PRUNE-02,TASK-LOCAL-PRUNE,Candidate height above active height returns 01. equal height succeeds with 00,n0-future n1-future n0-recent n1-recent
+R-LOCAL-PRUNE-03,TASK-LOCAL-PRUNE,Reserved protection mask bits or non-boolean permitted flag fails first with 01,n0-mask n1-mask n0-multiple n1-multiple
+R-LOCAL-PRUNE-04,TASK-LOCAL-PRUNE,Missing permit returns 02 after format checks even at eligible distance,n0-permission n1-permission n0-older n1-older
+R-LOCAL-PRUNE-05,TASK-LOCAL-PRUNE,Permitted block at distance >= 288 with zero protection returns delete 00 01,n0-older n1-older n0-window n1-window
+R-LOCAL-PRUNE-06,TASK-LOCAL-PRUNE,Distance below 288 or any protection bit 0..3 retains block with 00 00,n0-window n1-window n0-reader n1-reader n0-pending n1-pending n0-undo n1-undo n0-held n1-held
+R-LOCAL-PUB-01,TASK-LOCAL-PUB,Out-of-domain operation or durable cut fails first with 01 before permit checks,n0-bad n1-bad n0-unknown n1-unknown
+R-LOCAL-PUB-02,TASK-LOCAL-PUB,Mismatched permit or generation fails with 02 leaving durable state untouched,n0-wrong n1-wrong n0-stale n1-stale
+R-LOCAL-PUB-03,TASK-LOCAL-PUB,"Cut 0 preserves pendingBefore 0 for reserve and 1 for stage, apply, cancel",n0-op0-cut0 n1-op0-cut0 n0-op1-cut0 n1-op1-cut0 n0-op2-cut0 n1-op2-cut0 n0-op3-cut0 n1-op3-cut0
+R-LOCAL-PUB-04,TASK-LOCAL-PUB,Cut 0 keeps prior pending untouched. cuts 1 and 2 commit durable effects,n0-op0-cut0 n1-op0-cut0 n0-op0-cut1 n1-op0-cut1 n0-op2-cut0 n1-op2-cut0 n0-op2-cut1 n1-op2-cut1
+R-LOCAL-PUB-05,TASK-LOCAL-PUB,Committed stage sets privateBatchAdded. committed apply sets activeTransitionPublished. reserve and cancel clear both,n0-op1-cut1 n1-op1-cut1 n0-op2-cut1 n1-op2-cut1 n0-op0-cut1 n1-op0-cut1 n0-op3-cut1 n1-op3-cut1
+R-LOCAL-PUB-06,TASK-LOCAL-PUB,"Committed stage, apply, or cancel clears pending and records terminal. reserve keeps pending",n0-op1-cut1 n1-op1-cut1 n0-op2-cut1 n1-op2-cut1 n0-op3-cut1 n1-op3-cut1 n0-op0-cut1 n1-op0-cut1
+R-LOCAL-PUB-07,TASK-LOCAL-PUB,Replied flag is 1 only at cut 2 and 0 at cuts 0..1,n0-op2-cut0 n1-op2-cut0 n0-op2-cut1 n1-op2-cut1 n0-op2-cut2 n1-op2-cut2
+R-LOCAL-PUB-08,TASK-LOCAL-PUB,"Dispatch returns 01, authority failure returns 02, and valid step returns 00",n0-bad n1-bad n0-stale n1-stale n0-op2-cut2 n1-op2-cut2
+R-LOCAL-READ-01,TASK-LOCAL-READ,"Bad frame length, version, or network outside 0..1 fails with 01",@FMT-LOCAL-READ-0-version @FMT-LOCAL-READ-1-network
+R-LOCAL-READ-02,TASK-LOCAL-READ,"Zero pin, observed, or latest generation fails with 01 before expiry checks",n0-zero n1-zero n0-tip n1-tip
+R-LOCAL-READ-03,TASK-LOCAL-READ,Non-boolean identity flag or invalid valueKind fails with 01 before expiry,n0-flag n1-flag n0-tip n1-tip
+R-LOCAL-READ-04,TASK-LOCAL-READ,Lease age >= 5000 ms returns 05 before mismatch. 4999 ms succeeds,n0-expired n1-expired n0-old-mixed n1-old-mixed n0-late n1-late @RP-V35 @HE07-02
+R-LOCAL-READ-05,TASK-LOCAL-READ,"Generation mismatch, latest below pin, or identity mismatch discards reply with 02",n0-wrong-tag n1-wrong-tag n0-impossible n1-impossible n0-identity n1-identity
+R-LOCAL-READ-06,TASK-LOCAL-READ,Unavailable valueKind 0 returns 03 after expiry and identity checks pass,n0-unknown n1-unknown n0-absent n1-absent
+R-LOCAL-READ-07,TASK-LOCAL-READ,Valid read returns 00 with pinGeneration and valueKind without rebinding to latestGeneration,n0-late n1-late n0-absent n1-absent n0-tip n1-tip
+R-LOCAL-REC-01,TASK-LOCAL-REC,"Invalid version, network, length, trailing bytes, or domain returns 01",n0-bad n1-bad n0-tag n1-tag
+R-LOCAL-REC-02,TASK-LOCAL-REC,Integrity flag 00 returns 05 unavailable before all category checks,n0-corrupt n1-corrupt n0-matching n1-matching
+R-LOCAL-REC-03,TASK-LOCAL-REC,Integrity 01 returns 00 00 for category 00 and 02 for category 01,n0-new n1-new n0-past n1-past
+R-LOCAL-REC-04,TASK-LOCAL-REC,Category 02 or 03 with sameDigest 00 returns 06 conflict,n0-pending-conflict n1-pending-conflict n0-conflict n1-conflict
+R-LOCAL-REC-05,TASK-LOCAL-REC,Committed category 03 with sameDigest 01 returns 00 01 despite moved base,n0-matching n1-matching n0-later n1-later
+R-LOCAL-REC-06,TASK-LOCAL-REC,Pending matching digest with sameBase 01 and reconstructible 01 returns 00 02,n0-resume n1-resume
+R-LOCAL-REC-07,TASK-LOCAL-REC,Pending matching digest with sameBase 00 or reconstructible 00 returns 00 03,n0-changed-base n1-changed-base n0-missing n1-missing
+R-LOCAL-REC-08,TASK-LOCAL-REC,"Separate dispatch 01, integrity 05, reconciliation 02 or 06, and consensus failures",n0-tag n1-tag n0-corrupt n1-corrupt n0-past n1-past n0-conflict n1-conflict n0-new n1-new
+R-LOCAL-RPC-01,TASK-LOCAL-RPC,"Accept loopback connections only, handle one request, then close connection",@RP-V01 @RP-V32
+R-LOCAL-RPC-02,TASK-LOCAL-RPC,"Requests are UTF-8 JSON ending in one LF, at most 4096 bytes",@RP-V17 @RP-V18 @RP-V31 @RP-V34
+R-LOCAL-RPC-03,TASK-LOCAL-RPC,"Requests reject whitespace, CR, NUL, trailing bytes, bad keys, and non-canonical escapes",@RP-V23 @RP-V24 @RP-V25 @RP-V26 @RP-V27 @RP-V28 @RP-V29 @RP-V32
+R-LOCAL-RPC-04,TASK-LOCAL-RPC,u64 fields use canonical decimal strings with positive id/generation. vout is u32,n0-zero n1-zero n0-0-unavailable n1-0-unavailable
+R-LOCAL-RPC-05,TASK-LOCAL-RPC,Hashes use 64 lowercase hex in consensus order. payloads use lowercase hex,@RP-V03 @RP-V07 @RP-V08 @RP-V30
+R-LOCAL-RPC-06,TASK-LOCAL-RPC,"Accept only exact fixed-order get_tip, get_header, and get_coin JSON requests plus LF",@RP-V01 @RP-V03 @RP-V05 @RP-V25
+R-LOCAL-RPC-07,TASK-LOCAL-RPC,Replies emit compact fixed-order UTF-8 JSON plus LF using minimal canonical escapes,n0-1-absent n1-1-absent
+R-LOCAL-RPC-08,TASK-LOCAL-RPC,"Pre-pin malformed, busy, or unavailable replies omit generation in compact JSON plus LF",@RP-V11 @RP-V12 @RP-V19 @RL-02 @RL-05
+R-LOCAL-RPC-09,TASK-LOCAL-RPC,"Post-pin empty replies emit id, generation, status plus LF. get_tip rejects absent",n0-0-absent n1-0-absent n0-1-absent n1-1-absent n0-0-busy n1-0-busy n0-0-expired n1-0-expired n0-0-unavailable n1-0-unavailable @RP-V35
+R-LOCAL-RPC-10,TASK-LOCAL-RPC,Post-pin found replies bind metadata and payload to one pinned snapshot generation,@RP-V01 @RP-V02 @RP-V03 @RP-V04 @RP-V05 @RP-V16 @HE07-01 @HE07-06
+R-LOCAL-RPC-11,TASK-LOCAL-RPC,"Separate dispatch and identity errors, operational errors, trusted absent, and consensus failures",n0-dispatch n1-dispatch n0-method n1-method n0-wrong n1-wrong n0-0-busy n1-0-busy n0-2-absent n1-2-absent
+R-LOCAL-SEL-01,TASK-LOCAL-SEL,"Invalid frame, count, length, zero work, state, ineligible incumbent, or duplicate returns 01",n0-empty n1-empty n0-overflow n1-overflow n0-short n1-short n0-zero n1-zero n0-state n1-state n0-ineligible n1-ineligible n0-duplicate n1-duplicate
+R-LOCAL-SEL-02,TASK-LOCAL-SEL,"Pick max u256 chainwork state 0, favoring incumbent then lowest raw hash",n0-higher n1-higher n0-lower n1-lower n0-tie n1-tie n0-raw-order n1-raw-order n0-wide n1-wide n0-excluded n1-excluded
+R-LOCAL-SEL-03,TASK-LOCAL-SEL,"Set lag 01 iff state 1 exceeds winner work, ignoring equal/excluded",n0-lag n1-lag n0-switch-lag n1-switch-lag n0-catchup n1-catchup n0-excluded n1-excluded
+R-LOCAL-SEL-04,TASK-LOCAL-SEL,"Keep state 1 valid, schedule bodies by chainwork with fair limits, retry peers",@T10 @T30 @HE08-03 @PL-expire
+R-LOCAL-SEL-05,TASK-LOCAL-SEL,"Return Keep, Switch plan, or Wait. only serialized chainstate issues commit permits",@HE01-01 @HE03-04 @HE08-04 @HE08-08 @CASE-B102
+R-LOCAL-SEL-06,TASK-LOCAL-SEL,"Recheck state after async steps, reject stale plans, and commit generations atomically",@HE01-05 @HE02-01 @HE02-03 @HE02-04 @HE03-03
+R-LOCAL-SERVE-01,TASK-LOCAL-SERVE,"Invalid length, version, network, or non-boolean flag returns 01 before other checks",n0-1-21100 n1-1-21100
+R-LOCAL-SERVE-02,TASK-LOCAL-SERVE,"Disabled service, hash mismatch, future height, or depth >= 288 returns 02",n0-1-01110 n1-1-01110 n0-1-10111 n1-1-10111 n0--1-11110 n1--1-11110 n0-288-11110 n1-288-11110 @B16 @B21
+R-LOCAL-SERVE-03,TASK-LOCAL-SERVE,Expired snapshot lease returns 05 before unavailable 03 checks,n0-1-11111 n1-1-11111 n0-1-11001 n1-1-11001 @B27 @B28
+R-LOCAL-SERVE-04,TASK-LOCAL-SERVE,Unpinned lease or unretained block returns 03 unavailable after expiry check,n0-1-11100 n1-1-11100 n0-1-11010 n1-1-11010
+R-LOCAL-SERVE-05,TASK-LOCAL-SERVE,Valid in-window retained pinned block returns 00 authorizing materialization without wire send,n0-0-11110 n1-0-11110 n0-287-11110 n1-287-11110
+R-LOCAL-SERVE-06,TASK-LOCAL-SERVE,"Verify full body, witness, SnapshotReply tags, and size bounds before wire send",@HE07-05 @HE07-06 @HE07-07 @ENTRY-commitment @ENTRY-correct @B19 @B32
+R-LOCAL-SERVE-07,TASK-LOCAL-SERVE,"Separate dispatch 01, policy refusal 02, operational 05 or 03, and consensus invalidity",n0-1-21100 n1-1-21100 n0-1-10111 n1-1-10111 n0-1-11001 n1-1-11001 n0-1-11100 n1-1-11100 n0-0-11110 n1-0-11110
+R-LOCAL-SERVE-08,TASK-LOCAL-SERVE,Result 00 never implies full historical validity or archive block coverage,n0-287-11110 n1-287-11110 n0-288-11110 n1-288-11110
+R-LOCAL-SPEC-01,TASK-LOCAL-SPEC,Finite executions under A1-A4 project to one permitted observable history with stuttering,@HE01-07 @HE01-08 @HE01-09 @HE04-01 @HE04-04 @HE06-02 @HE06-03
+R-LOCAL-SPEC-02,TASK-LOCAL-SPEC,"Committed generations name valid chains, checked chainwork, shared deployments, and exact coin sets",@GEN-0-0 @GEN-1-1 @CASE-B102 @ENTRY-correct @REG-INVALID-CHILD-102
+R-LOCAL-SPEC-03,TASK-LOCAL-SPEC,Read reply action 00 observes one active committed generation without mixing coins/tip,n0-0-110 n1-0-110 n0-0-101 n1-0-101
+R-LOCAL-SPEC-04,TASK-LOCAL-SPEC,Durable publication action 01 requires rechecked single-use chainstate permit for eligible winner,n0-1-110 n1-1-110 n0-1-000 n1-1-000 n0-1-111 n1-1-111
+R-LOCAL-SPEC-05,TASK-LOCAL-SPEC,Outbound announcement action 02 names committed generation without minting validation or commit authority,n0-2-110 n1-2-110 n0-2-000 n1-2-000 n0-2-101 n1-2-101
+R-LOCAL-SPEC-06,TASK-LOCAL-SPEC,Recovery preserves acknowledged transition prefix while later generations may legitimately reorganize,@HE01-02 @HE04-04 @HE06-02 @HE06-03 @HE06-04 @RG-0-2-1-later
+R-LOCAL-SPEC-07,TASK-LOCAL-SPEC,Duplicate emissions fail 06. replays need new delivery identity and generation ordering,n0-0-111 n1-0-111 n0-1-111 n1-1-111 n0-2-111 n1-2-111 n0-0-110 n1-0-110
+R-LOCAL-SPEC-08,TASK-LOCAL-SPEC,"Separate consensus deltas, chainstate permits, atomic storage writes, and stateless adapters",@HE02-04 @HE03-04 @HE07-01 @HE04-01
+R-LOCAL-SPEC-09,TASK-LOCAL-SPEC,"Framing 01 precedes unauthorized 02, wrong observation 05, and duplicate emission 06",n0-0-210 n1-0-210 n0-0-000 n1-0-000 n0-0-101 n1-0-101 n0-0-111 n1-0-111 n0-0-110 n1-0-110
+R-LOCAL-SPEC-10,TASK-LOCAL-SPEC,"Valid 00 proves single-step compliance only, not full historical validity or adapter soundness",n0-0-110 n1-0-110 n0-1-110 n1-1-110 n0-2-110 n1-2-110 n0-0-000 n1-0-000
+R-NET-130-01,TASK-NET-130,Pure FMT-NET-130 evaluation returns deterministic output without host calls or mutation,n0-70012-110 n1-70012-110 n0-70012-210 n1-70012-210
+R-NET-130-02,TASK-NET-130,"Invalid envelope, length, version above 2147483647, or non-boolean field returns 01",n0-2147483648-110 n1-2147483648-110 n0-70012-210 n1-70012-210
+R-NET-130-03,TASK-NET-130,Valid flags and version at least 70012 return 00 01 else 00 00,n0-70012-110 n1-70012-110 n0-70011-110 n1-70011-110 n0-2147483647-110 n1-2147483647-110 n0-70016-010 n1-70016-010 n0-70016-100 n1-70016-100 n0-70016-111 n1-70016-111
+R-NET-130-04,TASK-NET-130,Caller sends empty sendheaders once when send is 1 and sets alreadySent,n0-70012-110 n1-70012-110 n0-70016-111 n1-70016-111
+R-NET-130-05,TASK-NET-130,Caller waits for ready flag before sendheaders and falls back to inv,n0-70016-010 n1-70016-010 n0-70011-110 n1-70011-110
+R-NET-130-06,TASK-NET-130,Inbound sendheaders sets prefers_headers true and permits optional headers block announcements,@T39
+R-NET-130-07,TASK-NET-130,Unsolicited or announced headers remain untrusted under pre-allocation limits and unchanged consensus,@T21 @T22 @BO-pow-first
+R-NET-130-08,TASK-NET-130,Valid projection or sendheaders negotiation never implies full historical chain validity,n0-70012-110 n1-70012-110 n0-70012-210 n1-70012-210
+R-NET-144-01,TASK-NET-144,Pure FMT-NET-144 evaluation returns deterministic output without host calls or mutation,n0-8-11 n1-8-11 n0-8-12 n1-8-12
+R-NET-144-02,TASK-NET-144,Malformed frame or flag returns 01 before unready or witness-incapable reschedule 03,n0-8-12 n1-8-12 n0-8-01 n1-8-01 n0-1-11 n1-1-11 n0-1024-11 n1-1024-11
+R-NET-144-03,TASK-NET-144,Admitted request emits 00 plus one-entry getdata with witness or legacy type,n0-8-11 n1-8-11 n0-1032-11 n1-1032-11 n0-9-10 n1-9-10 n0-1-10 n1-1-10
+R-NET-144-04,TASK-NET-144,Caller prefers NODE_WITNESS peers and reschedules on 03 or timeout within bounds,n0-8-11 n1-8-11 n0-1-11 n1-1-11 n0-8-01 n1-8-01
+R-NET-144-05,TASK-NET-144,Transactions use legacy format without witnesses and extended marker-flag format with witnesses,@DEC-negative @DEC-two-items @ENTRY-correct
+R-NET-144-06,TASK-NET-144,"Witness decoder parses ordered stacks, rejects empty-witness or unknown flags, respects allow_witness",@DEC-all-empty @DEC-unknown @DEC-missing-witness
+R-NET-144-07,TASK-NET-144,"Separate txid, wtxid, and witness commitment without inferring historical validity from decoding",n0-8-11 n1-8-11 n0-8-12 n1-8-12
+R-NET-144-08,TASK-NET-144,Discard unmatched bodies and decode matched witness blocks before commitment checks,@T26 @T27 @T28 @ENTRY-commitment
+R-NET-152-01,TASK-NET-152,Pure FMT-NET-152 evaluation returns deterministic tag without host calls or state changes,n0-flags-1-0 n1-flags-1-0 n0-flags-0-2 n1-flags-0-2
+R-NET-152-02,TASK-NET-152,"Envelope, length, or flag domain violation returns 01 before compact-path predicate checks",n0-flags-0-2 n1-flags-0-2 n0-flags-2-0 n1-flags-2-0
+R-NET-152-03,TASK-NET-152,Selecting deferred compact block path returns isolation failure tag 02,n0-flags-0-1 n1-flags-0-1 n0-flags-1-1 n1-flags-1-1
+R-NET-152-04,TASK-NET-152,Unselected compact path returns 00 and ignores offers using full witness blocks,n0-flags-0-0 n1-flags-0-0 n0-flags-1-0 n1-flags-1-0
+R-NET-152-05,TASK-NET-152,"Projection emits only 00, 01, or 02 and never 03 or 04",n0-flags-1-0 n1-flags-1-0 n0-flags-1-1 n1-flags-1-1 n0-flags-0-2 n1-flags-0-2
+R-NET-152-06,TASK-NET-152,Local 01 and operational 02 isolation outcomes stay separate from consensus validity,n0-flags-1-0 n1-flags-1-0 n0-flags-1-1 n1-flags-1-1 n0-flags-0-2 n1-flags-0-2
+R-NET-155-01,TASK-NET-155,Pure FMT-NET-155 evaluation returns deterministic tag without host calls or state changes,n0-flags-1-0 n1-flags-1-0 n0-flags-0-2 n1-flags-0-2
+R-NET-155-02,TASK-NET-155,"Envelope, length, or flag domain violation returns 01 before address-dial predicate checks",n0-flags-0-2 n1-flags-0-2 n0-flags-2-0 n1-flags-2-0
+R-NET-155-03,TASK-NET-155,Dialing an unsolicited peer address while deferred returns isolation failure tag 02,n0-flags-0-1 n1-flags-0-1 n0-flags-1-1 n1-flags-1-1
+R-NET-155-04,TASK-NET-155,Not dialing unsolicited addresses returns 00 and keeps configured peers after handshake,n0-flags-0-0 n1-flags-0-0 n0-flags-1-0 n1-flags-1-0
+R-NET-155-05,TASK-NET-155,"Projection emits only 00, 01, or 02 and never 03 or 04",n0-flags-1-0 n1-flags-1-0 n0-flags-1-1 n1-flags-1-1 n0-flags-0-2 n1-flags-0-2
+R-NET-155-06,TASK-NET-155,Local 01 and operational 02 isolation outcomes stay separate from consensus validity,n0-flags-1-0 n1-flags-1-0 n0-flags-1-1 n1-flags-1-1 n0-flags-0-2 n1-flags-0-2
+R-NET-159-01,TASK-NET-159,"Invalid envelope, length, flag, or count above activeHeight plus one returns 01",n0-288-121 n1-288-121 n0-302-111 n1-302-111
+R-NET-159-02,TASK-NET-159,All flags 1 and complete count at least 288 return 00 plus 0x400,n0-288-111 n1-288-111 n0-289-111 n1-289-111 @B04 @B05 @B07
+R-NET-159-03,TASK-NET-159,Count below 288 or any zero operational flag returns 00 plus 0x0,n0-287-111 n1-287-111 n0-288-011 n1-288-011 n0-288-101 n1-288-101 n0-288-110 n1-288-110
+R-NET-159-04,TASK-NET-159,Output never sets NODE_NETWORK 0x1 or archive claim even with full retention,n0-288-111 n1-288-111 n0-289-111 n1-289-111 n0-302-111 n1-302-111
+R-NET-159-05,TASK-NET-159,Post-IBD peer selection applies 144-block buffer below 288-block guarantee plus race margin,@PL-recent @PL-old @T14 @T15
+R-NET-159-06,TASK-NET-159,Dispatch error 01 and operational 0x0 suppression stay distinct from consensus failure,n0-288-121 n1-288-121 n0-287-111 n1-287-111 n0-288-111 n1-288-111
+R-NET-159-07,TASK-NET-159,Valid 0x400 output never implies full historical validity or archive completeness,n0-288-111 n1-288-111 n0-302-111 n1-302-111
+R-NET-324-01,TASK-NET-324,Pure FMT-NET-324 evaluation returns deterministic tag without host calls or state changes,n0-flags-1-0 n1-flags-1-0 n0-flags-0-2 n1-flags-0-2
+R-NET-324-02,TASK-NET-324,"Envelope, length, or flag domain violation returns 01 before v2-transport predicate checks",n0-flags-0-2 n1-flags-0-2 n0-flags-2-0 n1-flags-2-0
+R-NET-324-03,TASK-NET-324,Advertising or selecting deferred v2 transport returns isolation failure tag 02,n0-flags-0-1 n1-flags-0-1 n0-flags-1-1 n1-flags-1-1
+R-NET-324-04,TASK-NET-324,Unselected v2 transport returns 00 and keeps v1 handshake with v2-capable peers,n0-flags-0-0 n1-flags-0-0 n0-flags-1-0 n1-flags-1-0
+R-NET-324-05,TASK-NET-324,"Projection emits only 00, 01, or 02 and never 03 or 04",n0-flags-1-0 n1-flags-1-0 n0-flags-1-1 n1-flags-1-1 n0-flags-0-2 n1-flags-0-2
+R-NET-324-06,TASK-NET-324,Local 01 and operational 02 isolation outcomes stay separate from consensus validity,n0-flags-1-0 n1-flags-1-0 n0-flags-1-1 n1-flags-1-1 n0-flags-0-2 n1-flags-0-2
+R-NET-SYNC-01,TASK-NET-SYNC,"Frame length other than 14, wrong version, or unknown network returns 01",@FMT-NET-SYNC-0-short @FMT-NET-SYNC-1-network
+R-NET-SYNC-02,TASK-NET-SYNC,"Out-of-range sessions, inFlight, reservedBytes, or non-boolean flags return 01",n0-slots n1-slots n0-overflow n1-overflow n0-bytes n1-bytes n0-flag n1-flag
+R-NET-SYNC-03,TASK-NET-SYNC,Payload size above 4000000 returns 02 ahead of readiness and capacity checks,n0-oversize n1-oversize n0-wrap n1-wrap
+R-NET-SYNC-04,TASK-NET-SYNC,Unready session or unexpected hash after size check returns 05 without reserving,n0-early n1-early n0-wrong n1-wrong
+R-NET-SYNC-05,TASK-NET-SYNC,Full inFlight 16 or reservedBytes plus payloadSize above 67108864 returns 03,n0-max n1-max n0-full n1-full
+R-NET-SYNC-06,TASK-NET-SYNC,Admitted request returns 00 with incremented inFlight and updated reservedBytes without effects,n0-exact n1-exact
+R-NET-SYNC-07,TASK-NET-SYNC,One reservation covers each new request without double-counting joined duplicate block jobs,n0-wrong n1-wrong
+R-NET-SYNC-08,TASK-NET-SYNC,"Transport validates 24-byte v1 header magic, command, length, and checksum before dispatch",@T05 @T06 @T07 @T08 @T09 @T10
+R-NET-SYNC-09,TASK-NET-SYNC,"Outbound handshake requires version 31800, NODE_WITNESS, and network service before ready",@T11 @T12 @T14 @T15 @T36 @START-silent @START-stale
+R-NET-SYNC-10,TASK-NET-SYNC,"Outbound version sets profile services and relay 0, rejects self-nonces, ignores duplicates",@T03 @T04 @T13 @T16 @T17 @T37
+R-NET-SYNC-11,TASK-NET-SYNC,"Transport enforces caps of 2000 headers, 50000 inv, and 1000 outbound getdata",@T20 @T21 @T22 @T23 @T38
+R-NET-SYNC-12,TASK-NET-SYNC,Transport matches inbound blocks via local double-SHA256 of header ignoring advertised hashes,@T26 @T27 @T28
+R-NET-SYNC-13,TASK-NET-SYNC,Distinct receipt and dispatch steps release unmatched or stale blocks before consensus,n0-oversize n1-oversize n0-early n1-early n0-wrong n1-wrong @T24 @T27 @PL-return @PL-repeat
+R-NET-SYNC-14,TASK-NET-SYNC,"Shared 64 MiB receive cap accounts for all requested, buffered, and orphan bytes",n0-exact n1-exact n0-full n1-full n0-bytes n1-bytes @PL-part @PL-max @PL-over @PL-wrong @T25 @B31 @B34 @B35
+R-NET-SYNC-15,TASK-NET-SYNC,"Retire only affected requests on timeout or disconnect. Backpressure preserves reservations",n0-max n1-max n0-full n1-full @T30 @PL-expire @PL-both @PL-due @PL-backoff @PONG-early @PONG-due @PL-part @PL-over @T25
+R-NET-SYNC-16,TASK-NET-SYNC,"Daemon starts offline, dials only explicit peers, and defers BIPs 152, 155, 324",@T01 @T02 @T32 @T37
+R-NET-SYNC-17,TASK-NET-SYNC,"Transport never issues permits, mutates durable generation, starves worker pools, or claims validity",@T26 @T27 @HE03-01 @HE03-02 @HE03-04
+R-POL-STD-01,TASK-POL-STD,Pure FMT-POL-STD evaluation returns deterministic output without host calls or state changes,n0-flags-1-0 n1-flags-1-0 n0-flags-0-2 n1-flags-0-2
+R-POL-STD-02,TASK-POL-STD,"Envelope, length, or flag domain violation returns 01 before returning consensus verdict",n0-flags-0-2 n1-flags-0-2 n0-flags-2-0 n1-flags-2-0
+R-POL-STD-03,TASK-POL-STD,Valid input returns 00 followed by consensusValid regardless of relayPolicyAccepts value,n0-flags-0-0 n1-flags-0-0 n0-flags-0-1 n1-flags-0-1 n0-flags-1-0 n1-flags-1-0 n0-flags-1-1 n1-flags-1-1
+R-POL-STD-04,TASK-POL-STD,Relay policy flag never flips consensusValid and maintains no policy-to-consensus edge,n0-flags-1-0 n1-flags-1-0 n0-flags-0-1 n1-flags-0-1 n0-flags-0-2 n1-flags-0-2
+R-POL-STD-05,TASK-POL-STD,"Projection emits only 00 or 01 and never returns 02, 03, or 04",n0-flags-1-0 n1-flags-1-0 n0-flags-0-1 n1-flags-0-1 n0-flags-0-2 n1-flags-0-2
+R-POL-STD-06,TASK-POL-STD,"Local 01 error, operational policy objection, and consensusValid 0 stay strictly separated",n0-flags-0-2 n1-flags-0-2 n0-flags-1-0 n1-flags-1-0 n0-flags-0-1 n1-flags-0-1
+R-SCR-112-01,TASK-SCR-112,"Malformed envelope, domain, size, or frame length returns 01",n0-truncated n0-too-big n1-truncated n1-too-big
+R-SCR-112-02,TASK-SCR-112,Invalid pre-activation or active frames return 01 before rule checks,n0-too-big n0-419327-too-wide n1-too-big n1-1-too-wide
+R-SCR-112-03,TASK-SCR-112,Height below activation returns 00 as NOP3. at activation enforces checks,n0-419327-absent n0-419328-absent n1-1-absent
+R-SCR-112-04,TASK-SCR-112,Active absent stack operand (size 255) returns 02,n0-419328-absent n1-1-absent
+R-SCR-112-05,TASK-SCR-112,Active operand exceeding 5 bytes returns 05. 5-byte operand proceeds,n0-419328-too-wide n0-419328-padded n1-1-too-wide n1-1-padded
+R-SCR-112-06,TASK-SCR-112,"Signed-magnitude decode without MINIMALDATA returns 06 on negative, 00 on non-negative",n0-419328-negative n0-419328-negzero n0-419328-empty n0-419328-padded n1-1-negative n1-1-negzero
+R-SCR-112-07,TASK-SCR-112,"Operand disable bit set returns 00, skipping version and sequence checks",n0-419328-operand-disable n1-1-operand-disable
+R-SCR-112-08,TASK-SCR-112,Unsigned version below 2 or input disable bit set returns 07,n0-419328-v1 n0-419328-seq-disable n0-419328-v2-high n1-1-v1 n1-1-seq-disable n1-1-v2-high
+R-SCR-112-09,TASK-SCR-112,Type-flag mismatch or masked operand exceeding masked sequence returns 07,n0-419328-type n0-419328-longer n0-419328-time n1-1-type n1-1-longer n1-1-time
+R-SCR-112-10,TASK-SCR-112,Satisfied active CheckSequence constraints return 00 with stack unchanged,n0-419328-v2 n0-419328-time n1-1-v2 n1-1-time
+R-SCR-143-01,TASK-SCR-143,"Frame bound, envelope, or canonical nonwitness decode violations return 01",n0-amount n0-index n1-amount n1-index
+R-SCR-143-02,TASK-SCR-143,Identical valid inputs on network 0 and 1 produce identical digests,n0-mode-1-2 n1-mode-1-2
+R-SCR-143-03,TASK-SCR-143,Masks hashType into baseType (0x1f) and anyoneCanPay (0x80) across modes,n0-mode-1-2 n0-mode-2-2 n0-mode-3-2 n0-mode-129-2 n0-mode-255-2 n1-mode-129-2 n1-mode-255-2
+R-SCR-143-04,TASK-SCR-143,"Hashes all input prevouts when !anyoneCanPay, else uses 32 zero bytes",n0-mode-1-2 n0-mode-129-2 n1-mode-1-2 n1-mode-129-2
+R-SCR-143-05,TASK-SCR-143,"Hashes all nSequence values unless anyoneCanPay, NONE, or SINGLE zeroes hashSequence",n0-mode-1-2 n0-mode-2-2 n0-mode-3-2 n0-mode-129-2 n1-mode-1-2 n1-mode-2-2
+R-SCR-143-06,TASK-SCR-143,Hashes all canonical outputs when baseType is neither NONE nor SINGLE,n0-mode-1-2 n0-mode-0-2 n0-mode-129-2 n1-mode-1-2 n1-mode-129-2
+R-SCR-143-07,TASK-SCR-143,SINGLE hashes vout[inputIndex] if in bounds. out-of-bounds SINGLE or NONE zeroes hashOutputs,n0-mode-3-2 n0-mode-3-1 n0-mode-2-2 n1-mode-3-2 n1-mode-3-1 n1-mode-2-2
+R-SCR-143-08,TASK-SCR-143,Unusual baseTypes act as ALL while committing all 8 hashType bits,n0-mode-0-2 n0-mode-255-2 n1-mode-0-2 n1-mode-255-2
+R-SCR-143-09,TASK-SCR-143,Valid frames return 00 plus SHA256d of ten-item BIP143 preimage,n0-official n0-mode-1-2 n1-official n1-mode-1-2
+R-SCR-143-10,TASK-SCR-143,Excludes scriptSig and preserves raw scriptCode without FindAndDelete or OP_CODESEPARATOR stripping,n0-mode-1-2 n0-official n1-mode-1-2 n1-official
+R-SCR-147-01,TASK-SCR-147,"Invalid envelope, height, dummy length over 520, or size mismatch returns 01",n0-truncated n0-too-big n1-truncated n1-too-big
+R-SCR-147-02,TASK-SCR-147,Inactive pre-481824 mainnet returns 00. active mainnet and regtest enforce rule,n0-481823-zero n0-481824-zero n1-1-zero
+R-SCR-147-03,TASK-SCR-147,Active empty dummy vector (len 0) returns 00,n0-481824-empty n1-1-empty
+R-SCR-147-04,TASK-SCR-147,"Active non-empty dummy (1..520 bytes, including 0x00) returns 02",n0-481824-zero n0-481824-one n0-481824-max n1-1-zero n1-1-max
+R-SCR-147-05,TASK-SCR-147,Rule checks dummy only without mutating stack or running script checks,n0-481824-empty n0-481824-zero n1-1-empty n1-1-zero
+R-SCR-16-01,TASK-SCR-16,"Invalid envelope, p2sh_enabled, CompactSize, truncation, or trailing bytes returns 01",n0-short n1-short
+R-SCR-16-02,TASK-SCR-16,Matches native P2SH iff 23 bytes with 0xa9 0x14 prefix and 0x87 suffix,n0-1 n0-11 n0-12 n0-13 n1-1 n1-11 n1-12 n1-13
+R-SCR-16-03,TASK-SCR-16,Sets apply to 01 iff p2sh_enabled is 01 and locking_script is P2SH,n0-0 n0-11 n0-2 n0-1 n1-0 n1-11 n1-2 n1-1
+R-SCR-16-04,TASK-SCR-16,"When apply is 00, skips IsPushOnly and returns 00 00",n0-0 n0-11 n1-0 n1-11
+R-SCR-16-05,TASK-SCR-16,Scans unlocking_script push lengths and enforces bounds plus op <= 0x60,n0-1 n0-2 n0-5 n0-7 n1-1 n1-2
+R-SCR-16-06,TASK-SCR-16,"Empty, OP_RESERVED, non-minimal, >520B complete pushes pass. truncated or >=0x61 fail",n0-2 n0-3 n0-5 n0-6 n1-2 n1-5
+R-SCR-16-07,TASK-SCR-16,Active P2SH with non-push-only unlocking_script returns 02,n0-1 n0-5 n1-1 n1-5
+R-SCR-16-08,TASK-SCR-16,Active P2SH with push-only unlocking_script returns 00 01,n0-2 n0-3 n1-2 n1-3
+R-SCR-340-01,TASK-SCR-340,"Invalid frame length, version, or network returns 01 before secp256k1",n0-length-127 n0-length-129 n1-length-127 n1-length-129
+R-SCR-340-02,TASK-SCR-340,"Passes raw pk, unreversed 32-byte msg, and 64-byte sig to secp256k1",n0-public-0 n0-reverse-1 n1-public-1 n1-reverse-1
+R-SCR-340-03,TASK-SCR-340,Invalid x-only public key failing lift_x parse returns 02,n0-public-14 n1-public-5 n0-public-0 n1-public-1
+R-SCR-340-04,TASK-SCR-340,Signature components with r >= p or s >= n return 02,n0-public-12 n1-public-13 n0-public-0 n1-public-1
+R-SCR-340-05,TASK-SCR-340,Computes BIP0340 challenge and R = s*G - e*P via secp256k1,n0-public-0 n0-first-bit-0 n1-public-1 n1-first-bit-1
+R-SCR-340-06,TASK-SCR-340,Returns 00 iff R is finite with even y and x(R) == r,n0-public-0 n0-public-6 n0-public-10 n1-public-1 n1-public-7 n1-public-9
+R-SCR-340-07,TASK-SCR-340,Identical verification inputs on network 0 and 1 yield identical results,n0-reverse-0 n1-reverse-0 n0-first-bit-0 n1-first-bit-0
+R-SCR-340-08,TASK-SCR-340,Pure deterministic verification uses public bytes only with no state changes,n0-public-0 n0-first-bit-0 n1-public-1 n1-first-bit-1
+R-SCR-341-01,TASK-SCR-341,"Invalid envelope, booleans, item bounds, max size, or EOF returns 01",n0-truncated n1-truncated
+R-SCR-341-02,TASK-SCR-341,Disabled Taproot or P2SH wrapper returns 00 00 00 before witness checks,n0-disabled-0 n0-disabled-1 n1-disabled-0 n1-disabled-1
+R-SCR-341-03,TASK-SCR-341,Active native v1 spend with empty witness returns 02,n0-none n1-none
+R-SCR-341-04,TASK-SCR-341,Pops 0x50-prefixed last item as annex iff itemCount >= 2,n0-annex n0-key n1-annex n1-key
+R-SCR-341-05,TASK-SCR-341,Single remaining witness item dispatches key-path 00 01 ignoring commitmentOk,n0-key n0-annex n1-key n1-annex
+R-SCR-341-06,TASK-SCR-341,Control block outside 33..4129 bytes or invalid modulo-32 length returns 05,n0-empty n0-modulo n0-large n0-max n0-script n1-modulo n1-large n1-max
+R-SCR-341-07,TASK-SCR-341,False script-path commitment returns 06. valid commitment proceeds to leaf dispatch,n0-public-2-0-0 n0-public-2-0-1 n1-public-1-0-0 n1-public-1-0-1
+R-SCR-341-08,TASK-SCR-341,"Verified script path dispatches 00 02 for 0xc0 leaf, else 00 03",n0-script n0-public-2-0-0 n1-script n1-public-1-0-0 @BIG-leaf
+R-SCR-342-01,TASK-SCR-342,"Invalid envelope, bounds, length mismatch, or zero-stack nonzero item returns 01",n0-short n0-impossible n1-short n1-impossible
+R-SCR-342-02,TASK-SCR-342,Linear script pre-scan runs before initial stack count and item-length checks,n0-34-1 n0-54-1001 n1-33-1001 n1-1-1001 n1-54-1001
+R-SCR-342-03,TASK-SCR-342,Skips complete push payloads during pre-scan. truncated push length or payload returns 02,n0-0-1 n0-34-1 n0-50-1 n1-5-1 n1-33-0 n1-35-1
+R-SCR-342-04,TASK-SCR-342,Recognizes all BIP342 OP_SUCCESSx ranges while excluding 0xba and 0xff,n0-4-1 n0-6-1 n1-1-0 n1-3-1
+R-SCR-342-05,TASK-SCR-342,First reached OP_SUCCESSx immediately returns 00 01 despite stack limits or trailing faults,n0-4-1 n0-36-1 n1-1-1 n1-1-1001 @BIG-success-stack
+R-SCR-342-06,TASK-SCR-342,"Without OP_SUCCESSx, stack>1000 returns 05, item>520 returns 06, else 00 00",n0-54-1001 n0-54-1 n0-54-1000 n1-54-1001 n1-54-1 n1-54-1000 @BIG-fail-stack
+R-SCR-342-07,TASK-SCR-342,Pre-scan 00 00 gates execution only and never implies full script validity,n0-54-1000 n0-54-1 n1-54-1000 n1-54-1
+R-SCR-342-08,TASK-SCR-342,Dispatches Tapscript on verified 0xc0 leaf with witness-size+50 budget. other leaves pass,@WIT-check-funded @WIT-check-weight @WIT-leaf @WIT-leaf-parity
+R-SCR-342-09,TASK-SCR-342,"Tapscript execution enforces EvalScript, BIP65, BIP112, cleanstack size 1, and truthy top",@CORE-SCRIPT_TESTS-1258 @CORE-SCRIPT_TESTS-1259 @CORE-SCRIPT_TESTS-1260 @WIT-multisig @WIT-success-early
+R-SCR-342-10,TASK-SCR-342,Executed OP_CHECKMULTISIG or OP_CHECKMULTISIGVERIFY fails immediately. unexecuted branches ignore them,@WIT-multisig
+R-SCR-342-11,TASK-SCR-342,OP_IF and OP_NOTIF enforce consensus MINIMALIF accepting only empty or 0x01,@WIT-minimalif @CORE-SCRIPT_TESTS-1259 @CORE-SCRIPT_TESTS-1260
+R-SCR-342-12,TASK-SCR-342,"CHECKSIG/VERIFY pop 2 items. OP_CHECKSIGADD pops pubkey, <=4-byte CScriptNum n, and sig",@WIT-add @WIT-add-empty @WIT-check-funded
+R-SCR-342-13,TASK-SCR-342,Empty pubkey fails. 32-byte pubkey verifies BIP340. other non-empty pubkey sizes pass,@WIT-check-empty-key @WIT-check-funded @WIT-add
+R-SCR-342-14,TASK-SCR-342,Non-empty sig deducts 50 weight. empty sig skips budget and fails CHECKSIGVERIFY,@WIT-check-weight @WIT-check-funded @WIT-add @WIT-add-empty
+R-SCR-342-15,TASK-SCR-342,Drops 10000-byte/201-op limits. retains 1000 combined-stack cap and 520-byte item push cap,n0-54-1000 n0-54-1 n1-54-1000 n1-54-1
+R-SCR-342-16,TASK-SCR-342,"Tapscript sighash sets ext_flag 1 with tapleaf_hash, key_version 0x00, and codesep_pos",@TD-leaf-0-0-0 @TD-base-0-0-0 @TD-leaf-0-1-0 @SIG-separator @X108
+R-SCR-342-17,TASK-SCR-342,64-byte sig uses hash_type 0x00. 65-byte requires sig[64] != 0x00. other lengths fail,@TD-leaf-0-0-0 @TD-leaf-1-0-0 @TD-type-00 @TD-type-04 @TD-len-63 @TD-len-66 @WIT-key-zero-type @EXTRA-schnorr-sig
+R-SCR-65-01,TASK-SCR-65,"Invalid envelope, domain, size, or frame length returns 01",n0-too-big n0-truncated n1-too-big n1-truncated
+R-SCR-65-02,TASK-SCR-65,"Height below activation (388381 mainnet, 1 regtest) returns 00 as NOP2",n0-388380-absent n0-388380-too-wide n0-388381-absent n1-1-absent
+R-SCR-65-03,TASK-SCR-65,Active height with absent operand (size 255) returns 02,n0-388381-absent n1-1-absent
+R-SCR-65-04,TASK-SCR-65,Active height with 6-byte operand returns 05 without MINIMALDATA check,n0-388381-too-wide n0-388381-padded n1-1-too-wide n1-1-padded
+R-SCR-65-05,TASK-SCR-65,Decode 0..5 byte signed-magnitude operand to i64. empty or negative-zero yields 0,n0-388381-empty n0-388381-negzero n0-388381-padded n0-388381-max n1-1-negative
+R-SCR-65-06,TASK-SCR-65,Decoded negative locktime v < 0 returns 06 while negative-zero passes,n0-388381-negative n0-388381-negzero n1-1-negative n1-1-negzero
+R-SCR-65-07,TASK-SCR-65,"Locktime domain mismatch, v > txLocktime, or final sequence 0xffffffff returns 07",n0-388381-type n0-388381-greater n0-388381-final n1-1-type n1-1-greater n1-1-final
+R-SCR-65-08,TASK-SCR-65,Satisfied active locktime check returns 00 with no state changes,n0-388381-equal n0-388381-threshold n1-1-equal n1-1-threshold
+R-SCR-66-01,TASK-SCR-66,"Malformed header, invalid domain, len > 520, or length mismatch returns 01",n0-too-big n0-truncated n1-too-big n1-truncated
+R-SCR-66-02,TASK-SCR-66,Inactive below mainnet 363725 returns 00. active from 363725 or regtest 1,n0-363724-bad-type n0-363725-bad-type n1-1-bad-type
+R-SCR-66-03,TASK-SCR-66,Active empty signature vector (len == 0) returns 00,n0-363725-empty n1-1-empty
+R-SCR-66-04,TASK-SCR-66,Active non-empty signature with len < 9 or len > 73 returns 02,n0-363725-short n0-363725-long n1-1-short n1-1-long
+R-SCR-66-05,TASK-SCR-66,Invalid DER sequence tag or declared body length returns 02,n0-363725-bad-type n0-363725-length n1-1-bad-type n1-1-length
+R-SCR-66-06,TASK-SCR-66,R length violating 5 + lenR >= len returns 02,@EXTRA-der-r-bound @EXTRA-der-r-long
+R-SCR-66-07,TASK-SCR-66,Mismatched R and S total length (lenR+lenS+7 != len) returns 02,@EXTRA-der-sum-low @EXTRA-der-sum-high
+R-SCR-66-08,TASK-SCR-66,"Bad R integer tag, zero lenR, or negative R MSB returns 02",n0-363725-negative n1-1-negative
+R-SCR-66-09,TASK-SCR-66,Excess leading 0x00 byte in multi-byte R without high bit returns 02,n0-363725-pad n0-363725-need-pad n1-1-pad n1-1-need-pad
+R-SCR-66-10,TASK-SCR-66,"Bad S integer tag, zero lenS, or negative S MSB returns 02",@EXTRA-der-s-tag @EXTRA-der-s-empty @EXTRA-der-s-sign
+R-SCR-66-11,TASK-SCR-66,Excess leading 0x00 byte in multi-byte S without high bit returns 02,@EXTRA-der-s-pad @EXTRA-der-s-required @EXTRA-der-s-zero
+R-SCR-66-12,TASK-SCR-66,Valid strict DER encoding with unconstrained trailing sighash byte returns 00,n0-363725-valid n0-363725-sighash n1-1-max n1-1-sighash
+R-SCR-BASE-01,TASK-SCR-BASE,Decode direct and PUSHDATA1/2/4 opcodes sequentially. return false on any truncation,n0-30 n0-32 n0-50 n1-29 n1-31 n1-49
+R-SCR-BASE-02,TASK-SCR-BASE,"Reject BASE/WITNESS_V0 scripts exceeding size, push, opcount, or combined stack limits",@CORE-SCRIPT_TESTS-833 @CORE-SCRIPT_TESTS-827 @CORE-SCRIPT_TESTS-829 @CORE-SCRIPT_TESTS-832
+R-SCR-BASE-03,TASK-SCR-BASE,Unconditionally reject 15 disabled opcodes and BASE OP_CODESEPARATOR under CONST_SCRIPTCODE,@CORE-SCRIPT_TESTS-704 @CORE-SCRIPT_TESTS-705
+R-SCR-BASE-04,TASK-SCR-BASE,"Inactive branches still enforce parse, limit, disabled, and OP_VERIF/OP_VERNOTIF rejections",@CORE-SCRIPT_TESTS-705 @CORE-SCRIPT_TESTS-828 @CORE-SCRIPT_TESTS-830 @X007 @X008
+R-SCR-BASE-05,TASK-SCR-BASE,"Track vfExec across IF/NOTIF/ELSE/ENDIF, enforce WITNESS_V0 MINIMALIF, reject unbalanced conditionals",@CORE-SCRIPT_TESTS-627 @CORE-SCRIPT_TESTS-1212 @X006 @X007
+R-SCR-BASE-06,TASK-SCR-BASE,Enforce CheckMinimalPush under MINIMALDATA for pushdata. OP_1NEGATE and OP_1..OP_16 push minimally,@CORE-SCRIPT_TESTS-924 @CORE-SCRIPT_TESTS-925 @CORE-SCRIPT_TESTS-926 @X058 @X001
+R-SCR-BASE-07,TASK-SCR-BASE,Decode CScriptNum operands with 4-byte/5-byte limits. map overflow to SCRIPT_ERR_SCRIPTNUM,@X059 @X060 @X112 @CORE-SCRIPT_TESTS-224
+R-SCR-BASE-08,TASK-SCR-BASE,Maintain stacks and vfExec. reject OP_CHECKSIGADD and unhandled opcodes with BAD_OPCODE,@CORE-SCRIPT_TESTS-841 @X012 @X014 @X041 @X074 @X106
+R-SCR-BASE-09,TASK-SCR-BASE,Dispatch CHECKSIG/CHECKMULTISIG to checker. cap multisig keys at 20 and charge nOpCount,@CORE-SCRIPT_TESTS-907 @CORE-SCRIPT_TESTS-909 @CORE-SCRIPT_TESTS-914 @CORE-SCRIPT_TESTS-454 @CORE-SCRIPT_TESTS-595 @SIG-skip @SIG-order @EXTRA-checksigverify @EXTRA-checkmultisigverify
+R-SCR-BASE-10,TASK-SCR-BASE,Run scriptSig then scriptPubKey without concatenation. require CastToBool top item truth,@CORE-SCRIPT_TESTS-627 @CORE-SCRIPT_TESTS-6 @WIT-false-program @CORE-SCRIPT_TESTS-1058
+R-SCR-BASE-11,TASK-SCR-BASE,"Enforce P2SH redeemScript, bare/P2SH witness-v0 malleability, CLEANSTACK, and unexpected witness rejections",@CORE-SCRIPT_TESTS-918 @WIT-bare @WIT-wrapped @WIT-wrapped-length @WIT-unexpected @CORE-SCRIPT_TESTS-1209
+R-SCR-BASE-12,TASK-SCR-BASE,Static sigop scan counts CHECKSIG/CHECKMULTISIG including inactive branches. halts cleanly on truncation,n0-42 n0-46 n0-48 n0-50 n1-45 n1-47 n1-49
+R-SCR-BASE-13,TASK-SCR-BASE,"Apply scaled legacy, P2SH, P2WPKH, P2WSH, coinbase sigop rules under 80000 cost limit",@SO-legacy @SO-accurate @SO-keyhash @SO-v0 @SO-wrapped @SO-bad-wrap @EXTRA-bare-v0-truncated
+R-SCR-BASE-14,TASK-SCR-BASE,Validate FMT-SCR-BASE frame before scanning. return 01 on error else 00 counts,n0-short n0-54 n1-short n1-45
+R-SCR-BASE-15,TASK-SCR-BASE,FMT-SCR-BASE tag 00 establishes static sigop counts only and never implies validity,n0-42 n0-50 n1-7 n1-49
+R-SCR-FLAGS-01,TASK-SCR-FLAGS,"Length != 38, bad version/network, or height outside 1..2147483647 returns 01",n0-height-zero n1-height-zero
+R-SCR-FLAGS-02,TASK-SCR-FLAGS,"Initialize base script mask to 0x07 (P2SH, WITNESS, TAPROOT) before overrides",n0-1-2 n1-1-2
+R-SCR-FLAGS-03,TASK-SCR-FLAGS,Mainnet matches raw block_hash (never height) and substitutes mask before deployments,n0-1-0 n0-170060-2 n0-363725-0 n0-692261-2
+R-SCR-FLAGS-04,TASK-SCR-FLAGS,Mainnet F16 raw exception hash sets mask to 0x00 before deployments,n0-170060-0 n0-170060-2
+R-SCR-FLAGS-05,TASK-SCR-FLAGS,Mainnet Taproot raw exception hash sets mask to 0x03 before deployments,n0-1-1 n0-692261-1 n0-692261-2
+R-SCR-FLAGS-06,TASK-SCR-FLAGS,Default regtest performs no block_hash mask substitution for any hash,n1-1-0 n1-1-1 n1-1-2
+R-SCR-FLAGS-07,TASK-SCR-FLAGS,"Mainnet ORs 0x08/0x10/0x20/0x40 at heights 363725, 388381, 419328, and 481824",n0-363724-2 n0-363725-2 n0-388380-2 n0-388381-2 n0-419327-2 n0-419328-2 n0-481823-2 n0-481824-2
+R-SCR-FLAGS-08,TASK-SCR-FLAGS,Default regtest ORs 0x08/0x10/0x20 from height 1 and 0x40 from 0,n1-1-2 n1-170060-2
+R-SCR-FLAGS-09,TASK-SCR-FLAGS,Keep MSB clear (mask & 0x80 == 0) and return 00 plus mask,n0-1-0 n0-481824-2 n0-height-zero n1-1-2 n1-height-zero
+R-TX-113-01,TASK-TX-113,"Invalid frame length, version, network, H, hasMTP, or absent parentMTP returns 01 first",n0-short n0-trailing n0-h0-p0 n0-h2147483648-p0 n0-bad-flag n1-bad-presence
+R-TX-113-02,TASK-TX-113,Mainnet sets csvHeight 419328 and regtest sets 1 without overrides,n0-h419327-p1 n0-h419328-p1 n1-h1-p0 n1-h1-p1
+R-TX-113-03,TASK-TX-113,"Height below csvHeight returns 00 with blockTime, ignoring parentMTP and hasMTP",n0-h1-p0 n0-h419327-p0 n0-h419327-p1
+R-TX-113-04,TASK-TX-113,Height at or above csvHeight with hasMTP 0 returns 03,n0-h419328-p0 n1-h1-p0
+R-TX-113-05,TASK-TX-113,Height at or above csvHeight with hasMTP 1 returns 00 and parentMTP,n0-h419328-p1 n1-h1-p1
+R-TX-113-06,TASK-TX-113,"Never emits 02 or 04, mutates state, invokes host, or reads clock",n0-short n0-h419327-p0 n0-h419328-p0 n1-bad-presence n1-h1-p0 n1-h1-p1
+R-TX-68-01,TASK-TX-68,"Malformed frame, bad header, H, count, length, or coinHeight returns 01",short empty
+R-TX-68-02,TASK-TX-68,Candidate height above 2147418112 triggers safe stop returning 01,@LOCK-max0 @LOCK-above0 @LOCK-max1 @LOCK-above1
+R-TX-68-03,TASK-TX-68,"Frame and domain checks return 01 before activation, version, or disable short-circuits",@LOCK-off0 @LOCK-version1 @LOCK-disabled1
+R-TX-68-04,TASK-TX-68,"Height below activation (419328 mainnet, 1 regtest) bypasses checks returning 00",n0-419327-2-1-0 n0-419328-2-1-0 n1-44-2-1-0
+R-TX-68-05,TASK-TX-68,Unsigned transaction version below 2 bypasses relative locks returning 00,n0-419328-1-1-0 n0-419328-4294967295-1-0 n1-44-1-1-0 n1-44-4294967295-1-0
+R-TX-68-06,TASK-TX-68,Initializes signed 64-bit minHeight and minTime accumulators to -1,n0-419328-2-2147483649-0 n1-44-2-2147483649-0
+R-TX-68-07,TASK-TX-68,Tuples with disable bit 0x80000000 set are skipped during evaluation,n0-419328-2-2147483649-0 n0-419328-2-1-0 n1-44-2-2147483649-0 n1-44-2-1-0
+R-TX-68-08,TASK-TX-68,Time-lock bit updates minTime using 512-second granularity from coinPrevMTP,n0-419328-2-4194305-1 n0-419328-2-4194306-1 n1-44-2-4194305-1 n1-44-2-4194306-1
+R-TX-68-09,TASK-TX-68,Height-lock tuple updates minHeight using coinHeight plus masked sequence minus one,n0-419328-2-0-0 n0-419328-2-1-1 n0-419328-2-2-1 n1-44-2-1-1 n1-44-2-2-1
+R-TX-68-10,TASK-TX-68,"Returns 02 if minHeight>=H or minTime>=parentMTP, otherwise 00",n0-419328-2-1-1 n0-419328-2-2-1 n0-419328-2-4194305-1 n0-419328-2-4194305-0 n1-44-2-2-1 n1-44-2-4194305-1
+R-TX-BASE-01,TASK-TX-BASE,"Invalid frame_ver, network, or tx_body length outside 10..=4000000 returns 01",n0-short n1-short
+R-TX-BASE-02,TASK-TX-BASE,"Non-canonical CompactSize, truncation, stream exhaustion, or trailing bytes return 01",n0-noncanonical n0-short n0-trailing n1-noncanonical n1-short n1-trailing
+R-TX-BASE-03,TASK-TX-BASE,"Excess vin_count, vout_count, or script_len relative to remaining bytes returns 01",@CT-vin0 @CT-vout1 @CT-script0 @CT-script1
+R-TX-BASE-04,TASK-TX-BASE,Empty vin vector returns 02 (bad-txns-vin-empty) before vout check,n0-empty n1-empty
+R-TX-BASE-05,TASK-TX-BASE,Nonempty vin with empty vout returns 05 (bad-txns-vout-empty),n0-no-outputs n1-no-outputs
+R-TX-BASE-06,TASK-TX-BASE,Stripped transaction size above 1000000 bytes returns 06 (bad-txns-oversize),n0-size-1000000 n0-size-1000001 n1-size-1000000 n1-size-1000001
+R-TX-BASE-07,TASK-TX-BASE,"Accumulates total_out from zero across vout in index order, short-circuiting first error",n0-zero n0-total n0-priority n1-zero n1-total n1-priority
+R-TX-BASE-08,TASK-TX-BASE,Negative output nValue returns 07 (bad-txns-vout-negative),n0-negative n0-zero n1-negative n1-zero
+R-TX-BASE-09,TASK-TX-BASE,Output nValue above MAX_MONEY returns 08 (bad-txns-vout-toolarge),n0-max n0-large n0-priority n1-max n1-large
+R-TX-BASE-10,TASK-TX-BASE,Cumulative vout sum exceeding MAX_MONEY without overflow returns 09,n0-max n0-total n1-max n1-total
+R-TX-BASE-11,TASK-TX-BASE,"Duplicate input prevout (hash, n) returns 0a before null-prevout check",n0-distinct n0-duplicate n0-null-pair n1-distinct n1-duplicate n1-null-pair
+R-TX-BASE-12,TASK-TX-BASE,"Classifies single null prevout (zero hash, 0xffffffff) as coinbase, else regular",n0-cb-2 n0-zero n0-null n1-cb-2 n1-zero n1-null
+R-TX-BASE-13,TASK-TX-BASE,Coinbase scriptSig length below 2 or above 100 returns 0b,n0-cb-1 n0-cb-2 n0-cb-100 n0-cb-101 n1-cb-1 n1-cb-2 n1-cb-100 n1-cb-101
+R-TX-BASE-14,TASK-TX-BASE,Non-coinbase transaction with any null prevout returns 0c (bad-txns-prevout-null),n0-distinct n0-null n1-distinct n1-null
+R-TX-BASE-15,TASK-TX-BASE,Valid transaction returns 00 with u64 LE total_out and u8 is_coinbase,n0-cb-2 n0-max n0-distinct n1-cb-2 n1-max n1-distinct
+R-TX-BASE-16,TASK-TX-BASE,Witness-bearing transactions evaluate equivalently through stripped TX_NO_WITNESS projection,@CT-strip0 @CT-strip1 @DEC-two-items @ENTRY-correct
+R-TX-FINAL-01,TASK-TX-FINAL,"Invalid length, version, network, H, or count returns 01 before consensus checks",n0-10 n0-11 n0-count n0-extra n0-missing n1-10 n1-count n1-extra
+R-TX-FINAL-02,TASK-TX-FINAL,"Zero nLockTime returns 00 regardless of H, cutoff, or non-final sequences",n0-0 n1-0
+R-TX-FINAL-03,TASK-TX-FINAL,Height-based nLockTime below 500000000 returns 00 when strictly less than H,n0-1 n0-2 n0-6 n1-1 n1-2 n1-6
+R-TX-FINAL-04,TASK-TX-FINAL,Time-based nLockTime at or above 500000000 returns 00 when below cutoff,n0-7 n0-8 n0-9 n1-7 n1-8 n1-9
+R-TX-FINAL-05,TASK-TX-FINAL,"Unsatisfied locktime returns 00 only if every sequence equals 0xffffffff, else 02",n0-3 n0-4 n0-5 n1-3 n1-4 n1-5
+R-TX-FINAL-06,TASK-TX-FINAL,"Never emits 03 or 04, mutates state, calls host, or re-derives cutoff",n0-10 n0-7 n0-8 n1-10 n1-7 n1-8
+R-TX-MAT-01,TASK-TX-MAT,"Pure deterministic evaluation with no host calls, side effects, or state mutation",n0-bad-kind n0-unknown n0-missing n0-fee n1-bad-kind n1-fee
+R-TX-MAT-02,TASK-TX-MAT,"Invalid version, network, length, H, total, or count returns 01",n0-empty n1-empty
+R-TX-MAT-03,TASK-TX-MAT,"Invalid slot kind, nonzero absent/unavailable payload, value>MAX_MONEY, birth==0, or birth>H returns 01",n0-bad-kind n0-padding n0-future n1-bad-kind n1-padding n1-future
+R-TX-MAT-04,TASK-TX-MAT,"Any unavailable slot (kind 3) returns 03 after 01 checks, before 02",n0-unknown n0-defer n1-unknown n1-defer
+R-TX-MAT-05,TASK-TX-MAT,"Any absent slot (kind 0) returns 02 after 03, before loop checks",n0-missing n0-missing-late n1-missing n1-missing-late
+R-TX-MAT-06,TASK-TX-MAT,"Scans slots in index order from nValueIn=0, returning on first loop failure",n0-priority n0-priority2 n1-priority n1-priority2
+R-TX-MAT-07,TASK-TX-MAT,Coinbase slot with depth H-birth below 100 returns 05 before value addition,n0-age99 n0-age100 n0-priority2 n1-age99 n1-age100 n1-priority2
+R-TX-MAT-08,TASK-TX-MAT,Accumulating input values above MAX_MONEY returns 06 without integer wrap,n0-sum n0-priority n1-sum n1-priority
+R-TX-MAT-09,TASK-TX-MAT,Input sum strictly below total output value returns 07 after slot loop,n0-over n0-same-height n1-over n1-same-height
+R-TX-MAT-10,TASK-TX-MAT,"Valid inputs return 00 with u64 LE fee, never emitting 04",n0-fee n0-same-height n0-age100 n1-fee n1-same-height n1-age100

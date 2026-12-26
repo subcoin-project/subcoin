@@ -1,0 +1,14 @@
+target = "aarch64-apple-darwin"
+max_build_jobs = 8
+max_project_rss_gib = 64
+max_project_disk_gib = 1024
+min_free_internal_gib = 350
+min_free_external_gib = 200
+external_project_writes = false
+max_wal_gib = 64
+projection_margin_percent = 25
+max_pilot_hours = 24
+max_native_probe_days = 5
+max_replay_hours_per_pass = 168
+max_live_hours = 168
+max_transient_retries = 1

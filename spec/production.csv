@@ -1,0 +1,49 @@
+task_id,dependencies,success_effect,failure_effect,scope,owner
+TASK-CODEC-SIZE,-,Return the decoded canonical length and new offset,Stop before allocation or cursor advance,required,consensus
+TASK-HDR-POW,-,Admit the proof against the decoded bounded target,Discard the candidate with the header error,required,consensus
+TASK-HDR-DIFF,TASK-HDR-POW,Require exactly the candidate branch's expected bits,Defer missing ancestry or reject unexpected difficulty,required,consensus
+TASK-HDR-TIME,-,Return validated median and timestamp context,Defer missing history or future time and reject time at or below the median,required,consensus
+TASK-HDR-WORK,TASK-HDR-POW,Extend the parent chainwork with verified work,Stop on invalid target or overflow and leave work unchanged,required,consensus
+TASK-DEP-09,TASK-HDR-TIME,Return the next deployment state from candidate windows,Stop for missing windows or malformed state,required,consensus
+TASK-DEP-90,-,Select buried rules by network and height,Reject an obsolete version without entering the body,required,consensus
+TASK-TX-BASE,TASK-CODEC-SIZE,Admit the sane transaction and checked output sum,Reject the transaction before any spends,required,consensus
+TASK-TX-113,TASK-DEP-90 TASK-HDR-TIME,Select the candidate clock for absolute locks,Defer missing required candidate context,required,consensus
+TASK-TX-FINAL,TASK-TX-113 TASK-TX-BASE,Continue past absolute lock checks,Reject a nonfinal transaction for this candidate,required,consensus
+TASK-TX-MAT,TASK-TX-BASE,Return the checked input fee from the bound coin view,Defer unresolved reads or reject missing spends and invalid amounts without changing coins,required,consensus
+TASK-TX-68,TASK-DEP-90 TASK-HDR-TIME TASK-TX-MAT,Require the relative height and time constraints on this branch,Defer unknown history or reject an unsatisfied lock,required,consensus
+TASK-BLK-BASE,TASK-HDR-POW TASK-TX-BASE,Bind an unmutated transaction tree to its header and admit context-free checks,Discard a mutated delivery without invalidating that header or report the permanent failure class,required,consensus
+TASK-BLK-34,TASK-DEP-90 TASK-TX-BASE,Accept the required coinbase height prefix,Reject the wrong committed height,required,consensus
+TASK-BLK-42,-,Return exact subsidy in satoshis for the network interval,Refuse unknown network or height,required,consensus
+TASK-BLK-141,TASK-BLK-BASE TASK-DEP-90,Select and check the witness commitment before final weight,Discard mismatched or unexpected witness data without poisoning the header,required,consensus
+TASK-COIN-30,TASK-DEP-90,Select the parent-view collision scan or exact exception,Reject a forbidden live collision or request missing context,required,consensus
+TASK-COIN-VIEW,TASK-COIN-30 TASK-TX-MAT,Omit unspendable outputs and perform legal private inserts,Discard the speculative overlay on inconsistency and reconstruct exceptional disconnects,required,consensus
+TASK-SCR-FLAGS,TASK-DEP-90,Derive the block flag set with hash exceptions,Stop when block identity or rule binding is unavailable,required,consensus
+TASK-SCR-16,TASK-CODEC-SIZE TASK-SCR-FLAGS,Dispatch the redeem script when required,Fail on invalid activated script-hash evaluation,required,consensus
+TASK-SCR-65,TASK-SCR-FLAGS,Enforce absolute operand constraints when active,Return the first script error without updating coins,required,consensus
+TASK-SCR-66,TASK-SCR-FLAGS,Accept permitted encodings or the empty signature sentinel,Abort this evaluation on activated DER failure,required,consensus
+TASK-SCR-112,TASK-SCR-FLAGS,Enforce the relative constraint when active,Fail on a negative operand or an unsatisfied enabled constraint,required,consensus
+TASK-SCR-143,TASK-CODEC-SIZE TASK-TX-BASE,Compute the bound version-zero signature digest,Defer a missing spent amount and reject an invalid input context,required,consensus
+TASK-SCR-147,TASK-SCR-FLAGS,Consume the permitted multisignature dummy,Return the null-dummy error when required,required,consensus
+TASK-SCR-340,-,Return the Schnorr predicate on the exact message,Return false on failed verification and refuse malformed frames,required,consensus
+TASK-SCR-341,TASK-CODEC-SIZE TASK-SCR-340 TASK-TX-BASE,Commit to the selected spent outputs and Taproot spend path,Defer an unresolved prevout or report the signature or commitment failure,required,consensus
+TASK-SCR-342,TASK-SCR-112 TASK-SCR-341 TASK-SCR-65,Evaluate the committed tapscript leaf with the witness budget,Halt on an executed failure and never leak the working stack,required,consensus
+TASK-SCR-BASE,TASK-SCR-112 TASK-SCR-143 TASK-SCR-147 TASK-SCR-16 TASK-SCR-342 TASK-SCR-65 TASK-SCR-66,Return successful script evaluation for the exact transaction input,Discard the private evaluation and report the ordered failure,required,consensus
+TASK-POL-STD,-,Keep relay policy out of block decisions,Refuse unsupported relay without changing consensus eligibility,exclusion,consensus
+TASK-LOCAL-OVERLAY,TASK-BLK-42 TASK-COIN-VIEW TASK-SCR-BASE TASK-TX-68,Freeze a validated private delta and ordered undo,Discard speculative writes and keep the parent,required,consensus
+TASK-LOCAL-SEL,TASK-BLK-141 TASK-BLK-34 TASK-DEP-09 TASK-HDR-DIFF TASK-HDR-WORK TASK-LOCAL-OVERLAY TASK-TX-FINAL,Select the best eligible validated candidate and report lag separately,Keep the active tip and request missing data or stop for corruption,required,chainstate
+TASK-LOCAL-AUTH,TASK-LOCAL-SEL,Authorize only a fresh exact operation against the current base,Withhold the permit and leave publication unchanged,required,chainstate
+TASK-LOCAL-PUB,TASK-LOCAL-AUTH,Record staging cancellation or atomic active publication exactly once,Retain the old snapshot on known failure and fence on an uncertain commit,required,storage
+TASK-LOCAL-REC,TASK-LOCAL-PUB,Reconcile the durable operation before resuming admissions,Fence inconsistencies and refuse conflicting or retired identities,required,storage
+TASK-LOCAL-READ,TASK-LOCAL-REC,Pin one complete snapshot and release it after the query,Return stale or unavailable without using another generation,required,chainstate storage
+TASK-LOCAL-PRUNE,TASK-LOCAL-READ,Retire unpinned data beyond the retention guarantee,Keep pinned data and block unsafe pruning,required,storage
+TASK-LOCAL-RPC,TASK-LOCAL-READ,Encode an exact answer with the snapshot identity,Report an explicit query failure and release the lease,required,rpc
+TASK-LOCAL-SERVE,TASK-LOCAL-PRUNE,Read a retained block from one pinned snapshot,Refuse unavailable history and avoid claiming archive service,required,p2p
+TASK-NET-130,-,Request header announcements after negotiation,Omit the request for an incompatible session,required,p2p
+TASK-NET-144,TASK-CODEC-SIZE,Select the witness-capable transfer format,Do not silently downgrade a required witness block,required,p2p
+TASK-NET-152,-,Remain in full-block mode,Decline compact-block paths and fetch the full block,exclusion,p2p
+TASK-NET-155,-,Continue with configured addresses,Ignore unsupported address exchange without adding peers,exclusion,p2p
+TASK-NET-159,TASK-LOCAL-SERVE,Limit the service claim to the verified retention window,Suppress the claim if coverage is uncertain,required,p2p
+TASK-NET-324,-,Use configured v1 framing only,Reject an unsupported transport without parsing it as Bitcoin data,exclusion,p2p
+TASK-NET-SYNC,TASK-NET-130 TASK-NET-144 TASK-NET-152 TASK-NET-155 TASK-NET-159 TASK-NET-324,Reserve bounded bytes and dispatch only a matched response for validation,Release only owned reservations and reschedule without inferring invalidity,required,p2p
+TASK-LOCAL-HOST,TASK-LOCAL-REC TASK-LOCAL-RPC TASK-NET-SYNC,Apply the authorized effect and record its completion,Isolate stale completions and reconcile uncertain writes before retry,required,node
+TASK-LOCAL-SPEC,TASK-LOCAL-HOST TASK-POL-STD,Emit one observation consistent with the authorized history,Reject an unauthorized or duplicated observation,required,node

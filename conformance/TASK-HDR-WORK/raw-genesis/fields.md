@@ -1,0 +1,7 @@
+# TASK-HDR-WORK · raw-genesis
+
+Source mainnet/genesis.bin. SHA-256 `5299fac924b5a2fc19a88876a0042c19ac4d11fe69c3f66e47516e26185f9e99`. Bits at [72,76). Header work only.
+
+Input `0100ffff001d`
+
+Output `000100010001000000000000000000000000000000000000000000000000000000`

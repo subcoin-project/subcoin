@@ -1,0 +1,5 @@
+# TASK-SCR-65 · n0-388381-max
+
+Network 0. Height 388381, operand size 5. Rule active True.
+
+Input `01001ded0500ffffffff0000000005ffffffff00`. Output `00`.

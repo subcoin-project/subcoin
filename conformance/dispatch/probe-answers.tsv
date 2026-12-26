@@ -1,0 +1,61 @@
+id	expected_hex	rules	rationale
+DP-zero	01	R-DEP-09-01	height outside domain
+DP-max	03	R-DEP-09-02 R-DEP-09-04	maximum mainnet height still needs complete history
+DP-max-reg	0003	R-DEP-09-02 R-DEP-09-05	always active with no history
+DP-invalid-priority	01	R-DEP-09-03 R-DEP-09-04	invalid signal count beats missing record
+DP-partial	03	R-DEP-09-03 R-DEP-09-04	one of two records present
+DP-history	0000	R-DEP-09-06 R-DEP-09-07 R-DEP-09-11	45 pinned completed periods through 90719, before deployment start
+DP-lock	0002	R-DEP-09-06 R-DEP-09-07 R-DEP-09-08 R-DEP-09-09	threshold at timeout locks at height floor, cannot immediately activate
+DP-delay	0003	R-DEP-09-09	next complete period activates above floor
+DP-active	0003	R-DEP-09-10	active is terminal
+DP-failed	0004	R-DEP-09-08 R-DEP-09-10	failed is terminal despite later threshold
+V-neg-before	0000	R-DEP-90-03 R-DEP-90-04 R-DEP-90-05	signed header version and buried height
+V-neg-at	02	R-DEP-90-03 R-DEP-90-04 R-DEP-90-05	signed header version and buried height
+V-zero-at	02	R-DEP-90-03 R-DEP-90-04 R-DEP-90-05	signed header version and buried height
+V-max	001f	R-DEP-90-03 R-DEP-90-04 R-DEP-90-05	signed header version and buried height
+V-over	01	R-DEP-90-01	signed header version and buried height
+TM-h4	00b0bc6649	R-HDR-TIME-06 R-HDR-TIME-07 R-HDR-TIME-10 R-HDR-TIME-12	mainnet height 4, upper median of four verified parents
+TM-u32	0000000080	R-HDR-TIME-06	unsigned upper median
+TM-gap	03	R-HDR-TIME-05 R-HDR-TIME-09	missing fourth ancestor precedes both timestamp gates
+TM-host	01	R-HDR-TIME-03 R-HDR-TIME-05	bad host bound precedes missing context
+TM-count	01	R-HDR-TIME-04	excess even below 11
+TM-future	04	R-HDR-TIME-08 R-HDR-TIME-12	defer before equality threshold
+TM-retry	0065000000	R-HDR-TIME-08 R-HDR-TIME-12	same timestamps after one clock tick
+TM-fork-a	02	R-HDR-TIME-06 R-HDR-TIME-07 R-HDR-TIME-12	MTP from synthetic parent A equals candidate time
+TM-fork-b	0065000000	R-HDR-TIME-06 R-HDR-TIME-07 R-HDR-TIME-12	MTP from synthetic parent B strictly below candidate
+DF-history	006ad8001d	R-HDR-DIFF-06 R-HDR-DIFF-08 R-HDR-DIFF-09 R-HDR-DIFF-12	real retarget with verified H-2016
+DF-wrong-fork	02	R-HDR-DIFF-06 R-HDR-DIFF-08 R-HDR-DIFF-09 R-HDR-DIFF-12	counterfactual timestamp from one period too early
+DF-invalid-priority	01	R-HDR-DIFF-04 R-HDR-DIFF-05 R-HDR-DIFF-06	negative parent wins over missing start
+DF-u32	00c0ff3f1c	R-HDR-DIFF-08 R-HDR-DIFF-09	signed wide subtraction across bit 31, clamp low
+DF-cap	00ffff001d	R-HDR-DIFF-08 R-HDR-DIFF-09	upper clamp then powLimit with compact sign adjustment
+DF-zero	0000000000	R-HDR-DIFF-09 R-HDR-DIFF-12	equality with rounded zero is not valid PoW
+DF-reg-missing	03	R-HDR-DIFF-06 R-HDR-DIFF-11	boundary requires height 0 even without retargeting
+DF-reg-max	00ffff7f20	R-HDR-DIFF-10	wide addition of 1200 must not wrap
+DF-not-boundary	00ffff001d	R-HDR-DIFF-07	ignore supplied firstTime
+PW-zero	02	R-HDR-POW-06	invalid target precedes unsigned hash comparison, high bit is positive
+PW-zero-word	02	R-HDR-POW-04 R-HDR-POW-05 R-HDR-POW-06	invalid target precedes unsigned hash comparison, high bit is positive
+PW-negative	02	R-HDR-POW-05 R-HDR-POW-06	invalid target precedes unsigned hash comparison, high bit is positive
+PW-high	05	R-HDR-POW-07	invalid target precedes unsigned hash comparison, high bit is positive
+WK-587202560	02	R-HDR-WORK-04 R-HDR-WORK-05 R-HDR-WORK-06	invalid compact produces no work
+WK-494993407	02	R-HDR-WORK-04 R-HDR-WORK-05 R-HDR-WORK-06	invalid compact produces no work
+WK-frame	01	R-HDR-WORK-01 R-HDR-WORK-06	bad network precedes invalid target
+CB-01	02	R-BLK-34-04 R-BLK-34-07	minimal coinbase height prefix
+CB-pushdata	02	R-BLK-34-05 R-BLK-34-07	minimal coinbase height prefix
+CB-short	02	R-BLK-34-05 R-BLK-34-07	minimal coinbase height prefix
+CB-before	00	R-BLK-34-05 R-BLK-34-06	minimal coinbase height prefix
+CB-after	00	R-BLK-34-05 R-BLK-34-06	minimal coinbase height prefix
+CB-100	00	R-BLK-34-01 R-BLK-34-04 R-BLK-34-06	minimal coinbase height prefix
+BP-repeat-91842	0000	R-COIN-30-05 R-COIN-30-07 R-COIN-30-08	raw header hash and observed live collision
+BP-fork-91842	02	R-COIN-30-05 R-COIN-30-07 R-COIN-30-08	synthetic changed hash at same height, occupied
+BP-repeat-91880	0000	R-COIN-30-05 R-COIN-30-07 R-COIN-30-08	raw header hash and observed live collision
+BP-fork-91880	02	R-COIN-30-05 R-COIN-30-07 R-COIN-30-08	synthetic changed hash at same height, occupied
+BP-too-early	01	R-COIN-30-02 R-COIN-30-03	parent cannot contain candidate at H
+BP-a	0000	R-COIN-30-06 R-COIN-30-07	matching parent disables scan only, no overwrite permission
+BP-b	02	R-COIN-30-06 R-COIN-30-07 R-COIN-30-08	sibling parent with a different ancestor forces scan
+BP-gap	03	R-COIN-30-01 R-COIN-30-04	regtest H=2 missing H=1
+BP-reg	02	R-COIN-30-04 R-COIN-30-06 R-COIN-30-08	real regtest H=1 ancestor and synthetic collision
+BP-invalid	01	R-COIN-30-01 R-COIN-30-02 R-COIN-30-04	bad boolean beats missing context
+CS-fd	02	R-CODEC-SIZE-06	first failing field before max comparison
+CS-fe	02	R-CODEC-SIZE-07 R-CODEC-SIZE-09	first failing field before max comparison
+CS-ff	02	R-CODEC-SIZE-08 R-CODEC-SIZE-09	first failing field before max comparison
+CS-trailing	01	R-CODEC-SIZE-04 R-CODEC-SIZE-07	first failing field before max comparison

@@ -1,0 +1,13 @@
+id	calls	result	stack
+SIG-delete	aa/aa/ac	OK	01
+SIG-v0	aa/aa/01aa01aaac	OK	01
+SIG-separator	aa/aa/ac	OK	01
+SIG-payload	aa/aa/0201aa75ac	OK	01
+SIG-pushdata	aa/aa/4c01aaac	OK	01
+SIG-empty	/aa/01aaac	OK	empty
+SIG-suffix	aa/aa/ac4d02	BAD_OPCODE	discard
+SIG-skip	bb/cc/005201cc53ae bb/bb/005201cc53ae aa/aa/005201cc53ae	OK	01
+SIG-order	aa/cc/005201cc53ae aa/bb/005201cc53ae	OK	empty
+SIG-verify	aa/cc/005201cc53af aa/bb/005201cc53af	CHECKMULTISIGVERIFY	discard
+SIG-no-key	-	OK	01
+SIG-underflow	-	INVALID_STACK_OPERATION	discard

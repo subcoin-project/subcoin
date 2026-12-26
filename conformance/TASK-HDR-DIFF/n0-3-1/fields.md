@@ -1,0 +1,7 @@
+# TASK-HDR-DIFF · n0-3-1
+
+Input `0100e007000004000000030000005634121c0500000001168d041c`
+
+Output `02`
+
+Network 0, tag 2. Core field probe `D 0 2016 4 3 470955094 5` returned 470060309.

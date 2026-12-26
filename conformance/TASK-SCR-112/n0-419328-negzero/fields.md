@@ -1,0 +1,5 @@
+# TASK-SCR-112 · n0-419328-negzero
+
+Network 0. Height 419328, operand size 1. Rule active True.
+
+Input `01000066060002000000000000000180`. Output `00`.

@@ -1,0 +1,5 @@
+id,owner,scope,assumption,control,invalidate
+TR-CAP,storage,isolated cost measurement only,Late write set and machine are representative and budgets were fixed before execution,"Reject discontinuity, changed ceiling, synthetic qualification or missing WAL measurement","sample, hardware, engine or budget drift"
+TR-HISTORY,reference,native reference traces only,Authenticated Core and controlled inputs expose the exact target historical records,"Compare uninstrumented reference, independently repeated traces and altered anchor","source, build, reference ABI, clock, mode or archive drift"
+TR-HARNESS,test,observer beyond verified boundary,Independent process driver faithfully preserves recorded event order and physical fault locations,"Reject duplicated completion, missing effect and incorrect cut","driver, observer, schedule or platform drift"
+TR-MODEL,verification,bounded exploration only,Pinned TLC and finite domains represent each declared state and transition,Require positive reachability and distinguishing counterexamples per mutant,"TLC, model, bound, fairness premise or trace mapping drift"

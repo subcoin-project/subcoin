@@ -1,0 +1,7 @@
+# TASK-HDR-WORK · raw-common-016
+
+Source regtest/fork-102/common-016.bin. SHA-256 `b4c0f2d6c5f00bfad4291a3c975a23c8ee5469c69e696c43c8e8579593c0e969`. Bits at [72,76). Header work only.
+
+Input `0101ffff7f20`
+
+Output `000200000000000000000000000000000000000000000000000000000000000000`

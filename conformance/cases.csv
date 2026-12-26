@@ -1,0 +1,51 @@
+id,task_id,description,status,core,trace
+U01,UTXO-001,Maturity at 100,0,eligible,accept 1
+U02,UTXO-001,Maturity at 99,5,eligible,reject CheckTxInputs bad-txns-premature-spend-of-coinbase
+U03,UTXO-001,Duplicate key zero,2,eligible,reject CheckTransaction bad-txns-inputs-duplicate
+U04,UTXO-001,Spend both in reverse order,0,eligible,accept 0
+U05,UTXO-001,Missing outpoint,4,eligible,reject CheckTxInputs bad-txns-inputs-missingorspent
+U06,UTXO-001,Output above MAX_MONEY,3,eligible,reject CheckTransaction bad-txns-vout-toolarge
+U07,UTXO-001,Sum above MAX_MONEY,6,eligible,reject CheckTxInputs bad-txns-inputvalues-outofrange
+U08,UTXO-001,Insufficient inputs,7,eligible,reject CheckTxInputs bad-txns-in-belowout
+U09,UTXO-001,Maximum amount,0,eligible,accept 0
+U10,UTXO-001,Excess byte,1,malformed,local-only malformed
+U11,UTXO-001,Immature second input,5,eligible,reject CheckTxInputs bad-txns-premature-spend-of-coinbase
+U12,UTXO-001,Duplicate takes precedence over excess output,2,eligible,reject CheckTransaction bad-txns-vout-toolarge
+E01,UTXO-001,Zero at genesis height,0,eligible,accept 0
+E02,UTXO-001,Both in order,0,eligible,accept 3
+E03,UTXO-001,Only key one,0,eligible,accept 3
+E04,UTXO-001,Duplicate key one,2,eligible,reject CheckTransaction bad-txns-inputs-duplicate
+E05,UTXO-001,Duplicate before absent,2,eligible,reject CheckTransaction bad-txns-inputs-duplicate
+E06,UTXO-001,Amount before absent,3,eligible,reject CheckTransaction bad-txns-vout-toolarge
+E07,UTXO-001,Absent before maturity,4,eligible,reject CheckTxInputs bad-txns-inputs-missingorspent
+E08,UTXO-001,Maturity before sum,5,eligible,reject CheckTxInputs bad-txns-premature-spend-of-coinbase
+E09,UTXO-001,Output before sum,3,eligible,reject CheckTransaction bad-txns-vout-toolarge
+E10,UTXO-001,Maximum heights,0,unrepresentable,local-only unrepresentable
+E11,UTXO-001,Maximum signed height,0,eligible,accept 36
+E12,UTXO-001,First unrepresentable height,0,unrepresentable,local-only unrepresentable
+E13,UTXO-001,First unrepresentable amount,3,unrepresentable,local-only unrepresentable
+E14,UTXO-001,Maximum unsigned amount,3,unrepresentable,local-only unrepresentable
+E15,UTXO-001,Maximum signed amount,3,eligible,reject CheckTransaction bad-txns-vout-toolarge
+E16,UTXO-001,Maximum fee,0,eligible,accept 2100000000000000
+E17,UTXO-001,Length 0,1,malformed,local-only malformed
+E18,UTXO-001,Length 1,1,malformed,local-only malformed
+E19,UTXO-001,Length 43,1,malformed,local-only malformed
+E20,UTXO-001,Length 48,1,malformed,local-only malformed
+E21,UTXO-001,Version,1,malformed,local-only malformed
+E22,UTXO-001,No input,1,malformed,local-only malformed
+E23,UTXO-001,Third input,1,malformed,local-only malformed
+E24,UTXO-001,Key,1,malformed,local-only malformed
+E25,UTXO-001,Padding,1,malformed,local-only malformed
+E26,UTXO-001,Presence flag,1,malformed,local-only malformed
+E27,UTXO-001,Coinbase flag,1,malformed,local-only malformed
+E28,UTXO-001,Dirty empty slot,1,malformed,local-only malformed
+E29,UTXO-001,Bad unspent slot flag,1,malformed,local-only malformed
+E30,UTXO-001,Malformed before duplicate,1,malformed,local-only malformed
+E31,UTXO-001,Second key invalid,1,malformed,local-only malformed
+E32,UTXO-001,Parent amount out of range,1,malformed,local-only malformed
+E33,UTXO-001,Parent height in future,1,malformed,local-only malformed
+E34,UTXO-001,Maximum aggregate inputs,6,eligible,reject CheckTxInputs bad-txns-inputvalues-outofrange
+E35,UTXO-001,Depth 101,0,eligible,accept 1
+E36,UTXO-001,Depth zero,5,eligible,reject CheckTxInputs bad-txns-premature-spend-of-coinbase
+E37,UTXO-001,Reverse order missing,4,eligible,reject CheckTxInputs bad-txns-inputs-missingorspent
+E38,UTXO-001,Coinbase depth 100 second slot,0,eligible,accept 1

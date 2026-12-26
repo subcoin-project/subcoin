@@ -1,0 +1,7 @@
+# HDR-POW · n0-207fffff-0
+
+Network 0, compact 0x207fffff. Numeric digest 0.
+
+Input `0100ffff7f200000000000000000000000000000000000000000000000000000000000000000`
+
+Output `02`

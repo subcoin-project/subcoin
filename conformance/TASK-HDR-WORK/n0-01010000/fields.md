@@ -1,0 +1,7 @@
+# HDR-WORK · n0-01010000
+
+Network 0, compact 0x01010000. Apply the network target gate before the work formula.
+
+Input `010000000101`
+
+Output `000000000000000000000000000000000000000000000000000000000000000080`

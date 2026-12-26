@@ -1,0 +1,128 @@
+schema_version = 1
+task_id = "D02"
+status = "partial_reference"
+
+[reference]
+id = "bitcoin-core-v31.0"
+identity_path = "reference/identity.json"
+path_relative_to = "fixtures/manifest.toml"
+authority = "Sole authority for Core v31.0 git pins, tag signature verification, offline build, and limitations"
+
+[targets.m4]
+milestone = "M4"
+status = "planned_future_target"
+network = "mainnet"
+start_height = 0
+end_height = 935000
+displayed_hash = "0000000000000000000147034958af1652b2b91bba607beacc5e72a56f0fb5ee"
+validation_scope = "all_blocks_from_genesis"
+fixture_artifacts_present = false
+unchecked_claims = [
+  "Height 935000 displayed hash correspondence is not independently fetched or verified in A03",
+  "Full mainnet block validation from genesis through height 935000 is not yet executed"
+]
+
+[external_sources.archive_rpc]
+service = "Bitcoin Core 32.1 archive RPC"
+relationship = "separate_non_reference_source"
+authoritative_for_reference_identity = false
+status = "mainnet_prefix_observed"
+note = "Core 32.1 archive RPC is separate from the pinned reference authority in reference/identity.json"
+
+[regtest.fork_102]
+network = "default regtest"
+source = "bitcoin-core-v31.0"
+mocktime = 1780000000
+base = "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
+index = "regtest/fork-102/SHA256SUMS"
+index_sha256 = "dc6dfd3ee509a0d4ff4f18613ac9e9f602eb37767555936228709110e5d8d9dd"
+observation_fields = ["height", "display_hash", "chainwork_hex", "txouts", "muhash"]
+order = ["common-001..common-100", "a-101", "b-101", "b-102"]
+recordings = 2
+scope = "Core observations only. No whole-coin equivalence or production validation claim."
+bitcoin-cli_sha256 = "5792b45497496296ffa4ab86391ffe0cd2c33e39788e3672adadda1317234fcd"
+bitcoind_sha256 = "0ce22671c7692490758ca7dc6b2f6ae24f30691acc906211b63f82e3d532191d"
+
+[reference_vectors]
+tests = ["script_tests/script_json_test", "transaction_tests/tx_valid", "transaction_tests/tx_invalid"]
+"src/test/data/script_tests.json" = "bc23cb1dfa760d50042f534da23cbbe4b6fbb03d7def0b64f8de049453d6ead5"
+"src/test/data/tx_valid.json" = "f8a9e275c581aa24650695bd2b1c718d30f948452934accee83cb32331a9a7a0"
+"src/test/data/tx_invalid.json" = "0c02ce44ff3a880458f9569a25589315a07f924fcaadac828613d4615776ca52"
+
+[mainnet_prefix]
+last_height = 128
+index = "mainnet/prefix.csv"
+index_sha256 = "cc0421f113d04e99356df47019d00d03ad443b9da6f97ba21e191868e49d3e31"
+
+[regtest.order]
+network = "default regtest"
+source = "bitcoin-core-v31.0"
+index = "regtest/order/SHA256SUMS"
+index_sha256 = "be6450bdf54e4714365f16f6497edb6c71126f138455e8b3474c843d3b0995e1"
+parents = ["common-099", "common-100", "common-100", "b-101"]
+recordings = 2
+
+[mainnet_history]
+end_height = 91881
+tip = "00000000000cf6204ce82deed75b050014dc57d7bb462d7214fcc4e59c48d66d"
+chainwork = "00000000000000000000000000000000000000000000000001b8107e15884200"
+windows = "mainnet/bip30/index.csv"
+windows_sha256 = "2430b3ae16bf1026a287d2a63954f365fc6f862a119ef221ebb9ce6c4bdff190"
+input_format = "height 1..91881 in order, each u32 big-endian byte count then raw block, genesis implicit"
+external_input_bytes = 40538282
+external_input_sha256 = "dc0ac0a750e6cd98e3b1472a12b914d6ad6d8ce5055787200fe587a5c2917fbe"
+external_ancestry_sha256 = "3b81bf9ad1d933c0a270d6fffa9edb767ef63af8171b8d959da1a436b87d5ca0"
+driver = "tools/oracle/core/history.cpp"
+driver_sha256 = "567e1fc3acf630441638b602cb05c1fd0f56abe68f0c4bc4dcafd4e0250d7b23"
+mocktime = 1780000000
+assumevalid = false
+recordings = 2
+trace_sha256 = "02ae4f3e2b7d489d7ab9d64114a87db87e5f5967441c7db7fa3ad0d093cc2193"
+coin_count = 63191
+sorted_csv_sha256 = "19c3f4ea3e510ca32bc3f7a58002ba3608dd699215e58c13f3004b375b7ecb27"
+canonical_stream_sha256 = "8edd9e6af1c7ae4578d47a4e2662bc6e290de470274b12971cad97f832334109"
+scope = "Core v31.0 forward reference only. No Subcoin block validation or full archive qualification."
+
+[signature_hash_vectors]
+tests = ["sighash_tests/sighash_from_data", "script_tests/bip341_keypath_test_vectors"]
+"src/test/data/sighash.json" = "52cf23c2076e7f129c71d5508631d3e5ae3be1b1cb0585c0e23bbb4bb373e924"
+"src/test/data/bip341_wallet_vectors.json" = "403e19fb81dd1f31e745699216308f61fb403774b2aafa87b631b8f7c042d37f"
+
+[core_case_index]
+index = "script/index.csv"
+scope = "Relative to pinned src/test/data. Use original flags, exclusions and test semantics. Neither relay policy nor a block-level verdict."
+rows = 1943
+index_sha256 = "bd72f998dfb21b165c08e4d3b9dbf26418eaf1d4ff1a335289ba38af9b9915f9"
+
+[deployment_and_wire]
+tests = "pow_tests/get_next_work*,CheckProofOfWork_test*,ChainParams_MAIN_sanity,ChainParams_REGTEST_sanity:versionbits_tests/versionbits_test:net_tests/cnetaddr_serialize_v1,cnetaddr_serialize_v2,cnetaddr_unserialize_v2"
+scope = "Pinned Core unit-test observations for difficulty, network parameters, deployment state and address encoding. No Subcoin networking or activation coverage claim."
+"src/test/net_tests.cpp" = "7f1b2fb46b1bdd0742bbf25337d0ad568dbf93f8b688c4fe8476208982a3af22"
+"src/test/versionbits_tests.cpp" = "b3a0977d65fa359fb6cee529357c697f662d00e0a28adb12229648f409dede92"
+"src/test/pow_tests.cpp" = "882256d53ed9d85420e4c707fce3a66c0fe03d2b540d80647ed56ae3a19fc3e5"
+"src/kernel/chainparams.cpp" = "839bbbe05d6981d2f37cb8cedb319dd16657b60f6223bb2c21e6b9a9c70d4b8f"
+
+[deployment_and_wire.record]
+core_commit = "6574cb40869b96b9ffc79c19dc8f4e467d60f321"
+binary = "test_bitcoin"
+build = "CMake Release BUILD_TESTS=ON Apple clang 21.0.0 arm64"
+binary_sha256 = "e3b05c06963ab9af9620a6660c93d0b42d05081433d940f37691283b2c42d401"
+env = "RANDOM_CTX_SEED=01"
+args = ["--run_test=pow_tests/get_next_work*,CheckProofOfWork_test*,ChainParams_MAIN_sanity,ChainParams_REGTEST_sanity:versionbits_tests/versionbits_test:net_tests/cnetaddr_serialize_v1,cnetaddr_serialize_v2,cnetaddr_unserialize_v2", "--report_level=detailed", "--color_output=no"]
+exit = 0
+matched = 15
+passed = 15
+recordings = 2
+report = "reference/deployment-wire.txt"
+report_sha256 = "c1cf52b71efaf2ac0877736907fe93c937c7c4d027a72922e4a1a896a1fbf9bb"
+
+[invalid_blocks]
+index = "invalid/index.csv"
+index_sha256 = "01228301b235302db7099886e9b4ec266f43fb0088fe07cf5e2e0aec0e5091d0"
+scope = "Each entry references one regtest block on its exact parent. Failed transport frames are outside this set."
+
+[crash_prefix]
+index = "crash/pilot.json"
+index_sha256 = "6133a9069f227f82c5b93849d46dbe5a571d544995afea119b90584d42cacd18"
+trials_per_cut = 2
+scope = "Default pilot process exit 72 immediately after reserve or publish commit. Read-only reopen. No power loss, production, or recovery claim."

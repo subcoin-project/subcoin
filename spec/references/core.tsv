@@ -1,0 +1,322 @@
+id	scope	core_path	lines	symbol	condition	core_result	spec_clauses	gap_or_boundary
+W01	wire	src/streams.h	104-115	SpanReader::read	read beyond available span	end of data	DEC-08	local TruncatedInput maps object read failure
+W02	wire	src/serialize.h	330-336	ReadCompactSize	initial byte <253	direct unsigned value	DEC-02,R-CODEC-SIZE-05	-
+W03	wire	src/serialize.h	338-342	ReadCompactSize	FD plus LE16 <253	non-canonical ReadCompactSize()	R-CODEC-SIZE-06	-
+W04	wire	src/serialize.h	344-348	ReadCompactSize	FE plus LE32 <65536	non-canonical ReadCompactSize()	R-CODEC-SIZE-07	-
+W05	wire	src/serialize.h	350-354	ReadCompactSize	FF plus LE64 <4294967296	non-canonical ReadCompactSize()	R-CODEC-SIZE-08	-
+W06	wire	src/serialize.h	356-359	ReadCompactSize	canonical value >33554432 with range_check	ReadCompactSize(): size too large	R-CODEC-SIZE-09,DEC-02	tighter local max and exact buffer exhaustion are caller constraints
+W07	wire	src/serialize.h	661-680	VectorFormatter	non-byte vector	bounded allocation increments and sequential element reads	DEC-10,R-TX-BASE-03	Separate wire error and projection error. See DEC-10.
+W08	wire	src/serialize.h	855-872	Unserialize	byte vector	read CompactSize then bytes in chunks	DEC-03,DEC-10	-
+W09	wire	src/primitives/block.h	30-42	CBlockHeader	new header	signed i32 version then two hashes and u32 time, bits, nonce	DEC-03	-
+W10	wire	src/primitives/block.h	95-98	CBlock	new block	header then transaction vector	DEC-07	-
+W11	wire	src/primitives/transaction.h	205-221	UnserializeTransaction	stripped decoding or nonzero vin	u32 version, vin, vout	DEC-04	-
+W12	wire	src/primitives/transaction.h	210-217	UnserializeTransaction	witness enabled and empty vin	read flags byte, zero leaves both vectors empty, else read vin and vout	DEC-04	-
+W13	wire	src/primitives/transaction.h	222-231	UnserializeTransaction	flags bit zero set and all decoded witness stacks empty	Superfluous witness record	DEC-05,DEC-08	one empty item counts as nonempty stack
+W14	wire	src/primitives/transaction.h	233-237	UnserializeTransaction	remaining flag bits after witness	Unknown transaction optional data before locktime	DEC-05,DEC-08	-
+W15	wire	src/primitives/transaction.h	240-268	SerializeTransaction	witness requested and HasWitness	emit marker 00 and flags 01 plus stacks, else stripped	DEC-06,DEC-09	local TrailingBytes excludes concatenated streams
+W16	wire	src/primitives/transaction.cpp	81-93	ComputeHash/ComputeWitnessHash	decoded transaction	txid from stripped, wtxid from full or equal with no witness	DEC-06	-
+W17	wire	src/primitives/block.cpp	15-18	CBlockHeader::GetHash	80-byte header	double SHA256 of serialization	DEC-06,R-HDR-POW-07	-
+N01	main	src/kernel/chainparams.cpp	134-137	CMainParams	mainnet genesis	1231006505, nonce 2083236893, bits 0x1d00ffff, pinned block hash and merkle root	CO-02,BO-02,IN-01,IN-02	IN-01 and IN-02 bind both networks.
+N02	regtest	src/kernel/chainparams.cpp	634-637	CRegTestParams	regtest genesis	1296688602, nonce 2, bits 0x207fffff, pinned block hash and merkle root	CO-02,BO-02,IN-01,IN-02	IN-01 and IN-02 bind both networks.
+N03	main	src/kernel/chainparams.cpp	84-101	CMainParams	mainnet	210000 halving, BIP34 227931, DER 363725, CLTV 388381, CSV 419328, SegWit 481824, retarget 2016	R-DEP-90-02,R-BLK-42-02,R-HDR-DIFF-06	-
+N04	regtest	src/kernel/chainparams.cpp	567-580	CRegTestParams	default regtest	150 halving, BIP34/DER/CLTV/CSV 1, SegWit 0, 144 blocks, no retarget, min difficulty allowed	R-DEP-90-02,R-BLK-42-02,R-HDR-DIFF-11	-
+N05	both	src/deploymentstatus.h	15-17	DeploymentActiveAfter	parent or null	height parent+1 or 0 >= buried deployment height	R-DEP-90-03	-
+N06	both	src/deploymentstatus.h	28-30	DeploymentActiveAt	candidate index available	candidate height >= buried deployment height	R-DEP-90-03	-
+N07	main	src/kernel/chainparams.cpp	110-115	CMainParams	Taproot status	bit 2, start 1619222400, timeout 1628640000, 1815/2016, activation floor 709632	R-DEP-09-08,R-DEP-09-09	deployment status does not select SCRIPT_VERIFY_TAPROOT
+N08	regtest	src/kernel/chainparams.cpp	589-594	CRegTestParams	Taproot status	ALWAYS_ACTIVE	R-DEP-09-05	-
+N09	status	src/versionbits.cpp	35-47	GetStateFor	always active or never active, otherwise align parent	ACTIVE, FAILED, or use prior complete period	R-DEP-09-05,R-DEP-09-06	NEVER_ACTIVE excluded for these Taproot params
+N10	status	src/versionbits.cpp	77-82	GetStateFor	DEFINED and period-end MTP >= start	STARTED	R-DEP-09-07	-
+N11	status	src/versionbits_impl.h	79-82	Condition	top mask 0xe0000000 equals 0x20000000 and selected bit set	count signal	R-DEP-09-11	-
+N12	status	src/versionbits.cpp	83-99	GetStateFor	STARTED and threshold met, else MTP >= timeout	LOCKED_IN beats timeout, else FAILED at timeout	R-DEP-09-08	-
+N13	status	src/versionbits.cpp	100-112	GetStateFor	LOCKED_IN and next height >= floor	ACTIVE, else keep lock, both ACTIVE and FAILED terminal	R-DEP-09-09,R-DEP-09-10	-
+A01	admission	src/validation.cpp	4448-4458	ProcessNewBlock	new full payload	CheckBlock before AcceptBlock, on failure signal and return false	BO-01,BO-10	no permanent header mark at this stage
+A02	admission	src/validation.cpp	4225-4236	AcceptBlockHeader	non-genesis already indexed	BLOCK_CACHED_INVALID duplicate-invalid if BLOCK_FAILED_VALID else success	BO-02	-
+A03	admission	src/validation.cpp	4239-4241	AcceptBlockHeader	fresh non-genesis	CheckBlockHeader before parent lookup	BO-02	-
+A04	admission	src/validation.cpp	4247-4249	AcceptBlockHeader	parent absent	BLOCK_MISSING_PREV prev-blk-not-found	BO-02,BO-10	-
+A05	admission	src/validation.cpp	4252-4258	AcceptBlockHeader	parent failed	BLOCK_INVALID_PREV bad-prevblk else contextual header checks	BO-02	-
+A06	policy	src/validation.cpp	4261-4270	AcceptBlockHeader	!min_pow_checked on insertion path	BLOCK_HEADER_LOW_WORK too-little-chainwork else index	BO-02	genesis bypasses non-genesis checks only
+A07	policy	src/validation.cpp	4350-4377	AcceptBlock	data present or unsolicited pruned, lower work, too far ahead or below minimum	return true without contextual body check	BO-03	requested mode still skips already-present data
+A08	admission	src/validation.cpp	4382-4389	AcceptBlock	requested new data	CheckBlock then ContextualCheckBlock, InvalidBlockFound if invalid	BO-01,BO-10	-
+A09	host	src/validation.cpp	1985-1994	InvalidBlockFound	invalid except BLOCK_MUTATED	flag BLOCK_FAILED_VALID and propagate invalid chain	BO-10,CO-11	-
+A10	host	src/validation.cpp	4401-4427	AcceptBlock	write or index new data	false on null position, FatalError on exception, record transactions on success	BO-01,BO-12	outside consensus
+A11	host	src/validation.cpp	4465-4471	ProcessNewBlock	accepted payload	attempt ActivateBestChain, failure distinct from contextual rejection	BO-01	Subcoin retains incumbent then compares raw hashes on a tie.
+H01	both	src/validation.cpp	3863-3866	CheckBlockHeader	PoW requested but CheckProofOfWork false	BLOCK_INVALID_HEADER high-hash	BO-04,R-HDR-POW-06,R-HDR-POW-07	same Core error for invalid target and excess hash
+H02	both	src/arith_uint256.cpp	175-192	SetCompact	size <=3 or larger	shift effective word right or left, set sign and overflow from word and size	R-HDR-POW-03,R-HDR-POW-04,R-HDR-POW-05	-
+H03	both	src/pow.cpp	152-158	DeriveTarget	negative, zero, overflow or target above network limit	empty target	R-HDR-POW-06	-
+H04	both	src/pow.cpp	163-170	CheckProofOfWorkImpl	target absent or unsigned hash > target	false, equality accepted	R-HDR-POW-07,R-HDR-POW-08	-
+H05	excluded	src/pow.cpp	140-143	CheckProofOfWork	EnableFuzzDeterminism	simplified check, otherwise call CheckProofOfWorkImpl	BO-11	exclude fuzz build from reference
+H06	main	src/pow.cpp	20-38	GetNextWorkRequired	outside retarget and no minimum-difficulty rule	copy parent nBits	R-HDR-DIFF-07	-
+H07	regtest	src/pow.cpp	22-35	GetNextWorkRequired	outside boundary and time > parent+1200	minimum difficulty, else walk back over min difficulty to boundary or other bits	R-HDR-DIFF-10	constant result requires validated default regtest ancestry
+H08	both	src/pow.cpp	42-47	GetNextWorkRequired	at retarget boundary	require ancestor H minus interval and pass its time	R-HDR-DIFF-06	Core asserts existence, missing context is operational
+H09	regtest	src/pow.cpp	52-53	CalculateNextWorkRequired	no retarget	return parent bits	R-HDR-DIFF-11	-
+H10	main	src/pow.cpp	56-60	CalculateNextWorkRequired	signed parent minus first time	clamp to 302400..4838400	R-HDR-DIFF-08	-
+H11	main	src/pow.cpp	75-84	CalculateNextWorkRequired	BIP94 disabled	parent target times span divided by 1209600, cap then compact	R-HDR-DIFF-09	-
+H12	both	src/arith_uint256.cpp	195-216	GetCompact	bit 23 of mantissa set	shift by 8 and increment exponent	R-HDR-DIFF-09	-
+H13	both	src/validation.cpp	4120-4121	ContextualCheckBlockHeader	exact nBits mismatch	BLOCK_INVALID_HEADER bad-diffbits	R-HDR-DIFF-12,BO-02	-
+H14	both	src/chain.h	231-245	GetMedianTimePast	parent through at most 11 ancestors including parent	sort, choose index count/2	R-HDR-TIME-06	-
+H15	both	src/validation.cpp	4124-4125	ContextualCheckBlockHeader	time <= parent MTP	BLOCK_INVALID_HEADER time-too-old	R-HDR-TIME-07,BO-02	-
+H16	excluded	src/validation.cpp	4129-4137	ContextualCheckBlockHeader	BIP94 boundary and excessive backward time	BLOCK_INVALID_HEADER time-timewarp-attack	BO-02,BO-12	disabled on both networks
+H17	both	src/validation.cpp	4140-4142	ContextualCheckBlockHeader	time > sampled clock + 7200	BLOCK_TIME_FUTURE time-too-new	R-HDR-TIME-08,BO-10	retryable
+H18	both	src/validation.cpp	4145-4150	ContextualCheckBlockHeader	signed version <2 after BIP34, <3 after DER or <4 after CLTV	BLOCK_INVALID_HEADER bad-version(0x%08x)	R-DEP-90-04,R-DEP-90-05,BO-02	Header version is H18, amount constant is N21.
+H19	both	src/chain.cpp	123-133	GetBitsProof	negative, overflow or zero target	return 0, else floor(2^256/(target+1))	R-HDR-WORK-06,R-HDR-WORK-07	local projection enforces powLimit and rejects invalid target before computing
+H20	both	src/node/blockstorage.cpp	247	AddToBlockIndex	new header	add own work to parent work, genesis starts from 0	HDR-WORK:21	local checked addition stops outside nonoverflow domain
+B01	both	src/validation.cpp	3954-3960	CheckBlock	cached success or initial header check	early success on fChecked, else require PoW when requested	R-BLK-BASE-01,BO-11	fresh bytes require full checks
+B02	excluded	src/validation.cpp	3963-3965	CheckBlock	signet and PoW enabled and invalid solution	BLOCK_CONSENSUS bad-signet-blksig	BO-04,BO-12	signet disabled
+B03	both	src/validation.cpp	3968-3970	CheckBlock	merkle check requested	CheckMerkleRoot before length	BO-04,BO-05	-
+B04	both	src/consensus/merkle.cpp	46-62	ComputeMerkleRoot	equal adjacent pairs before odd padding	mutation flag, duplicate trailing odd hash only for reduction, empty root zero	R-BLK-BASE-02,R-BLK-BASE-03	-
+B05	both	src/consensus/merkle.cpp	66-74	BlockMerkleRoot	all transactions in order	leaves = txids	R-BLK-BASE-02	-
+B06	both	src/validation.cpp	3873-3880	CheckMerkleRoot	root mismatch including nonzero root with empty block	BLOCK_MUTATED bad-txnmrklroot	BO-05,BLK-BASE:48	local leafCount zero can only project length failure
+B07	both	src/validation.cpp	3885-3892	CheckMerkleRoot	matching root and mutated	BLOCK_MUTATED bad-txns-duplicate	BO-05,R-BLK-BASE-03	-
+B08	both	src/validation.cpp	3979-3980	CheckBlock	empty vtx, count >1000000 or stripped block >1000000	BLOCK_CONSENSUS bad-blk-length	BO-06,R-BLK-BASE-04,R-BLK-BASE-05	-
+B09	both	src/primitives/transaction.h	341-343	IsCoinBase	single vin with null prevout	coinbase	R-TX-BASE-12	-
+B10	both	src/validation.cpp	3983-3984	CheckBlock	first transaction not coinbase	BLOCK_CONSENSUS bad-cb-missing	R-BLK-BASE-06	-
+B11	both	src/validation.cpp	3985-3987	CheckBlock	any later coinbase	BLOCK_CONSENSUS bad-cb-multiple	R-BLK-BASE-06	-
+B12	both	src/validation.cpp	3991-4000	CheckBlock	first failing tx in block order	BLOCK_CONSENSUS forwarded tx reason	R-BLK-BASE-07,BO-06	-
+B13	both	src/validation.cpp	4003-4009	CheckBlock	legacy sum times 4 >80000	BLOCK_CONSENSUS bad-blk-sigops	R-BLK-BASE-08,BO-06,SO-01	Legacy sigops precede witness checks. Contextual cost follows.
+B14	host	src/validation.cpp	4062-4087	IsBlockMutated	bad root or absent/non-coinbase first tx or ordinary block	true on bad root, else existential stripped 64-byte test for absent/non-coinbase case, else witness failure	BO-05	separate delivery classifier
+T01	both	src/consensus/tx_check.cpp	14-15	CheckTransaction	empty vin	TX_CONSENSUS bad-txns-vin-empty	R-TX-BASE-04	-
+T02	both	src/consensus/tx_check.cpp	16-17	CheckTransaction	empty vout	TX_CONSENSUS bad-txns-vout-empty	R-TX-BASE-05	-
+T03	standalone	src/consensus/tx_check.cpp	19-20	CheckTransaction	stripped tx >1000000 bytes	TX_CONSENSUS bad-txns-oversize	R-TX-BASE-06	within CheckBlock length check already excludes this
+T04	both	src/consensus/amount.h	25-27	MoneyRange	signed satoshis	0..2100000000000000 inclusive	R-TX-BASE-09,CO-06	-
+T05	both	src/consensus/tx_check.cpp	27-28	CheckTransaction	output <0	TX_CONSENSUS bad-txns-vout-negative	R-TX-BASE-08	-
+T06	both	src/consensus/tx_check.cpp	29-30	CheckTransaction	output >MAX_MONEY	TX_CONSENSUS bad-txns-vout-toolarge	R-TX-BASE-09	-
+T07	both	src/consensus/tx_check.cpp	31-33	CheckTransaction	running sum outside MoneyRange	TX_CONSENSUS bad-txns-txouttotal-toolarge	R-TX-BASE-10	-
+T08	both	src/consensus/tx_check.cpp	41-44	CheckTransaction	duplicate input outpoint	TX_CONSENSUS bad-txns-inputs-duplicate	R-TX-BASE-11	-
+T09	both	src/primitives/transaction.h	31-42	COutPoint::IsNull	null hash AND index 0xffffffff	null prevout	R-TX-BASE-12	-
+T10	both	src/consensus/tx_check.cpp	47-50	CheckTransaction	coinbase scriptSig length outside 2..100	TX_CONSENSUS bad-cb-length	R-TX-BASE-13	-
+T11	both	src/consensus/tx_check.cpp	52-56	CheckTransaction	non-coinbase with any null prevout	TX_CONSENSUS bad-txns-prevout-null	R-TX-BASE-14	-
+B15	both	src/validation.cpp	4163-4174	ContextualCheckBlock	CSV active after candidate parent	cutoff parent MTP, else candidate timestamp	R-TX-113-02,R-TX-113-03,R-TX-113-05	-
+B16	both	src/consensus/tx_verify.cpp	17-22	IsFinalTx	zero locktime or locktime strictly below H for <500000000 else below cutoff	true	R-TX-FINAL-02,R-TX-FINAL-03,R-TX-FINAL-04	-
+B17	both	src/consensus/tx_verify.cpp	32-36	IsFinalTx	locktime unsatisfied	true only for all sequences 0xffffffff	R-TX-FINAL-05	-
+B18	both	src/validation.cpp	4177-4181	ContextualCheckBlock	any nonfinal tx including coinbase	BLOCK_CONSENSUS bad-txns-nonfinal	BO-07,R-TX-FINAL-05	-
+B19	both	src/script/script.h	433-447	CScript::push_int64	height 1..16 or higher	OP_1..OP_16 else push serialized script number	R-BLK-34-04,R-BLK-34-05	-
+B20	both	src/validation.cpp	4184-4191	ContextualCheckBlock	active BIP34 and short or mismatched prefix	BLOCK_CONSENSUS bad-cb-height	R-BLK-34-03,R-BLK-34-07,BO-07	-
+B21	both	src/validation.cpp	4201-4203	ContextualCheckBlock	every admitted body	CheckWitnessMalleation with SegWit active after candidate parent	R-BLK-141-03,BO-08	-
+B22	both	src/consensus/validation.h	147-164	GetWitnessCommitmentIndex	scan coinbase outputs with >=38 bytes and prefix 6a24aa21a9ed	last matching index or no commitment	R-BLK-141-05	-
+B23	both	src/validation.cpp	3904-3917	CheckWitnessMalleation	expected commitment present but input zero stack != one 32-byte item	BLOCK_MUTATED bad-witness-nonce-size	R-BLK-141-08	-
+B24	both	src/consensus/merkle.cpp	76-84	BlockWitnessMerkleRoot	applicable commitment	zero leaf for coinbase plus remaining wtxids, no mutation flag	BO-08,BLK-141:15	-
+B25	both	src/validation.cpp	3922-3933	CheckWitnessMalleation	SHA256d(witness root concatenated with reserved) differs from 32 bytes at offset 6	BLOCK_MUTATED bad-witness-merkle-match	R-BLK-141-09	-
+B26	both	src/validation.cpp	3938-3947	CheckWitnessMalleation	no applicable commitment and any tx has witness	BLOCK_MUTATED unexpected-witness	R-BLK-141-06,R-BLK-141-07	-
+B27	both	src/consensus/validation.h	136-139	GetBlockWeight	body	stripped size times 3 plus full size	BLK-141:16,BO-09	-
+B28	both	src/validation.cpp	4211-4213	ContextualCheckBlock	weight >4000000 after witness check	BLOCK_CONSENSUS bad-blk-weight	BO-09,BLK-141:56	-
+S01	both	src/consensus/tx_verify.cpp	112-124	GetLegacySigOpCount	all tx	sum inaccurate sigops in scriptSig and scriptPubKey	SO-01	-
+S02	both	src/script/script.cpp	313-364	GetScriptOp	push opcode 0..4e	parse direct or LE 1/2/4 length, reject missing length or payload	SO-02	-
+S03	both	src/script/script.cpp	159-181	GetSigOpCount	scan until first malformed push	CHECKSIG variants 1, multisig 20 unless accurate and prior OP_1..16	SO-03	-
+S04	both	src/consensus/tx_verify.cpp	143-152	GetTransactionSigOpCost	coinbase or other tx	legacy x4 only for coinbase, otherwise add enabled P2SH x4	SO-01	-
+S05	both	src/consensus/tx_verify.cpp	126-141	GetP2SHSigOpCount	P2SH prevout in current view	count redeem script sigops	SO-04	-
+S06	both	src/script/script.cpp	183-205	GetSigOpCount	P2SH scriptSig malformed or opcode > OP_16	0, else accurate count of last push data	SO-04	-
+S07	both	src/consensus/tx_verify.cpp	154-162	GetTransactionSigOpCost	non-coinbase	add each input witness sigop count unscaled	SO-01	-
+S08	both	src/script/script.cpp	250-264	IsWitnessProgram	4..42 bytes, version 0..16, exact direct push length	extract version and program	SO-05	-
+S09	both	src/script/script.cpp	266-286	IsPushOnly	malformed push or opcode > OP_16	false, OP_RESERVED passes scanner	SO-02	-
+S10	both	src/script/interpreter.cpp	2141-2165	CountWitnessSigOps	witness disabled or no native or push-only nested witness program	zero, else WitnessSigOps	SO-05	-
+S11	both	src/script/interpreter.cpp	2123-2137	WitnessSigOps	v0 keyhash or v0 scripthash with nonempty stack	1 or accurate count in last witness item, else 0 including v1	SO-05,SO-06	-
+C01	host	src/validation.cpp	2296-2299	ConnectBlock	candidate index	assert non-null and indexed hash matches block	CO-01	-
+C02	both	src/validation.cpp	2317-2326	ConnectBlock	CheckBlock recheck fails	false, mutation escalates FatalError as possible local corruption	CO-01,BO-11	admission must already establish contextual checks
+C03	host	src/validation.cpp	2329-2330	ConnectBlock	working view hash != parent or genesis null	assertion precondition	CO-01	-
+C04	both	src/validation.cpp	2336-2340	ConnectBlock	network genesis	skip UTXO, scripts, reward and undo, set best block unless dry run	CO-02,IN-01,IN-02	IN-01 and IN-02 bind both networks.
+C05	policy	src/validation.cpp	2343-2345	ConnectBlock	assumevalid=0	enable script verification	CO-03	-
+C06	excluded	src/validation.cpp	2352-2379	ConnectBlock	configured assumed-valid ancestor and best-header chain and work/time guards	may skip scripts	CO-03	disallowed for qualification
+C07	main	src/validation.cpp	6208-6212	IsBIP30Repeat	exact height and hash of 91842 or 91880	true, no explicit network test here	R-COIN-30-05	mainnet identity fixed by hash and valid ancestry
+C08	both	src/validation.cpp	2399	ConnectBlock	IsBIP30Repeat	initial enforcement false, otherwise true	R-COIN-30-05,CO-04	-
+C09	both	src/validation.cpp	2456-2459	ConnectBlock	parent has ancestor at BIP34Height with BIP34Hash	disable scan below limit	R-COIN-30-06,R-COIN-30-07	-
+C10	both	src/validation.cpp	2427	ConnectBlock	BIP34_IMPLIES_BIP30_LIMIT	1983702	R-COIN-30-07	-
+C11	both	src/validation.cpp	2464-2473	ConnectBlock	(scan enabled or height >=1983702) and collision in initial parent view	BLOCK_CONSENSUS bad-txns-BIP30, includes all candidate outputs before any spend	R-COIN-30-08,CO-04	-
+C12	both	src/validation.cpp	2476-2482	ConnectBlock	CSV active at candidate	set LOCKTIME_VERIFY_SEQUENCE, then derive script flags	CO-05,R-TX-68-04	-
+C13	both	src/validation.cpp	2259-2263	GetBlockScriptFlags	block hash lookup	default P2SH+WITNESS+TAPROOT, replace before buried flags on exact hash	R-SCR-FLAGS-02,R-SCR-FLAGS-03	separate from SegWit commitment and DEP-09 status
+C14	main	src/kernel/chainparams.cpp	85-88	CMainParams	BIP16 or Taproot exception hash	NONE or P2SH+WITNESS respectively	R-SCR-FLAGS-04,R-SCR-FLAGS-05	-
+C15	both	src/validation.cpp	2266-2285	GetBlockScriptFlags	DERSIG, CLTV, CSV and SegWit active respectively	OR in DERSIG, CLTV, CSV, NULLDUMMY	R-SCR-FLAGS-07,R-SCR-FLAGS-08	-
+C16	both	src/validation.cpp	2521-2538	ConnectBlock	state already invalid or first non-coinbase input check failure	stop loop, forward tx rejection as BLOCK_CONSENSUS	CO-05,CO-06	-
+C17	both	src/coins.cpp	329-339	HaveInputs	non-coinbase	require all prevouts present before per-input checks	CO-06	-
+C18	both	src/consensus/tx_verify.cpp	167-170	CheckTxInputs	missing or spent in current view	TX_MISSING_INPUTS bad-txns-inputs-missingorspent	R-TX-MAT-05,CO-06	unavailable lookup is operational and must stay distinct
+C19	both	src/consensus/tx_verify.cpp	179-182	CheckTxInputs	coinbase depth <100	TX_PREMATURE_SPEND bad-txns-premature-spend-of-coinbase	R-TX-MAT-07	-
+C20	both	src/consensus/tx_verify.cpp	185-189	CheckTxInputs	individual coin or running input sum out of range	TX_CONSENSUS bad-txns-inputvalues-outofrange	R-TX-MAT-08,TX-MAT:41	projection rejects bad individual values as domain errors, not historic valid coin data
+C21	both	src/consensus/tx_verify.cpp	195-199	CheckTxInputs	inputs < outputs	TX_CONSENSUS bad-txns-in-belowout	R-TX-MAT-09	-
+C22	guard	src/consensus/tx_verify.cpp	202-213	CheckTxInputs	fee outside MoneyRange	TX_CONSENSUS bad-txns-fee-outofrange, else return fee	R-TX-MAT-10,TX-MAT:39	unreachable after valid input and output bounds
+C23	guard	src/validation.cpp	2539-2544	ConnectBlock	running fees outside MoneyRange	BLOCK_CONSENSUS bad-txns-accumulated-fee-outofrange	CO-07	guard, no claim of reachable historical fixture
+C24	both	src/validation.cpp	2549-2557	ConnectBlock	input heights from live branch view and !SequenceLocks	BLOCK_CONSENSUS bad-txns-nonfinal	CO-06,R-TX-68-10	different path from absolute locktime
+C25	both	src/consensus/tx_verify.cpp	48-57	CalculateSequenceLocks	unsigned version <2 or flag absent	return (-1,-1)	R-TX-68-04,R-TX-68-05	-
+C26	both	src/consensus/tx_verify.cpp	65-69	CalculateSequenceLocks	disable bit 31	zero scratch height and ignore this input	R-TX-68-07	-
+C27	both	src/consensus/tx_verify.cpp	73-88	CalculateSequenceLocks	time bit 22	maximum of MTP at max(coinHeight-1,0) plus low16*512 minus one	R-TX-68-08	-
+C28	both	src/consensus/tx_verify.cpp	89-91	CalculateSequenceLocks	height type	maximum of coinHeight plus low16 minus one	R-TX-68-09,R-TX-68-02	safe local domain bounded before i32 addition
+C29	both	src/consensus/tx_verify.cpp	97-105	EvaluateSequenceLocks	minimum height >= candidate height or minimum time >= parent MTP	false, else true	R-TX-68-10	-
+C30	both	src/validation.cpp	2565-2569	ConnectBlock	cumulative contextual cost >80000	BLOCK_CONSENSUS bad-blk-sigops	CO-07,SO-01	Legacy sigops precede witness checks. Contextual cost follows.
+C31	host	src/validation.cpp	2064-2081	CheckInputScripts	coinbase or positive execution cache	skip checks	CO-03	outside uncached qualification
+C32	both	src/validation.cpp	2083-2109	CheckInputScripts	non-coinbase checks	snapshot all spent outputs before scheduling per-input checks	CO-10	-
+C33	both	src/validation.cpp	2011-2020	CScriptCheck	VerifyScript with prevout script, amount, witness, flags and tx data	no error or ScriptError with input context	CO-10	Script execution internals separate
+C34	both	src/validation.cpp	2116-2120	CheckInputScripts	synchronous script failure	TX_CONSENSUS block-script-verify-flag-failed (%s) in block mode	CO-10	policy flags use TX_NOT_STANDARD outside block contract
+C35	both	src/validation.cpp	2571-2591	ConnectBlock	script execution enabled and non-coinbase	enqueue checks or run inline, immediate false forwards reason as BLOCK_CONSENSUS	CO-10	-
+C36	both	src/validation.cpp	2593-2597	ConnectBlock	transaction passes synchronous checks	allocate undo for non-coinbase only, call UpdateCoins for each tx	CO-08,CO-11	-
+C37	both	src/validation.cpp	1999-2008	UpdateCoins	non-coinbase	spend all inputs into undo before output insertion for every tx	CO-08,R-LOCAL-OVERLAY-07	-
+C38	both	src/validation.cpp	1836-1846	GetBlockSubsidy	halvings = floor(H/interval)	zero at >=64 else 5000000000 >> halvings	R-BLK-42-03,R-BLK-42-04,R-BLK-42-05	-
+C39	both	src/validation.cpp	2607-2611	ConnectBlock	state valid and coinbase payout > subsidy+fees	BLOCK_CONSENSUS bad-cb-amount	CO-07,BLK-42:39	-
+C40	both	src/validation.cpp	2612-2621	ConnectBlock	queued checks	drain even on failure, set BLOCK_CONSENSUS block-script-verify-flag-failed (%s) only if previously valid, reject invalid	CO-10	serial vs parallel debug reasons differ
+C41	host	src/validation.cpp	2630-2636	ConnectBlock	dry run or undo write failure	true without publishing for dry run, false on write failure	CO-11	-
+C42	host	src/validation.cpp	2645-2651	ConnectBlock	after successful undo write	raise BLOCK_VALID_SCRIPTS if necessary and update private view best hash	CO-11	-
+U01	both	src/coins.cpp	188-191	HaveCoin	entry found and unspent	true, else false	CO-04,CO-06	-
+U02	both	src/coins.cpp	153-175	SpendCoin	missing cache fetch or found	false if absent, else move coin then erase fresh entry or mark spent dirty	CO-08,COIN-VIEW:16	caller ensures unspent before spending
+U03	both	src/coins.cpp	142-150	AddCoins	default check_for_overwrite false	pass coinbase flag as overwrite permission, set txid:vout, height and coinbase identity	CO-09,COIN-VIEW:16	Stop activation without an invalid-block verdict for unexpected overwrite.
+U04	both	src/script/script.h	563-566	IsUnspendable	first byte OP_RETURN or length >10000	true	R-COIN-VIEW-03,COIN-VIEW:65	Scan first. Bypass projected insertion above 10001 bytes.
+U05	both	src/coins.cpp	89-98	AddCoin	unspendable or conflicting live entry in this cache without overwrite permission	skip unspendable before insertion, else logic_error on such conflict	CO-09,R-COIN-VIEW-04	Stop activation without an invalid-block verdict for unexpected overwrite.
+U06	both	src/coins.cpp	100-122	AddCoin	insertion over DIRTY spent entry	preserve spentness through flush, do not mark fresh	CO-09	-
+U07	host	src/coins.cpp	215-252	BatchWrite	fresh spent child or fresh child over live parent	avoid propagating fresh spent additions, logic_error for inconsistent fresh child	CO-09	local overlay needs equivalent effect only
+U08	host	src/validation.cpp	2182-2190	DisconnectBlock	undo read fails or txundo count != tx count minus one	DISCONNECT_FAILED	COIN-VIEW:18,R-LOCAL-OVERLAY-11	-
+U09	main	src/validation.cpp	2198-2207	DisconnectBlock	exact original 91722 or 91812 height and hash, coinbase only	suppress output mismatch flag	COIN-30:19,COIN-VIEW:18	Distinguish original from repeat and reconstruct both repeat crossings.
+U10	both	src/validation.cpp	2210-2222	DisconnectBlock	reverse tx order, output absent or contents, height or coinbase flag differ	mark unclean outside original exception, skip unspendables	COIN-VIEW:18,R-LOCAL-OVERLAY-04	Distinguish original from repeat and reconstruct both repeat crossings.
+U11	both	src/validation.cpp	2224-2237	DisconnectBlock	non-coinbase undo size != vin count	DISCONNECT_FAILED, else restore in reverse input order and propagate failure or unclean	COIN-VIEW:18,R-LOCAL-OVERLAY-04	-
+U12	host	src/validation.cpp	2150-2163	ApplyTxInUndo	legacy undo height zero	recover metadata from another unspent output with same txid or DISCONNECT_FAILED	COIN-VIEW:18	-
+U13	host	src/validation.cpp	2150-2171	ApplyTxInUndo	coin already exists	overwrite and DISCONNECT_UNCLEAN else DISCONNECT_OK if metadata available	COIN-VIEW:18	-
+U14	both	src/validation.cpp	2241-2244	DisconnectBlock	after reverse application	private best hash becomes parent, return DISCONNECT_OK or DISCONNECT_UNCLEAN	R-COIN-30-09,R-COIN-VIEW-08,R-LOCAL-OVERLAY-11	Distinguish original from repeat and reconstruct both repeat crossings.
+U15	host	src/validation.cpp	2936-2949	DisconnectTip	missing body or disconnect != DISCONNECT_OK	false, do not flush this overlay	COIN-VIEW:18,R-LOCAL-OVERLAY-11	-
+F01	host	src/node/blockstorage.cpp	248-251	AddToBlockIndex	new best header strictly greater work	update best header independently of active tip	HDR-WORK:21,R-LOCAL-SEL-03	-
+F02	host	src/node/blockstorage.cpp	174-191	CBlockIndexWorkComparator	order tip candidates	greatest work, lowest sequence ID, pointer tie-breaker	R-LOCAL-SEL-02	Subcoin retains incumbent then compares raw hashes on a tie.
+F03	host	src/validation.cpp	3153-3156	FindMostWorkChain	candidate set empty	return null, else consider highest ranked	R-LOCAL-SEL-02	-
+F04	host	src/validation.cpp	3170-3199	FindMostWorkChain	failed ancestor or missing non-active branch data	exclude path, mark failed descendants or track missing links for future retry	R-LOCAL-SEL-04	-
+F05	host	src/validation.cpp	3227-3244	ActivateBestChainStep	candidate fork differs	disconnect to fork, stop on disconnect failure	R-LOCAL-SEL-05,R-LOCAL-OVERLAY-03	-
+F06	host	src/validation.cpp	3046-3053	ConnectTip	wrong parent or block read failure	assert parent, FatalError on read failure	CO-01,R-LOCAL-SEL-06	-
+F07	host	src/validation.cpp	3066-3086	ConnectTip	ConnectBlock fails under reset guard	InvalidBlockFound only if invalid, discard speculative changes, flush after success	CO-11	-
+F08	host	src/validation.cpp	3094-3110	ConnectTip	FlushStateToDisk IF_NEEDED fails	false, otherwise update active chain tip	CO-11,R-LOCAL-SEL-06	local publication requires its own durability evidence
+F09	host	src/validation.cpp	3266-3283	ActivateBestChainStep	connect rejects invalid candidate or signals system error	mark invalid path unless mutated and reselect, system failure returns false	R-LOCAL-SEL-04,R-LOCAL-SEL-05	Subcoin retains incumbent then compares raw hashes on a tie.
+U16	both	src/coins.h	556	AddCoins	default call from UpdateCoins	check=false, coinbase controls overwrite flag	CO-09	Stop activation without an invalid-block verdict for unexpected overwrite.
+N14	both	src/consensus/consensus.h	12-21	consensus limits	buffer size vs consensus	4000000 serialized buffer, 4000000 weight, 80000 sigop cost, maturity 100, scale 4	BO-06,CO-06,SO-01	buffer limits must not change permanent-invalid classification
+B29	both	src/script/script.h	341-372	CScriptNum::serialize	BIP34 positive height	minimal LE with sign byte when most significant high bit set	R-BLK-34-05	-
+A12	host	src/validation.cpp	4464-4477	ProcessNewBlock	activation returns success	system operation success can include a rejected or non-selected side branch	BO-01,CO-11	Subcoin retains incumbent then compares raw hashes on a tie.
+N15	regtest	src/kernel/chainparams.h	154	RegTestOptions	no overrides	enforce_bip94 false	BO-12	-
+N16	both	src/consensus/params.h	139-154	DeploymentHeight	buried deployment	HEIGHTINCB, CLTV, DERSIG, CSV, SEGWIT use respective network height	R-DEP-90-02,R-DEP-90-03	-
+N17	both	src/chain.h	29	MAX_FUTURE_BLOCK_TIME	future clock allowance	7200 seconds	R-HDR-TIME-08	-
+N18	both	src/script/script.h	47	LOCKTIME_THRESHOLD	absolute locktime	500000000 is first time value	R-TX-FINAL-04	-
+N19	both	src/primitives/transaction.h	93-114	CTxIn	relative locks	disable bit 31, time bit 22, low16 mask, shift 9	R-TX-68-07,R-TX-68-08	-
+N20	wire	src/serialize.h	32-35	MAX_SIZE	range checked vectors	max 33554432, allocation increment limit 5000000	DEC-02,DEC-10	-
+N21	both	src/consensus/amount.h	11-15	CAmount	monetary unit	signed i64, COIN = 100000000	R-BLK-42-05	Header version is H18, amount constant is N21.
+SC-A01	script-caller	src/validation.cpp	2336-2340	ConnectBlock	genesis exact hash	skip input scripts and UTXO processing	CO-02	Genesis-only bypass
+SC-A02	script-caller	src/validation.cpp	2342-2380	ConnectBlock	assumed ancestor with work and depth guards	Core may skip checks	CO-03	Disallow assumevalid during qualification
+SC-A03	script-caller	src/validation.cpp	2247-2264	GetBlockScriptFlags	start P2SH WITNESS TAPROOT then lookup actual block hash	replace entire initial set on exact exception	R-SCR-FLAGS-02,R-SCR-FLAGS-03	Require actual hash binding
+SC-A04	script-caller	src/kernel/chainparams.cpp	85-88	mainnet parameters	BIP16 exception or Taproot exception	none or P2SH WITNESS respectively	R-SCR-FLAGS-04,R-SCR-FLAGS-05	Exercise sibling at same height
+SC-A05	script-caller	src/kernel/chainparams.cpp	91-94	mainnet parameters	363725 388381 419328 481824 inclusive	DERSIG CLTV CSV NULLDUMMY in that order	R-SCR-FLAGS-07	Separate block commitment checks
+SC-A06	script-caller	src/kernel/chainparams.cpp	568-573	regtest defaults	DERSIG CLTV CSV at 1 and Segwit at 0	all four active on positive heights	R-SCR-FLAGS-06,R-SCR-FLAGS-08	Genesis bypasses these scripts
+SC-A07	script-caller	src/validation.cpp	2266-2285	GetBlockScriptFlags	candidate deployments active after substitution	OR DERSIG CLTV CSV NULLDUMMY	R-SCR-FLAGS-07,R-SCR-FLAGS-08	Local byte mask differs from Core enum
+SC-A08	script-caller	src/policy/policy.h	104-134	policy flags	standard relay adds stricter bits	exclude those bits from block checking	SIG-02,WIT-12	Do not reuse fixed mandatory set for preactivation
+SC-A09	script-caller	src/validation.cpp	2482-2482	ConnectBlock	candidate index	derive script flags once	CO-05,R-SCR-FLAGS-03	Bind candidate ancestry through reorg
+SC-A10	script-caller	src/validation.cpp	2554-2569	ConnectBlock	relative lock failure then excessive cumulative cost	bad-txns-nonfinal then bad-blk-sigops	CO-06,CO-07,SO-01	Require combined error ordering
+SC-A11	script-caller	src/validation.cpp	2571-2597	ConnectBlock	noncoinbase with checks enabled	enqueue or check before UpdateCoins	CO-08,CO-10	Queued work must use pinned prevouts
+SC-A12	script-caller	src/validation.cpp	2064-2081	CheckInputScripts	coinbase or full-script cache hit on witness hash and flags	skip evaluation	CO-03	Cold and warm equivalence. Prefer cold
+SC-A13	script-caller	src/validation.cpp	2083-2095	CheckInputScripts	no prepared spent outputs	read every prevout in vin order then initialize	CO-10	Absent spent data is a caller fault here
+SC-A14	script-caller	src/validation.cpp	2097-2130	CheckInputScripts	per input use full tx and corresponding spent output	enqueue or fail immediately. Cache only eligible success	CO-10	Cache insertion differs for queued work
+SC-A15	script-caller	src/validation.cpp	2011-2021	CScriptCheck	bind indexed scriptSig witness spent script and amount	call VerifyScript and preserve failure	CO-10,WIT-02	Prove input index and amount correspondence
+SC-A16	script-caller	src/validation.cpp	2607-2621	ConnectBlock	bad reward then queued error if still valid	preserve first prior failure and drain jobs	CO-07,CO-10	Avoid assuming Core parallel error order equals serial
+SC-A17	script-caller	src/script/sigcache.cpp	63-84	CachingTransactionSignatureChecker	hit or miss on signature tuple	reuse success or verify then optionally store	CO-03	Omit or prove cache-key equivalence
+SC-A18	script-caller	src/script/sigcache.h	63-70	CachingTransactionSignatureChecker	validation constructs checker	ASSERT_FAIL on missing data	CO-10	Distinguish internal absence from invalid signatures
+SC-B01	script-helper	src/script/script.h	496-505	CScript.GetOp	data or no-data overload	delegate to same GetScriptOp	R-SCR-BASE-01,SO-02	Check both modes
+SC-B02	script-helper	src/script/script.cpp	313-333	GetScriptOp	clear data and advance opcode if available	EOF false or direct payload length 0..75	R-SCR-BASE-01,SO-02	Capture cursor on failures
+SC-B03	script-helper	src/script/script.cpp	334-353	GetScriptOp	PUSHDATA1/2/4 requires 1/2/4 bytes LE	short length false after opcode only	R-SCR-BASE-01,SO-02	Legacy malformed digest depends on cursor
+SC-B04	script-helper	src/script/script.cpp	354-363	GetScriptOp	insufficient payload after length	false before advancing payload else copy and advance	R-SCR-BASE-01,SO-02	Different callers reject or stop
+SC-B05	script-helper	src/script/script.cpp	373-396	CheckMinimalPush	empty small number negative-one or overlong prefix	policy requires shortest representation	R-SCR-BASE-06	Minimal push threshold vectors are policy
+SC-B06	script-helper	src/script/script.cpp	224-231	IsPayToScriptHash	23 bytes a9 14 hash20 87	classify exact P2SH only	R-SCR-16-02,WIT-03	Near-match comparison
+SC-B07	script-helper	src/script/script.cpp	250-264	IsWitnessProgram	4..42 bytes OP_0 or OP_1..16 then exact direct length	extract version and program otherwise false	WIT-03,SO-05	Nonminimal length is not a program
+SC-B08	script-helper	src/script/script.cpp	216-222	IsPayToAnchor	version 1 two bytes 4e73	recognize pay-to-anchor	WIT-03,WIT-11	Wrapped policy path differs
+SC-B09	script-helper	src/script/script.cpp	266-286	IsPushOnly	decode failure or opcode greater than OP_16	false. OP_RESERVED still passes	R-SCR-16-05,R-SCR-16-06,WIT-02	Parsing alone grants no validity
+SC-B10	script-helper	src/script/script.h	245-269	CScriptNum	oversize or prohibited redundant sign	throw scriptnum_error	R-SCR-BASE-07,OP-E06	Limit 4 unless CLTV or CSV 5
+SC-B11	script-helper	src/script/script.h	341-372	CScriptNum.serialize	zero or nonzero with high sign bit	empty or minimal signed magnitude	OP-E06,OP-E07	Five-byte arithmetic output may be data
+SC-B12	script-helper	src/script/script.h	375-390	CScriptNum.set_vch	empty or little endian sign magnitude	zero including negative zero else signed value	R-SCR-BASE-07,R-SCR-65-05,R-SCR-112-06	Do not impose policy minimality
+SC-B13	script-helper	src/script/interpreter.cpp	36-49	CastToBool	first nonzero is final 80 or all bytes zero	false otherwise true	R-SCR-BASE-10,OP-E03	Integer and boolean decoding differ
+SC-B14	script-helper	src/script/interpreter.cpp	229-255	FindAndDelete	empty pattern or exact pushes at opcode boundaries	remove repeated matches and preserve malformed suffix	SIG-03	Keep separate from signature serialization cursor
+SC-B15	script-helper	src/script/script.cpp	365-371	IsOpSuccess	exact opcode set including 80 and 98 decimal	Tapscript early success classifier	R-SCR-342-04,WIT-10	Do not match pushed payloads
+SC-B16	script-helper	src/script/script.h	563-566	IsUnspendable	first byte OP_RETURN or length over 10000	skip coin insertion	CO-09	Do not apply to witness scripts
+SC-V01	verify-script	src/script/interpreter.cpp	2002-2014	VerifyScript	no witness then optional SIGPUSHONLY precheck	substitute empty then reject nonpush when flagged	WIT-02,R-SCR-BASE-10	Policy precheck precedes evaluation
+SC-V02	verify-script	src/script/interpreter.cpp	2015-2026	VerifyScript	run scriptSig then scriptPubKey in BASE	preserve main stack and copy after first for P2SH	WIT-02,R-SCR-BASE-10	Do not concatenate scripts
+SC-V03	verify-script	src/script/interpreter.cpp	2027-2030	VerifyScript	empty or false top after base scriptPubKey	reject before bare witness dispatch	WIT-02,R-SCR-BASE-10	False program bytes preempt witness errors
+SC-V04	verify-script	src/script/interpreter.cpp	2032-2049	VerifyScript	bare program with WITNESS	require empty scriptSig then dispatch and resize to one	WIT-04,R-SCR-BASE-11	V1 enabled flag is a distinct check
+SC-V05	verify-script	src/script/interpreter.cpp	2051-2069	VerifyScript	P2SH enabled and matched	require push-only then restore copied stack and pop redeemScript	WIT-05,R-SCR-16-07	Base failure precedes P2SH push-only
+SC-V06	verify-script	src/script/interpreter.cpp	2070-2076	VerifyScript	redeemScript BASE failure empty or false top	reject before wrapped witness	WIT-05,R-SCR-BASE-11	Wrong hash suppresses wrapped checks
+SC-V07	verify-script	src/script/interpreter.cpp	2077-2095	VerifyScript	wrapped witness	require exact single push then dispatch with is_p2sh and resize	WIT-05,R-SCR-BASE-11	Nonminimal encoding can pass IsPushOnly
+SC-V08	verify-script	src/script/interpreter.cpp	2096-2108	VerifyScript	optional CLEANSTACK with dependencies	require one remaining item	WIT-06	Witness implicit cleanstack is separate
+SC-V09	verify-script	src/script/interpreter.cpp	2109-2121	VerifyScript	WITNESS enabled with unused nonempty stack	reject unexpected witness else return success	WIT-06,R-SCR-BASE-11	One empty item differs from zero items
+SC-E01	eval-script	src/script/interpreter.cpp	407-435	EvalScript	BASE v0 TAPSCRIPT only. Reset altstack conditionals and separator	BASE and v0 reject over 10000 bytes	R-SCR-BASE-02,R-SCR-342-15	Key path never runs EvalScript
+SC-E02	eval-script	src/script/interpreter.cpp	439-455	EvalScript	decode failure then push >520 then BASE/v0 count >201	stop on first error even in inactive branch	R-SCR-BASE-01,R-SCR-BASE-02,R-SCR-BASE-04	Precedence requires compound tests
+SC-E03	eval-script	src/script/interpreter.cpp	457-476	EvalScript	disabled opcode or forbidden BASE separator	reject even if inactive	R-SCR-BASE-03,R-SCR-BASE-04	Tapscript prescan may exit before here
+SC-E04	eval-script	src/script/interpreter.cpp	478-485	EvalScript	active push with minimality policy or inactive noncontrol	check minimal then push or skip. VERIF and VERNOTIF dispatch	R-SCR-BASE-04,R-SCR-BASE-06,OP-E01	Inactive reserved controls must reach BAD_OPCODE
+SC-E05	eval-script	src/script/interpreter.cpp	489-519	EvalScript	active small integer or OP_NOP	push number or no effect	R-SCR-BASE-06,OP-E01,OP-E02	Differentiate OP_RESERVED
+SC-E06	eval-script	src/script/interpreter.cpp	522-558	EvalScript.CLTV	flag absent else stack depth then 5-byte operand and sign	NOP or evaluate CheckLockTime without popping	R-SCR-65-02,R-SCR-65-03,R-SCR-65-04,R-SCR-65-06	Caller stack required
+SC-E07	eval-script	src/script/interpreter.cpp	1754-1778	CheckLockTime	height/time class mismatch operand too high or input final	false else true	R-SCR-65-07,R-SCR-65-08	Do not infer absolute transaction finality
+SC-E08	eval-script	src/script/interpreter.cpp	561-592	EvalScript.CSV	flag absent else depth 5-byte sign and operand disable bit	NOP or evaluate CheckSequence without popping	R-SCR-112-03,R-SCR-112-04,R-SCR-112-05,R-SCR-112-07	Disable bit is after sign
+SC-E09	eval-script	src/script/interpreter.cpp	1782-1826	CheckSequence	version below 2 or input disabled or masked type/value mismatch	false else true	R-SCR-112-08,R-SCR-112-09,R-SCR-112-10	Input disable differs from operand disable
+SC-E10	eval-script	src/script/interpreter.cpp	595-601	EvalScript.NOP	NOP1 or NOP4..10	policy discouragement or no effect	OP-E02	Exclude policy from block mask
+SC-E11	eval-script	src/script/interpreter.cpp	603-635	EvalScript.IF	active requires item. Tapscript and optional v0 minimal condition	consume active condition else push false frame	R-SCR-BASE-05,R-SCR-342-11	Test empty stack before MINIMALIF
+SC-E12	eval-script	src/script/interpreter.cpp	637-651	EvalScript.ELSE/ENDIF	condition stack empty	reject else toggle or pop top	R-SCR-BASE-05	Nested inactive toggle
+SC-E13	eval-script	src/script/interpreter.cpp	653-671	EvalScript.VERIFY/RETURN	empty or false VERIFY or active RETURN	underflow or reject. True VERIFY consumes	OP-E03	Inactive RETURN skipped
+SC-E14	eval-script	src/script/interpreter.cpp	677-693	EvalScript.altstack	require source item	move main to alternate or inverse	OP-E04	Distinguish altstack underflow
+SC-E15	eval-script	src/script/interpreter.cpp	695-764	EvalScript.multi-stack	2DROP 2DUP 3DUP 2OVER 2ROT 2SWAP	check 2 2 3 4 6 4 items then transform	OP-E04	Exact ordering and combined stack cap
+SC-E16	eval-script	src/script/interpreter.cpp	766-821	EvalScript.stack	IFDUP DEPTH DROP DUP NIP OVER	depth and truth guard before transform	OP-E04	Check negative-zero IFDUP
+SC-E17	eval-script	src/script/interpreter.cpp	823-839	EvalScript.PICK/ROLL	at least two items then pop bounded index	reject negative or >= remaining count else copy or move	OP-E04	Depth before number decode
+SC-E18	eval-script	src/script/interpreter.cpp	841-881	EvalScript.stack	ROT SWAP TUCK SIZE	require 3 2 2 1 items then transform	OP-E04	SIZE retains operand
+SC-E19	eval-script	src/script/interpreter.cpp	887-913	EvalScript.EQUAL	compare two raw byte strings	push bool or VERIFY consumes true and rejects false	OP-E05	Byte equality differs from numeric equality
+SC-E20	eval-script	src/script/interpreter.cpp	919-943	EvalScript.unary	one number for 1ADD 1SUB NEGATE ABS NOT 0NOTEQUAL	replace with serialized numeric result	OP-E06	Arithmetic overflow can yield five-byte output
+SC-E21	eval-script	src/script/interpreter.cpp	945-1000	EvalScript.binary	two numbers for arithmetic boolean relation min max	serialize result or NUMEQUALVERIFY requires true	OP-E07	Decode order and signed comparison
+SC-E22	eval-script	src/script/interpreter.cpp	1002-1016	EvalScript.WITHIN	three numbers x min max	push min <= x < max	OP-E07	Upper endpoint excluded
+SC-E23	eval-script	src/script/interpreter.cpp	1022-1046	EvalScript.hash	one byte vector	RIPEMD160 SHA1 SHA256 HASH160 HASH256 verbatim	OP-E08	Digest order and composition
+SC-E24	eval-script	src/script/interpreter.cpp	1048-1057	EvalScript.CODESEPARATOR	executed only	move byte start and save zero-based opcode index	SIG-03,OP-E09,R-SCR-342-16	Count inactive opcodes not push bytes
+SC-E25	eval-script	src/script/interpreter.cpp	1217-1224	EvalScript.end-step	unhandled opcode or combined depth >1000	BAD_OPCODE or STACK_SIZE	R-SCR-BASE-08,R-SCR-BASE-02	Check after every step
+SC-E26	eval-script	src/script/interpreter.cpp	1226-1239	EvalScript.exit	scriptnum_error then other exceptions then open condition	SCRIPTNUM or UNKNOWN_ERROR or UNBALANCED_CONDITIONAL else OK	R-SCR-BASE-05,R-SCR-BASE-07,SIG-12	Specify operational fault disposition separately
+SC-S01	signature	src/script/interpreter.cpp	1059-1082	EvalScript.CHECKSIG	require two items and EvalChecksig completion	consume key and signature then push bool or VERIFY consumes true	SIG-07,R-SCR-342-12,R-SCR-342-14	Clarify no VERIFY result after two pops
+SC-S02	signature	src/script/interpreter.cpp	1084-1103	EvalScript.CHECKSIGADD	Tapscript only then require three and decode second item	check signature then consume three and push n plus bool	SIG-08,R-SCR-342-12	Number error precedes signature budget
+SC-S03	signature	src/script/interpreter.cpp	1105-1128	EvalScript.MULTISIG	Tapscript forbidden else key count 0..20 and remaining op budget	reject before checking availability of keys	SIG-09,R-SCR-342-10	Op-count precedes key underflow
+SC-S04	signature	src/script/interpreter.cpp	1130-1136	EvalScript.MULTISIG	read signature count 0..K then require K+M+3 total	reject bad count or missing dummy	SIG-09	Check zero signatures and absent dummy
+SC-S05	signature	src/script/interpreter.cpp	1139-1150	EvalScript.MULTISIG	all supplied signatures in BASE top down	delete exact pushes then enforce CONST_SCRIPTCODE policy	SIG-10,SIG-03	Test same bytes used as key
+SC-S06	signature	src/script/interpreter.cpp	1152-1181	EvalScript.MULTISIG	remaining signatures and candidate keys	encode-check visited pair only. Advance key always and signature on match	SIG-10	Stop immediately when remaining signatures exceed keys
+SC-S07	signature	src/script/interpreter.cpp	1184-1191	EvalScript.MULTISIG	failed match and NULLFAIL with nonempty signature	policy failure before dummy check	SIG-11	Check skipped signatures
+SC-S08	signature	src/script/interpreter.cpp	1199-1205	EvalScript.MULTISIG	missing extra item or nonempty dummy under NULLDUMMY	reject else pop and push bool	SIG-11,R-SCR-147-03,R-SCR-147-04	Nonempty zero is not empty
+SC-S09	signature	src/script/interpreter.cpp	1207-1214	EvalScript.MULTISIGVERIFY	result false	reject else pop true	SIG-11	Check cleanup on success
+SC-S10	signature	src/script/interpreter.cpp	392-405	EvalChecksig	BASE or v0 versus Tapscript	dispatch ECDSA or Tapscript. TAPROOT unreachable	SIG-01	Caller ensures valid version
+SC-S11	signature	src/script/interpreter.cpp	321-345	EvalChecksigPreTapscript	BASE optionally deletes push. Check signature before pubkey	encoding error aborts. False predicate normal unless NULLFAIL	SIG-05	Separate fatal failure from false result
+SC-S12	signature	src/script/interpreter.cpp	357-372	EvalChecksigTapscript	nonempty sig costs 50 first. Key empty always fails	32-byte key and nonempty sig requires valid Schnorr	SIG-06,R-SCR-342-13,R-SCR-342-14	Underbudget outranks empty key
+SC-S13	signature	src/script/interpreter.cpp	373-385	EvalChecksigTapscript	unknown nonempty key length	policy may reject else keep signature nonempty predicate	SIG-06,R-SCR-342-13	No Schnorr for unknown key
+SC-S14	signature	src/script/interpreter.cpp	64-96	pubkey helpers	compressed or uncompressed prefix and width	test encoding without curve validation	SIG-04	Strict flags only
+SC-S15	signature	src/script/interpreter.cpp	122-142	IsValidSignatureEncoding	length 9..73 envelope and R S lengths	reject malformed envelope before indexing components	R-SCR-66-04,R-SCR-66-05,R-SCR-66-06,R-SCR-66-07	Guard DER indexing
+SC-S16	signature	src/script/interpreter.cpp	145-170	IsValidSignatureEncoding	component tag nonempty nonnegative minimal padding	both required for strict DER	R-SCR-66-08,R-SCR-66-09,R-SCR-66-10,R-SCR-66-11	Structural check excludes signature verification
+SC-S17	signature	src/script/interpreter.cpp	173-199	low S and hash type	policy low-S rechecks DER. Defined type strips ACP bit	high S or masked type outside 1..3 fails policy	SIG-04	Block rules permit other legacy type bytes
+SC-S18	signature	src/script/interpreter.cpp	201-216	CheckSignatureEncoding	empty signature else DER low-S then defined type by flags	empty bypasses encoding only	R-SCR-66-03,R-SCR-66-12,SIG-04	Empty valid encoding still verifies false
+SC-S19	signature	src/script/interpreter.cpp	218-227	CheckPubKeyEncoding	STRICTENC then v0 WITNESS_PUBKEYTYPE	reject disallowed encodings under policy	SIG-04	Do not apply as block flags
+SC-S20	signature	src/script/interpreter.cpp	1692-1714	CheckECDSASignature	invalid key shape or empty signature	false else split last byte and hash. Negative v0 amount means missing data	SIG-05,SH-07	Caller must supply actual prevout amount
+SC-S21	signature	src/pubkey.cpp	45-149	ecdsa_signature_parse_der_lax	bound long sequence and integer lengths	structural error fails. Ignore trailing bytes	SH-06	Test pre-BIP66 and post-BIP66 separately
+SC-S22	signature	src/pubkey.cpp	152-185	ecdsa_signature_parse_der_lax	strip value zeros then overflow or invalid compact	invalid signature sentinel still fails verification	SH-06	Parse success is not signature success
+SC-S23	signature	src/pubkey.cpp	283-298	CPubKey.Verify	parse key then lax signature and normalize high S	verify supplied raw digest using trusted primitive	SH-07	Adapter parity and encoding under actual flags
+SC-S24	signature	src/pubkey.cpp	424-430	CPubKey.CheckLowS	lax parse failure or normalization required	reject under low-S policy	SIG-04	Never infer block failure from relay
+SC-H01	legacy-v0	src/script/interpreter.h	29-39	sighash constants	legacy and v0 mask 1f. Taproot masks 03 and 80	distinguish default from explicit ALL	R-SCR-143-03,SH-02,R-SCR-342-17	Same flags do not imply same digest
+SC-H02	legacy-v0	src/script/interpreter.cpp	1600-1612	SignatureHash	BASE SINGLE without matching output	return little-endian one without hashing	SH-03	Invalid input index is a caller fault
+SC-H03	legacy-v0	src/script/interpreter.cpp	1265-1292	SerializeScriptCode	BASE remove only decoded code separators	length excludes separators and write bytes through final GetOp cursor	SH-02,SH-04	See SH-cursor and SH-short for the partially parsed suffix
+SC-H04	legacy-v0	src/script/interpreter.cpp	1296-1343	CTransactionSignatureSerializer	ACP NONE SINGLE and current input choice	serialize selected inputs sequences null outputs and locktime	SH-05	Noncurrent scripts empty
+SC-H05	legacy-v0	src/script/interpreter.cpp	1572-1597	SigHashCache	slot and exact script code hit	reusable midstate excluding hash type	SH-05	No reuse across checker contexts
+SC-H06	legacy-v0	src/script/interpreter.cpp	1614-1621	SignatureHash	cache hit	append exact 32-bit hash type before double hash	SH-05	Require cold parity
+SC-H07	legacy-v0	src/script/interpreter.cpp	1348-1397	precomputed hash helpers	ordered prevouts sequences outputs spent amounts and scripts	single hashes over serialized components	R-SCR-143-04,R-SCR-143-05,R-SCR-143-06,WIT-09	See TD-03 for exact spent outputs
+SC-H08	legacy-v0	src/script/interpreter.cpp	1401-1452	PrecomputedTransactionData.Init	nonempty spends align by vin. Witness classification selects precomputation	cache single hashes and v0 double hashes separately	CO-10,R-SCR-143-04,WIT-09	Heuristic never grants validation
+SC-H09	legacy-v0	src/script/interpreter.cpp	1623-1643	SignatureHash.v0	ACP zeros hashPrevouts. ACP, NONE or SINGLE zeros hashSequence	double-hash selected outputs or zero for unmatched SINGLE	R-SCR-143-04,R-SCR-143-05,R-SCR-143-06,R-SCR-143-07	Compare against legacy one and Taproot failure
+SC-H10	legacy-v0	src/script/interpreter.cpp	1645-1676	SignatureHash	v0 serialized fields including amount else legacy serializer	append hash type then double hash	R-SCR-143-08,R-SCR-143-09,R-SCR-143-10,SH-05	v0 preserves script separators after byte cursor
+SC-H11	legacy-v0	src/script/interpreter.cpp	1470-1480	HandleMissingData	ASSERT_FAIL versus FAIL	caller invariant violation or helper false	CO-10	Production cannot treat missing context as valid or invalid spend
+SC-T01	schnorr	src/script/interpreter.cpp	1717-1741	CheckSchnorrSignature	require 64 or 65 bytes. 65th byte must not be zero	default implicit only. Bad digest type precedes signature failure	R-SCR-342-17,WIT-09	See TD-04 and TD-05
+SC-T02	schnorr	src/script/interpreter.cpp	1483-1505	SignatureHashSchnorr	TAPROOT ext=0 or TAPSCRIPT ext=1 key version=0	require valid index and spent-output data	R-SCR-342-16,WIT-09,TD-03,TD-04,TD-05	Defer unavailable data under TD-03
+SC-T03	schnorr	src/script/interpreter.cpp	1466-1468	tagged hash domains	TapSighash TapLeaf TapBranch	separate hash streams	WIT-09,R-SCR-342-16	Pin exact byte tags
+SC-T04	schnorr	src/script/interpreter.cpp	1507-1517	SignatureHashSchnorr	tagged hash begins epoch byte 00 and raw hash type	allow 00..03 or 81..83 only. Implicit DEFAULT selects ALL	R-SCR-342-17,WIT-09,TD-03,TD-04,TD-05	TD-04 rejects 04 and 80
+SC-T05	schnorr	src/script/interpreter.cpp	1520-1530	SignatureHashSchnorr	version locktime. Non-ACP adds prevouts amounts scripts sequences	ALL or DEFAULT also adds hash of outputs	WIT-09,R-SCR-342-16,TD-03,TD-04,TD-05	TD-04 fixes the order
+SC-T06	schnorr	src/script/interpreter.cpp	1533-1546	SignatureHashSchnorr	spend type = 2*ext + annex. ACP includes outpoint spent output sequence	else index u32 LE. Append annex hash when present	R-SCR-341-04,R-SCR-342-16,WIT-08,TD-03,TD-04,TD-05	Test two inputs changing another prevout amount
+SC-T07	schnorr	src/script/interpreter.cpp	1549-1557	SignatureHashSchnorr	SINGLE requires output at index	absent fails hash type. Else append single SHA256 of output	R-SCR-342-17,WIT-09,TD-03,TD-04,TD-05	No unmatched SINGLE rule in SCR-341/342
+SC-T08	schnorr	src/script/interpreter.cpp	1560-1569	SignatureHashSchnorr	Tapscript only appends leaf hash key version and separator position	return single tagged SHA256	R-SCR-342-16,WIT-09,TD-03,TD-04,TD-05	Key path must omit entire extension
+SC-T09	schnorr	src/pubkey.cpp	236-242	XOnlyPubKey.VerifySchnorr	parse x-only key then verify exactly 32 message bytes	trusted primitive returns true or false	R-SCR-340-02,R-SCR-340-03,R-SCR-340-06	Supplied-message tests cannot prove message construction
+SC-W01	witness	src/script/interpreter.cpp	1917-1936	VerifyWitnessProgram	v0 32 bytes requires final witness script	check its single SHA256 then execute with remaining stack	WIT-07	Commitment failure before stack-item bounds
+SC-W02	witness	src/script/interpreter.cpp	1937-1946	VerifyWitnessProgram	v0 20 bytes requires two witness items	run synthetic P2PKH script. Other lengths invalid	WIT-07	Test wrong lengths and item counts
+SC-W03	witness	src/script/interpreter.cpp	1947-1950	VerifyWitnessProgram	bare v1 32 bytes	disabled TAPROOT succeeds first else require witness	WIT-08,R-SCR-341-02,R-SCR-341-03	Do not trigger on wrapped v1
+SC-W04	witness	src/script/interpreter.cpp	1951-1959	VerifyWitnessProgram	two or more items and final item begins 50 hex	strip annex and single hash length-prefixed bytes	WIT-08,R-SCR-341-04	Bind annex in signature message
+SC-W05	witness	src/script/interpreter.cpp	1960-1965	VerifyWitnessProgram	one item after optional annex	require checker success under TAPROOT	WIT-09,R-SCR-341-05	Projected key path action omits verification
+SC-W06	witness	src/script/interpreter.cpp	1966-1977	VerifyWitnessProgram	pop control and script then require 33+32m bytes for m=0..128	reject length or wrong commitment before leaf dispatch	WIT-09,R-SCR-341-06,R-SCR-341-07	Mock commitment flag cannot prove tweak
+SC-W07	witness	src/script/interpreter.cpp	1872-1886	ComputeTapleafHash and ComputeTapbranchHash	masked leaf version plus CompactSize script or two sorted hashes	single tagged leaf or branch hash	WIT-09,R-SCR-341-07	Order by unsigned bytes
+SC-W08	witness	src/script/interpreter.cpp	1888-1915	VerifyTaprootCommitment	fold all control siblings starting from leaf	check program against tweaked internal key and parity	WIT-09,R-SCR-341-07	Use original leaf for signing
+SC-W09	witness	src/pubkey.cpp	244-263	CheckTapTweak	parse internal x-only key and hash key plus Merkle root	trusted tweak-add check including parity	WIT-09,R-SCR-341-07	Invalid internal key must fail before leaf dispatch
+SC-W10	witness	src/script/interpreter.cpp	1978-1989	VerifyWitnessProgram	verified leaf c0 gets full serialized witness size plus 50	execute Tapscript else accept unknown leaf unless discouraged	WIT-09,WIT-11,R-SCR-342-08	Unknown leaf success still requires valid commitment
+SC-W11	witness	src/script/interpreter.cpp	1990-1998	VerifyWitnessProgram	bare pay-to-anchor else unknown version including wrapped v1	accept anchor else apply optional discouragement policy	WIT-11	Wrapped handling differs only under policy
+SC-W12	witness	src/script/interpreter.cpp	1832-1856	ExecuteWitnessScript	Tapscript only scan GetOp before initial limits	reject malformed before SUCCESS. SUCCESS bypasses limits unless discouraged. Else max 1000	R-SCR-342-02,R-SCR-342-03,R-SCR-342-05,R-SCR-342-06,WIT-10	Distinguish policy and block
+SC-W13	witness	src/script/interpreter.cpp	1857-1869	ExecuteWitnessScript	v0 and Tapscript stack items <=520 then EvalScript	require exactly one item then truth	WIT-10,R-SCR-342-09	v0 lacks initial-count check before first step
+SC-O01	static-sigops	src/validation.cpp	4003-4009	CheckBlock	legacy cost >80000	reject bad-blk-sigops before contextual work	BO-06,SO-01	Witness cost excluded at this stage
+SC-O02	static-sigops	src/consensus/tx_verify.cpp	112-142	GetLegacySigOpCount and GetP2SHSigOpCount	scan all vin and vout then eligible spent P2SH outputs	legacy inaccurate or last pushed script accurate	SO-01,SO-04	Read previous output before spending
+SC-O03	static-sigops	src/consensus/tx_verify.cpp	143-162	GetTransactionSigOpCost	legacy times 4. Coinbase returns early	if active add P2SH times 4 then witness unscaled	SO-01,R-SCR-BASE-13	Avoid double charging
+SC-O04	static-sigops	src/script/script.cpp	159-181	GetSigOpCount	GetOp failure stops. CHECKSIG adds 1. Multisig accurate prior 1..16	add prior value if accurate else 20	SO-03,R-SCR-BASE-12	Malformed push does not erase earlier count
+SC-O05	static-sigops	src/script/script.cpp	183-205	GetSigOpCount.P2SH	scriptSig decode fails or nonpush	zero else count final push accurately	SO-04,SO-06	Do not apply this rule to bare witness
+SC-O06	static-sigops	src/script/interpreter.cpp	2139-2166	CountWitnessSigOps	disabled zero. Bare program matched first	else P2SH requires push-only and final program	SO-05,SO-06,R-SCR-BASE-13	SO-06 applies zero to malformed P2SH only
+SC-O07	static-sigops	src/script/interpreter.cpp	2123-2137	WitnessSigOps	v0 20 bytes one. v0 32 nonempty count last item accurately	others zero including v1	SO-05,SO-06	Independent of actual script success

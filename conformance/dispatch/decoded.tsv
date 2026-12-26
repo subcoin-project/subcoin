@@ -1,0 +1,36 @@
+id	clause	result
+DEC-negative	DEC-03	37f600806eced3689e9de275e86f578c1baba18c2c76e31ba04dd0e87d5d8604 37f600806eced3689e9de275e86f578c1baba18c2c76e31ba04dd0e87d5d8604
+DEC-empty	DEC-04	4ebd325a4b394cff8c57e8317ccf5a8d0e2bdf1b8526f8aad6c8e43d8240621a 4ebd325a4b394cff8c57e8317ccf5a8d0e2bdf1b8526f8aad6c8e43d8240621a
+DEC-single-empty	DEC-05	37f600806eced3689e9de275e86f578c1baba18c2c76e31ba04dd0e87d5d8604 7f605c583ecc32f732e94df3b960c082bffbd082db17ed7b4825bf4e7098a463
+DEC-two-items	DEC-06	37f600806eced3689e9de275e86f578c1baba18c2c76e31ba04dd0e87d5d8604 eed7db7d55c6ce555ee9040a47f7fc20f6b2e0c9a9c42d28dc51ad627fd7628c
+DEC-no-vout	DEC-09	3bb4367c921ae4047c4ffa3dc862b16327abd875a424e6afbbdc8ccffea3d979 3bb4367c921ae4047c4ffa3dc862b16327abd875a424e6afbbdc8ccffea3d979
+DEC-script-252	DEC-02	6c147b07355b9ffb75a0462edc91d6b5811ef9ccc0bb97328eb7a704286b4af1 6c147b07355b9ffb75a0462edc91d6b5811ef9ccc0bb97328eb7a704286b4af1
+DEC-script-253	DEC-02	90af775955e821754dac22d15ec8376ddab3978d4d72d1a0b03306e4300ffb4c 90af775955e821754dac22d15ec8376ddab3978d4d72d1a0b03306e4300ffb4c
+DEC-script-65535	DEC-02	5b295ba0e335349c2fbb9e2dc270360b14dfb2a9903fbb7ead8492b0c9db47ee 5b295ba0e335349c2fbb9e2dc270360b14dfb2a9903fbb7ead8492b0c9db47ee
+DEC-script-65536	DEC-02	0cb9b65c938c858a8680021135b89bb88f5c163896e207789a05ac5e890832e1 0cb9b65c938c858a8680021135b89bb88f5c163896e207789a05ac5e890832e1
+DEC-nonminimal-fd	DEC-02	NonCanonicalCompactSize
+DEC-nonminimal-fe	DEC-02	NonCanonicalCompactSize
+DEC-nonminimal-ff	DEC-02	NonCanonicalCompactSize
+DEC-large	DEC-02	SizeTooLarge
+DEC-ff-canonical	DEC-02	SizeTooLarge
+DEC-short-count	DEC-02	TruncatedInput
+DEC-short-lock	DEC-03	TruncatedInput
+DEC-flag-missing	DEC-04	TruncatedInput
+DEC-missing-witness	DEC-05	TruncatedInput
+DEC-all-empty	DEC-05	SuperfluousWitness
+DEC-no-inputs	DEC-05	SuperfluousWitness
+DEC-unknown	DEC-05	UnknownTxFlags
+DEC-combined	DEC-08	SuperfluousWitness
+DEC-combined-item	DEC-08	UnknownTxFlags
+DEC-nested-short	DEC-08	TruncatedInput
+DEC-trailing	DEC-09	TrailingBytes
+DEC-declared-large	DEC-10	TruncatedInput
+DEC-nested-priority	DEC-10	NonCanonicalCompactSize
+DEC-no-tx	DEC-07	0 e40105b4d7aff1df002bf704c28f346695527bda3bf62f120705b04f04982c85
+DEC-two-tx	DEC-07	2 e40105b4d7aff1df002bf704c28f346695527bda3bf62f120705b04f04982c85
+DEC-block-short	DEC-07	TruncatedInput
+DEC-block-trailing	DEC-09	TrailingBytes
+DEC-bad-inner	DEC-08	SuperfluousWitness
+DEC-short-header	DEC-01	TruncatedInput
+DEC-bad-count	DEC-02	NonCanonicalCompactSize
+DEC-block-large	DEC-10	SizeTooLarge

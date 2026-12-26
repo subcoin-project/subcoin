@@ -1,0 +1,130 @@
+clause	reference	tasks	obligations	examples	open
+DEC-01	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-short-header	full block extraction and independent memory bound
+DEC-02	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-script-252 DEC-script-253 DEC-nonminimal-ff DEC-large	full block extraction and independent memory bound
+DEC-03	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-negative DEC-short-lock	full block extraction and independent memory bound
+DEC-04	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-empty DEC-flag-missing	full block extraction and independent memory bound
+DEC-05	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-single-empty DEC-all-empty DEC-no-inputs	full block extraction and independent memory bound
+DEC-06	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-two-items	full block extraction and independent memory bound
+DEC-07	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-two-tx DEC-block-short	full block extraction and independent memory bound
+DEC-08	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-combined DEC-combined-item DEC-nested-short	full block extraction and independent memory bound
+DEC-09	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-block-trailing DEC-no-vout	full block extraction and independent memory bound
+DEC-10	wire-decoding.md	TASK-CODEC-SIZE TASK-TX-BASE TASK-BLK-BASE TASK-BLK-141	B1 H1 S1 T1 X1	DEC-nested-priority DEC-declared-large	full block extraction and independent memory bound
+WIT-01	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-add	integrated script and candidate binding
+WIT-02	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-false-program	integrated script and candidate binding
+WIT-03	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-anchor	integrated script and candidate binding
+WIT-04	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-bare	integrated script and candidate binding
+WIT-05	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-wrapped WIT-wrapped-length	integrated script and candidate binding
+WIT-06	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-unexpected CORE-SCRIPT_TESTS-1209	integrated script and candidate binding
+WIT-07	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	CORE-SCRIPT_TESTS-1020 CORE-SCRIPT_TESTS-1133	integrated script and candidate binding
+WIT-08	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-key-empty WIT-annex	integrated script and candidate binding
+WIT-09	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-control-size WIT-leaf-parity WIT-key-size	integrated script and candidate binding
+WIT-10	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-success-early WIT-success-late WIT-success-stack WIT-fail-stack BIG-success-stack BIG-fail-stack	integrated script and candidate binding
+WIT-11	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	WIT-anchor WIT-leaf BIG-leaf	integrated script and candidate binding
+WIT-12	witness-dispatch.md	TASK-SCR-16 TASK-SCR-FLAGS TASK-SCR-341 TASK-SCR-342 TASK-SCR-BASE	S1	CORE-SCRIPT_TESTS-1260 CORE-SCRIPT_TESTS-1262	integrated script and candidate binding
+SIG-01	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	WIT-add	full predicate and opcode path coverage
+SIG-02	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	CORE-SCRIPT_TESTS-1063 CORE-SCRIPT_TESTS-1146	full predicate and opcode path coverage
+SIG-03	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	SIG-delete SIG-separator SIG-payload SIG-suffix SIG-v0	full predicate and opcode path coverage
+SIG-04	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	CORE-SCRIPT_TESTS-595	full predicate and opcode path coverage
+SIG-05	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	CORE-SCRIPT_TESTS-1058	full predicate and opcode path coverage
+SIG-06	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	WIT-check-weight WIT-check-funded	full predicate and opcode path coverage
+SIG-07	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	WIT-check-empty-key	full predicate and opcode path coverage
+SIG-08	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	WIT-add WIT-add-empty	full predicate and opcode path coverage
+SIG-09	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	CORE-SCRIPT_TESTS-907 CORE-SCRIPT_TESTS-909 WIT-multisig	full predicate and opcode path coverage
+SIG-10	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	SIG-skip SIG-order	full predicate and opcode path coverage
+SIG-11	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	CORE-SCRIPT_TESTS-454	full predicate and opcode path coverage
+SIG-12	signature-dispatch.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-147 TASK-SCR-342 TASK-SCR-FLAGS	S1	SIG-verify SIG-underflow	full predicate and opcode path coverage
+SH-01	legacy-signature-hash.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-143 TASK-SCR-341	S1	CORE-SIGHASH-1	ECDSA encoding and cross-version boundaries
+SH-02	legacy-signature-hash.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-143 TASK-SCR-341	S1	CORE-SIGHASH-30 CORE-SIGHASH-51 CORE-SIGHASH-9	ECDSA encoding and cross-version boundaries
+SH-03	legacy-signature-hash.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-143 TASK-SCR-341	S1	SH-single-3 SH-single-131	ECDSA encoding and cross-version boundaries
+SH-04	legacy-signature-hash.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-143 TASK-SCR-341	S1	CORE-SIGHASH-38 SH-cursor SH-short	ECDSA encoding and cross-version boundaries
+SH-05	legacy-signature-hash.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-143 TASK-SCR-341	S1	CORE-SIGHASH-99	ECDSA encoding and cross-version boundaries
+SH-06	legacy-signature-hash.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-143 TASK-SCR-341	S1	CORE-SCRIPT_TESTS-595	ECDSA encoding and cross-version boundaries
+SH-07	legacy-signature-hash.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-143 TASK-SCR-341	S1	CORE-SCRIPT_TESTS-1083	ECDSA encoding and cross-version boundaries
+SH-08	legacy-signature-hash.md	TASK-SCR-BASE TASK-SCR-66 TASK-SCR-143 TASK-SCR-341	S1	SIG-v0 TASK-SCR-143/n0-mode-3-1	ECDSA encoding and cross-version boundaries
+BO-01	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	ENTRY-length-again ENTRY-height-again	entry point effects and contextual ordering
+BO-02	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	BO-pow-first TASK-HDR-TIME/n0-late	entry point effects and contextual ordering
+BO-03	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	ENTRY-duplicate	entry point effects and contextual ordering
+BO-04	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	BO-basic BO-pow-first	entry point effects and contextual ordering
+BO-05	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	BO-root-first BO-duplicate BO-odd BO-no-coinbase-64	entry point effects and contextual ordering
+BO-06	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	BO-empty BO-extra-coinbase BO-short-coinbase BO-duplicate-input BND-multi-1000 BND-multi-1001	entry point effects and contextual ordering
+BO-07	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	ENTRY-height ENTRY-nonfinal	entry point effects and contextual ordering
+BO-08	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	BO-last-good BO-last-bad BO-short-nonce BO-no-nonce BO-truncated	entry point effects and contextual ordering
+BO-09	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	MASS-0 MASS-1 MASS-2 MASS-3	entry point effects and contextual ordering
+BO-10	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	ENTRY-commitment ENTRY-correct	entry point effects and contextual ordering
+BO-11	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	ENTRY-script-mutation ENTRY-correct	entry point effects and contextual ordering
+BO-12	block-order.md	TASK-BLK-BASE TASK-BLK-34 TASK-BLK-141 TASK-HDR-POW TASK-HDR-DIFF TASK-HDR-TIME TASK-TX-BASE TASK-TX-FINAL	B1 H1 S1 T1	BO-pow-first ENTRY-height T27 T26	classification only, audit exclusions and fallback at caller
+CO-01	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	ENTRY-correct	joint connect order and failure isolation
+CO-02	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	fixtures/mainnet/genesis.bin	joint connect order and failure isolation
+CO-03	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	ENTRY-script	joint connect order and failure isolation
+CO-04	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	fixtures/mainnet/bip30/91842.bin fixtures/mainnet/bip30/91880.bin BR-91842 BR-91880	joint connect order and failure isolation
+CO-05	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	REG-REVERSED-101	joint connect order and failure isolation
+CO-06	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	REG-IMMATURE-100	joint connect order and failure isolation
+CO-07	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	ENTRY-overpay	joint connect order and failure isolation
+CO-08	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	fixtures/regtest/order/ordered-101.bin REG-REVERSED-101	joint connect order and failure isolation
+CO-09	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	fixtures/mainnet/bip30/91842.bin BND-script-10000 BND-script-10001 BND-script-10002	joint connect order and failure isolation
+CO-10	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	ENTRY-script ENTRY-script-again	joint connect order and failure isolation
+CO-11	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	REG-INVALID-CHILD-102	joint connect order and failure isolation
+CO-12	connect-order.md	TASK-COIN-30 TASK-COIN-VIEW TASK-TX-MAT TASK-TX-68 TASK-BLK-42 TASK-SCR-BASE	B1 S1 T1 U1	GEN-0-0 ENTRY-script ENTRY-overpay HE04-04	classification only, audit exclusions and fallback at caller
+SO-01	sigops.md	TASK-SCR-BASE TASK-SCR-16 TASK-BLK-BASE TASK-BLK-141	B1 S1	SO-legacy	cost limit across whole connected block
+SO-02	sigops.md	TASK-SCR-BASE TASK-SCR-16 TASK-BLK-BASE TASK-BLK-141	B1 S1	SO-truncated	cost limit across whole connected block
+SO-03	sigops.md	TASK-SCR-BASE TASK-SCR-16 TASK-BLK-BASE TASK-BLK-141	B1 S1	SO-inactive SO-accurate	cost limit across whole connected block
+SO-04	sigops.md	TASK-SCR-BASE TASK-SCR-16 TASK-BLK-BASE TASK-BLK-141	B1 S1	SO-nonpush SO-last-number	cost limit across whole connected block
+SO-05	sigops.md	TASK-SCR-BASE TASK-SCR-16 TASK-BLK-BASE TASK-BLK-141	B1 S1	SO-wrapped SO-v0-wrong SO-keyhash SO-taproot	cost limit across whole connected block
+SO-06	sigops.md	TASK-SCR-BASE TASK-SCR-16 TASK-BLK-BASE TASK-BLK-141	B1 S1	SO-bad-wrap SO-v0-empty EXTRA-bare-v0-truncated	cost limit across whole connected block
+RG-01	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	TASK-LOCAL-REC/n0-corrupt	complete eligibility and crash trace with physical store
+RG-02	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	TASK-LOCAL-SEL/n0-tie TASK-LOCAL-SEL/n1-lag	complete eligibility and crash trace with physical store
+RG-03	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	fixtures/regtest/fork-102/a-101.bin fixtures/regtest/fork-102/b-102.bin	complete eligibility and crash trace with physical store
+RG-04	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	fixtures/mainnet/bip30/91880.bin	complete eligibility and crash trace with physical store
+RG-05	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	TASK-LOCAL-OVERLAY/n0-tombstone	complete eligibility and crash trace with physical store
+RG-06	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	REG-REVERSED-101	complete eligibility and crash trace with physical store
+RG-07	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	RG-0-1-1-matching	complete eligibility and crash trace with physical store
+RG-08	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	TASK-LOCAL-AUTH/n1-aba	complete eligibility and crash trace with physical store
+RG-09	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	RG-1-2-1-later	complete eligibility and crash trace with physical store
+RG-10	reorganization.md	TASK-LOCAL-SEL TASK-LOCAL-OVERLAY TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC TASK-COIN-30	B1 C1 C2 F1 T1 U1 X1	RG-0-2-0-resume RG-1-2-0-missing RG-0-2-1-conflict	complete eligibility and crash trace with physical store
+IN-01	initial-state.md	TASK-HDR-POW TASK-HDR-WORK TASK-BLK-BASE TASK-COIN-VIEW	B1 H1 T1 U1	GEN-0-0 GEN-1-1	native execution and proof evidence due at assigned milestone
+IN-02	initial-state.md	TASK-HDR-POW TASK-HDR-WORK TASK-BLK-BASE TASK-COIN-VIEW	B1 H1 T1 U1	GEN-0-1 GEN-1-0	native execution and proof evidence due at assigned milestone
+IN-03	initial-state.md	TASK-HDR-POW TASK-HDR-WORK TASK-BLK-BASE TASK-COIN-VIEW	B1 H1 T1 U1	BND-checks-20000 BND-checks-20001 BND-size-1000001 BND-script-10002	native execution and proof evidence due at assigned milestone
+TD-01	taproot-digest.md	TASK-SCR-340 TASK-SCR-341 TASK-SCR-342	S1	WIT-bare WIT-key-size	native execution and proof evidence due at assigned milestone
+TD-02	taproot-digest.md	TASK-SCR-340 TASK-SCR-341 TASK-SCR-342	S1	TD-key-0 TD-type-01	native execution and proof evidence due at assigned milestone
+TD-03	taproot-digest.md	TASK-SCR-340 TASK-SCR-341 TASK-SCR-342	S1	TD-type-81 TD-key-1	native execution and proof evidence due at assigned milestone
+TD-04	taproot-digest.md	TASK-SCR-340 TASK-SCR-341 TASK-SCR-342	S1	TD-type-80 TD-type-03 TD-leaf-131-1-2	native execution and proof evidence due at assigned milestone
+TD-05	taproot-digest.md	TASK-SCR-340 TASK-SCR-341 TASK-SCR-342	S1	TD-base-0-0-0 TD-leaf-0-0-0	native execution and proof evidence due at assigned milestone
+TD-06	taproot-digest.md	TASK-SCR-340 TASK-SCR-341 TASK-SCR-342	S1	WIT-add WIT-add-empty TD-type-00	native execution and proof evidence due at assigned milestone
+TD-07	taproot-digest.md	TASK-SCR-340 TASK-SCR-341 TASK-SCR-342	S1	TD-len-63 TD-len-66 TD-type-04	native execution and proof evidence due at assigned milestone
+RP-01	rpc-wire.md	TASK-LOCAL-READ TASK-LOCAL-RPC	Q1 X1	RP-V17 RP-V18 RP-V32	native execution and proof evidence due at assigned milestone
+RP-02	rpc-wire.md	TASK-LOCAL-READ TASK-LOCAL-RPC	Q1 X1	RP-V22 RP-V23 RP-V24 RP-V30	native execution and proof evidence due at assigned milestone
+RP-03	rpc-wire.md	TASK-LOCAL-READ TASK-LOCAL-RPC	Q1 X1	RP-V11 RP-V12 RP-V14 RP-V35 HE07-02	native execution and proof evidence due at assigned milestone
+RP-04	rpc-wire.md	TASK-LOCAL-READ TASK-LOCAL-RPC	Q1 X1	RP-V01 RP-V03 RP-V05	native execution and proof evidence due at assigned milestone
+RP-05	rpc-wire.md	TASK-LOCAL-READ TASK-LOCAL-RPC	Q1 X1	RP-V16 RP-V31	native execution and proof evidence due at assigned milestone
+PE-00	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T05 T09	native execution and proof evidence due at assigned milestone
+PE-01	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T01 T04	native execution and proof evidence due at assigned milestone
+PE-02	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T05 T06 T10	native execution and proof evidence due at assigned milestone
+PE-03	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T11 T12 T16 T37	native execution and proof evidence due at assigned milestone
+PE-04	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T18 T20 T21 T22 T39	native execution and proof evidence due at assigned milestone
+PE-05	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T24 T25 T26 T27	native execution and proof evidence due at assigned milestone
+PE-06	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T29 T30 T31	native execution and proof evidence due at assigned milestone
+PE-07	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T32 T37	native execution and proof evidence due at assigned milestone
+PE-08	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T26 T27	native execution and proof evidence due at assigned milestone
+PE-09	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	PL-expire PL-due PL-over PL-wrong PL-old	native execution and proof evidence due at assigned milestone
+PE-10	peer-session.md	TASK-NET-SYNC TASK-NET-130 TASK-NET-144 TASK-NET-159 TASK-NET-152 TASK-NET-155 TASK-NET-324	B1 N1 X1	T07 T36 T38 PL-repeat	native execution and proof evidence due at assigned milestone
+HE-01	host-effects.md	TASK-LOCAL-AUTH TASK-LOCAL-PUB TASK-LOCAL-REC	C1 C2 F1 X1	HE01-01 HE01-02 HE01-03 HE01-04 HE01-05 HE01-06 HE01-07 HE01-08 HE01-09	native execution and proof evidence due at assigned milestone
+HE-02	host-effects.md	TASK-LOCAL-HOST TASK-LOCAL-AUTH TASK-LOCAL-OVERLAY	C1 F1 N1 T1 U1 X1	HE02-01 HE02-02 HE02-03 HE02-04	native execution and proof evidence due at assigned milestone
+HE-03	host-effects.md	TASK-LOCAL-READ TASK-LOCAL-HOST TASK-LOCAL-AUTH	C1 F1 N1 Q1 X1	HE03-01 HE03-02 HE03-03 HE03-04	native execution and proof evidence due at assigned milestone
+HE-04	host-effects.md	TASK-LOCAL-PUB TASK-LOCAL-AUTH	C1 C2 F1 X1	HE04-01 HE04-02 HE04-03 HE04-04	native execution and proof evidence due at assigned milestone
+HE-05	host-effects.md	TASK-LOCAL-HOST TASK-LOCAL-REC	C1 C2 N1 X1	HE05-01 HE05-02 HE05-03	native execution and proof evidence due at assigned milestone
+HE-06	host-effects.md	TASK-LOCAL-REC TASK-LOCAL-PUB	C1 C2 X1	HE06-01 HE06-02 HE06-03 HE06-04	native execution and proof evidence due at assigned milestone
+HE-07	host-effects.md	TASK-LOCAL-SERVE TASK-LOCAL-READ TASK-LOCAL-RPC	N1 Q1 X1	HE07-01 HE07-02 HE07-03 HE07-04 HE07-05 HE07-06 HE07-07 HE07-08	native execution and proof evidence due at assigned milestone
+HE-08	host-effects.md	TASK-LOCAL-PRUNE TASK-LOCAL-OVERLAY TASK-LOCAL-SEL	C1 F1 N1 Q1 T1 U1	HE08-01 HE08-02 HE08-03 HE08-04 HE08-05 HE08-06 HE08-07 HE08-08 HE08-09	native execution and proof evidence due at assigned milestone
+HE-09	host-effects.md	TASK-LOCAL-HOST TASK-LOCAL-PRUNE TASK-LOCAL-READ	N1 Q1 X1	HE09-01 HE09-02 HE09-03 HE09-04	native execution and proof evidence due at assigned milestone
+OP-E01	opcode-effects.md	TASK-SCR-BASE	S1	X007 X008 X110 CORE-SCRIPT_TESTS-616 CORE-SCRIPT_TESTS-841	native execution and proof evidence due at assigned milestone
+OP-E02	opcode-effects.md	TASK-SCR-BASE	S1	X109 CORE-SCRIPT_TESTS-223 CORE-SCRIPT_TESTS-1175	native execution and proof evidence due at assigned milestone
+OP-E03	opcode-effects.md	TASK-SCR-BASE	S1	X001 X002 X003 X004 X005 X006	native execution and proof evidence due at assigned milestone
+OP-E04	opcode-effects.md	TASK-SCR-BASE	S1	X010 X012 X022 X036 X037 X041 X042 X111 X112	native execution and proof evidence due at assigned milestone
+OP-E05	opcode-effects.md	TASK-SCR-BASE	S1	X051 X052 X054 X055	native execution and proof evidence due at assigned milestone
+OP-E06	opcode-effects.md	TASK-SCR-BASE	S1	X058 X059 X060 X063 X066 X070	native execution and proof evidence due at assigned milestone
+OP-E07	opcode-effects.md	TASK-SCR-BASE	S1	X074 X076 X084 X088 X098 X099 X100	native execution and proof evidence due at assigned milestone
+OP-E08	opcode-effects.md	TASK-SCR-BASE	S1	X102 X103 X104 X105 X106 X107	native execution and proof evidence due at assigned milestone
+OP-E09	opcode-effects.md	TASK-SCR-BASE	S1	X108 SIG-separator TD-leaf-0-0-0	native execution and proof evidence due at assigned milestone
+PE-11	peer-session.md	TASK-LOCAL-SERVE TASK-NET-159 TASK-NET-SYNC TASK-NET-144	B1 N1 Q1 X1	B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14 B15 B16 B17 B18 B19 B20 B21 B22 B23 B24 B25 B26 B27 B28 B29 B30 B31 B32 B33 B34 B35 B36	native execution and proof evidence due at assigned milestone
+PE-12	peer-session.md	TASK-NET-SYNC	N1 X1	START-silent START-repeat START-race START-stale START-reconnect PONG-early PONG-due PONG-wrong PONG-repeat	native execution and proof evidence due at assigned milestone
+RP-06	rpc-wire.md	TASK-LOCAL-READ TASK-LOCAL-RPC	Q1 X1	RL-01 RL-02 RL-03 RL-04 RL-05 RL-06 RL-07 RL-08 RL-09 RL-10 RL-11 RL-12	native execution and proof evidence due at assigned milestone

@@ -1,0 +1,5 @@
+# TASK-NET-144 · n0-0-01
+
+Network 0. Services 0, ready, witness required flags 01. Hash bytes 00..1f in wire order.
+
+Input `010000000000000000000001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`. Output `03`.

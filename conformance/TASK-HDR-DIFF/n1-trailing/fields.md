@@ -1,0 +1,7 @@
+# TASK-HDR-DIFF · n1-trailing
+
+Input `01010000000000000000000000000000000000000000000000000000`
+
+Output `01`
+
+Network 1, tag 1. Local frame or missing context.

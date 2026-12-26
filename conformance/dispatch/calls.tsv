@@ -1,0 +1,13 @@
+id	version	script_hex
+SIG-delete	base	01aa01aaac
+SIG-v0	v0	01aa01aaac
+SIG-separator	base	ab01aa01aaac
+SIG-payload	base	0201aa7501aa01aaac
+SIG-pushdata	base	4c01aa01aaac
+SIG-empty	base	0001aaac
+SIG-suffix	base	01aa01aaac4d02
+SIG-skip	base	0001aa01bb5201aa01bb01cc53ae
+SIG-order	base	0001bb01aa5201aa01bb01cc53ae
+SIG-verify	base	0001bb01aa5201aa01bb01cc53af
+SIG-no-key	base	000000ae
+SIG-underflow	base	ac

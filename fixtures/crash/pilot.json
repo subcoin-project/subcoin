@@ -1,0 +1,36 @@
+{
+  "after_publish": {
+    "meta": [
+      [
+        1,
+        2,
+        "tip-1"
+      ]
+    ],
+    "pending_ops": [],
+    "utxos": [
+      [
+        "synthetic-tx-1:0",
+        1,
+        50000
+      ]
+    ]
+  },
+  "after_reserve": {
+    "meta": [
+      [
+        1,
+        1,
+        "tip-0"
+      ]
+    ],
+    "pending_ops": [
+      [
+        1,
+        1,
+        "tip-1"
+      ]
+    ],
+    "utxos": []
+  }
+}

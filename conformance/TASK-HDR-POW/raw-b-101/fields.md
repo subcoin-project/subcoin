@@ -1,0 +1,7 @@
+# TASK-HDR-POW · raw-b-101
+
+Source regtest/fork-102/b-101.bin. SHA-256 `5fd1627da6c5c51cc4a238d7ac0b290ba31ac6a13a829ebe9a093a0755cfa557`. Bits at [72,76). Hash the first 80 bytes twice.
+
+Input `0101ffff7f203a3ebf6df7f808fca95e835cbdd4801266d1c3f7829bc44443a1d0d5ba7dee58`
+
+Output `000000000000000000000000000000000000000000000000000000000000ffff7f`

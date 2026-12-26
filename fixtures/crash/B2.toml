@@ -1,0 +1,8 @@
+version = 1
+network = "regtest"
+matrix_cases = 13
+plain_manifest = "fixtures/regtest/plain/manifest.tsv"
+plain_sha256 = "17d40e6b981ada017c7d0beab6dc26904476d2384c1950a690c0fd29cf42aba2"
+retirement = "fixtures/crash/retirement.bin"
+retirement_blocks = 4098
+retirement_sha256 = "b4b2b7a2a7d775dbae97fe80bf0ce7b801694c56a0c82950b147a373136095f6"

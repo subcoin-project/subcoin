@@ -1,0 +1,5 @@
+# TASK-TX-BASE · n1-cb-2
+
+Network 1. 1 inputs. Values [0].
+
+Input digest `54194535ca5ce141838625893b02c02892f3557a8834c1752c9cfa8104b63269`. Output `00000000000000000001`.

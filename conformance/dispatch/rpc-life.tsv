@@ -1,0 +1,13 @@
+id	before	event	after	effects
+RL-01	conn=0/64;out=0/32;q=0/32;c=none;slot=0;pin=none	ACCEPT(c1)	conn=1/64;out=0/32;q=0/32;c=read;slot=0;pin=none	admit_conn;arm_read_deadline=5000ms;pin=none
+RL-02	conn=64/64;out=12/32;q=4/32;c=none;slot=0;pin=none	ACCEPT(c65)	conn=64/64;out=12/32;q=4/32;c=closed;slot=0;pin=none	reject_conn_full;no_alloc;no_reply;pin=none;close
+RL-03	conn=1/64;out=0/32;q=0/32;c=read;slot=0;pin=none	READ_TIMEOUT(c1,age_ms=5000)	conn=0/64;out=0/32;q=0/32;c=closed;slot=0;pin=none	abort_read;no_reply;release_conn_once;pin=none;close
+RL-04	conn=1/64;out=0/32;q=0/32;c=read;slot=0;pin=none	ADMIT_REQ(c1,id=1,gen=2)	conn=1/64;out=1/32;q=1/32;c=pin;slot=1;pin=gen:2	reserve_out;pin=gen:2
+RL-05	conn=33/64;out=32/32;q=0/32;c=read;slot=0;pin=none	ADMIT_REQ(c33,id=9,gen=2)	conn=32/64;out=32/32;q=0/32;c=closed;slot=0;pin=none	reject_out_full;no_alloc;no_reply;pin=none;release_conn_once;close
+RL-06	conn=1/64;out=1/32;q=1/32;c=pin;slot=1;pin=gen:2	HANDOFF_REPLY(c1,bytes=256)	conn=1/64;out=1/32;q=0/32;c=write;slot=1;pin=none	materialize<=32768;release_pin_before_io;arm_write_deadline=5000ms
+RL-07	conn=1/64;out=1/32;q=1/32;c=pin;slot=1;pin=gen:2	HANDOFF_EXPIRED(c1,age_ms=5000)	conn=1/64;out=1/32;q=1/32;c=write;slot=1;pin=none	cancel_pin;materialize<=32768;detach_io;q_awaits_worker_stop;arm_write_deadline=5000ms
+RL-08	conn=1/64;out=1/32;q=0/32;c=write;slot=1;pin=none	WRITE_DONE(c1,age_ms=4999)	conn=0/64;out=0/32;q=0/32;c=closed;slot=0;pin=none	release_out_once;release_conn_once;close
+RL-09	conn=1/64;out=1/32;q=0/32;c=write;slot=1;pin=none	WRITE_TIMEOUT(c1,age_ms=5000)	conn=0/64;out=0/32;q=0/32;c=closed;slot=0;pin=none	cancel_write;release_out_once;release_conn_once;close
+RL-10	conn=1/64;out=1/32;q=0/32;c=write;slot=1;pin=none	WRITE_ERR(c1,cause=peer_reset)	conn=0/64;out=0/32;q=0/32;c=closed;slot=0;pin=none	abort_write;release_out_once;release_conn_once;close
+RL-11	conn=1/64;out=1/32;q=1/32;c=pin;slot=1;pin=gen:2	ABANDON(c1,cause=discard_02)	conn=0/64;out=0/32;q=0/32;c=closed;slot=0;pin=none	no_reply;release_pin;release_out_once;release_conn_once;close
+RL-12	conn=2/64;out=1/32;q=0/32;c=closed;slot=0;pin=none	CLOSE_DUP(c1,late=1)	conn=2/64;out=1/32;q=0/32;c=closed;slot=0;pin=none	noop_already_closed;no_double_release

@@ -1,0 +1,5 @@
+# TASK-SCR-340 · n1-first-bit-1
+
+Network 1. Public vector 1, modify message only: first-bit.
+
+Input `0101dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659253f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c896896bd60eeae296db48a229ff71dfe071bde413e6d43f917dc8dcf8c78de33418906d11ac976abccb20b091292bff4ea897efcb639ea871cfa95f6de339e4b0a`. Output `02`.

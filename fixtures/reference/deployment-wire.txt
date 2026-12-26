@@ -1,0 +1,67 @@
+Running 15 test cases...
+
+Test module "Bitcoin Core Test Suite" has passed with:
+  15 test cases out of 680 passed
+  665 test cases out of 680 skipped
+  54483 assertions out of 54483 passed
+
+  Test suite "net_tests" has passed with:
+    3 test cases out of 16 passed
+    13 test cases out of 16 skipped
+    73 assertions out of 73 passed
+
+    Test case "net_tests/cnetaddr_serialize_v1" has passed with:
+      7 assertions out of 7 passed
+
+    Test case "net_tests/cnetaddr_serialize_v2" has passed with:
+      8 assertions out of 8 passed
+
+    Test case "net_tests/cnetaddr_unserialize_v2" has passed with:
+      58 assertions out of 58 passed
+
+  Test suite "pow_tests" has passed with:
+    11 test cases out of 15 passed
+    4 test cases out of 15 skipped
+    26 assertions out of 26 passed
+
+    Test case "pow_tests/get_next_work" has passed with:
+      2 assertions out of 2 passed
+
+    Test case "pow_tests/get_next_work_pow_limit" has passed with:
+      2 assertions out of 2 passed
+
+    Test case "pow_tests/get_next_work_lower_limit_actual" has passed with:
+      3 assertions out of 3 passed
+
+    Test case "pow_tests/get_next_work_upper_limit_actual" has passed with:
+      3 assertions out of 3 passed
+
+    Test case "pow_tests/CheckProofOfWork_test_negative_target" has passed with:
+      1 assertion out of 1 passed
+
+    Test case "pow_tests/CheckProofOfWork_test_overflow_target" has passed with:
+      1 assertion out of 1 passed
+
+    Test case "pow_tests/CheckProofOfWork_test_too_easy_target" has passed with:
+      1 assertion out of 1 passed
+
+    Test case "pow_tests/CheckProofOfWork_test_biger_hash_than_target" has passed with:
+      1 assertion out of 1 passed
+
+    Test case "pow_tests/CheckProofOfWork_test_zero_target" has passed with:
+      1 assertion out of 1 passed
+
+    Test case "pow_tests/ChainParams_MAIN_sanity" has passed with:
+      6 assertions out of 6 passed
+
+    Test case "pow_tests/ChainParams_REGTEST_sanity" has passed with:
+      5 assertions out of 5 passed
+
+  Test suite "versionbits_tests" has passed with:
+    1 test case out of 2 passed
+    1 test case out of 2 skipped
+    54384 assertions out of 54384 passed
+
+    Test case "versionbits_tests/versionbits_test" has passed with:
+      54384 assertions out of 54384 passed
+

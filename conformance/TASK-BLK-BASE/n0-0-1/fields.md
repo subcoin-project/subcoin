@@ -1,0 +1,5 @@
+# TASK-BLK-BASE · n0-0-1
+
+Network 0. Double SHA-256 of little endian u32s []. Root low bit toggled 1. Mutated False.
+
+Input `0100010000000000000000000000000000000000000000000000000000000000000000000000`. Output `02`.
