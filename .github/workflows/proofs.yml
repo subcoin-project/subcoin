@@ -1,0 +1,137 @@
+# Requires a fresh isolated macOS ARM64 worker with the offline tool bundle.
+name: Proofs
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  proofs:
+    if: github.ref_type == 'branch' && github.ref_protected
+    runs-on: [self-hosted, macOS, ARM64, subcoin-offline]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Run slice proofs, leaf erasure, and maturity mutant control
+        run: |
+          set -euo pipefail
+          export CARGO_NET_OFFLINE=true
+
+          case "$(rustc --version)" in
+            "rustc 1.100.1"|"rustc 1.100.1 "*)
+              ;;
+            *)
+              echo "expected rustc 1.100.1, got $(rustc --version)" >&2
+              exit 1
+              ;;
+          esac
+
+          test -n "${SUBCOIN_VERUS_DIR:-}"
+          test -x "$SUBCOIN_VERUS_DIR/verus"
+
+          OUT="$(mktemp -d)"
+          OUT="$(cd "$OUT" && pwd -P)"
+          case "$OUT/" in
+            "$PWD/"*)
+              echo "output dir must be outside checkout" >&2
+              exit 1
+              ;;
+          esac
+          export CARGO_TARGET_DIR="$OUT/target"
+
+          cargo run --offline --locked -p xtask -- verify --scope slice
+          cargo run --offline --locked -p xtask -- verify --scope selection
+          test ! -e "$OUT/erasure"
+          SUBCOIN_ERASURE_OUT="$OUT/erasure" cargo run --offline --locked -p xtask -- erasure --scope leaf
+
+          # The token observer must leave both uninstrumented builds unchanged.
+          cargo rustc --offline --locked -p subcoin-consensus --lib -- --cfg subcoin_leaf --emit=mir="$OUT/cargo.mir"
+          cmp "$OUT/cargo.mir" "$OUT/erasure/native/subcoin_consensus.mir"
+          export VERUS_Z3_PATH="$SUBCOIN_VERUS_DIR/z3"
+          (
+            cd crates/consensus/src
+            "$SUBCOIN_VERUS_DIR/verus" --crate-name subcoin_consensus --crate-type lib --edition 2024 \
+              --cfg subcoin_leaf --no-external-by-default --no-cheating --rlimit 60 --num-threads 6 --output-json \
+              lib.rs --compile -- --emit=mir="$OUT/verified.mir"
+          ) > "$OUT/verified.json"
+          cmp "$OUT/verified.mir" "$OUT/erasure/verus/subcoin_consensus.mir"
+
+          mkdir "$OUT/mutant"
+          cp -R Cargo.toml Cargo.lock rust-toolchain.toml crates tools verification "$OUT/mutant/"
+          awk '
+            {
+              if (index($0, "spend - birth >= 100")) {
+                sub(/spend - birth >= 100/, "spend - birth >= 99")
+                hits++
+              }
+              print
+            }
+            END { exit (hits == 1 ? 0 : 1) }
+          ' crates/consensus/src/tx.rs > "$OUT/mutant/crates/consensus/src/tx.rs"
+
+          (
+            cd "$OUT/mutant"
+            CARGO_TARGET_DIR="$OUT/mutant-target" cargo build --offline --locked -p conformance-runner
+          )
+
+          set +e
+          (
+            cd "$OUT/mutant/crates/consensus/src"
+            "$SUBCOIN_VERUS_DIR/verus" \
+              --crate-name subcoin_consensus \
+              --crate-type lib \
+              --edition 2024 \
+              --cfg subcoin_leaf --no-external-by-default \
+              --no-cheating \
+              --rlimit 60 \
+              --num-threads 6 \
+              --output-json lib.rs
+          ) >"$OUT/mutant-verus.json" 2>"$OUT/mutant-verus.err"
+          verus_status=$?
+          set -e
+
+          if [ "$verus_status" -eq 0 ]; then
+            echo "maturity mutant unexpectedly passed Verus" >&2
+            exit 1
+          fi
+          if ! grep -Eq '"encountered-vir-error"[[:space:]]*:[[:space:]]*false' "$OUT/mutant-verus.json" \
+            || ! grep -Eq '"success"[[:space:]]*:[[:space:]]*false' "$OUT/mutant-verus.json" \
+            || ! grep -Eq '"errors"[[:space:]]*:[[:space:]]*[1-9][0-9]*' "$OUT/mutant-verus.json" \
+            || ! awk '
+              /error: postcondition not satisfied/ { saw = 1; next }
+              saw && /^[[:space:]]*-->[[:space:]]+([^[:space:]]*\/)?tx\.rs:[0-9]+:[0-9]+/ { matched = 1; exit 0 }
+              /^$/ || /^error/ { saw = 0 }
+              END { exit (matched ? 0 : 1) }
+            ' "$OUT/mutant-verus.err"; then
+            echo "maturity mutant did not fail directly at tx.rs postcondition" >&2
+            cat "$OUT/mutant-verus.json" >&2
+            cat "$OUT/mutant-verus.err" >&2
+            exit 1
+          fi
+
+          cargo build --offline --locked -p conformance-runner
+          u02=conformance/UTXO-001/U02
+          "$CARGO_TARGET_DIR/debug/conformance-runner" --task UTXO-001 < "$u02/case.in" > "$OUT/u02-clean.out"
+          cmp "$u02/case.out" "$OUT/u02-clean.out"
+          clean_status="$(od -An -tu1 -N1 "$OUT/u02-clean.out" | tr -d '[:space:]')"
+          if [ "$clean_status" != "5" ]; then
+            echo "expected baseline U02 status 5, got $clean_status" >&2
+            exit 1
+          fi
+
+          "$OUT/mutant-target/debug/conformance-runner" --task UTXO-001 < "$u02/case.in" > "$OUT/u02-mutant.out"
+          test "$(wc -c < "$OUT/u02-mutant.out")" -eq 65
+          mutant_status="$(od -An -tu1 -N1 "$OUT/u02-mutant.out" | tr -d '[:space:]')"
+          if [ "$mutant_status" != "0" ]; then
+            echo "expected mutant U02 status 0, got $mutant_status" >&2
+            exit 1
+          fi

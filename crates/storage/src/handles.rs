@@ -1,0 +1,387 @@
+use crate::{
+    Meta, Result, Store, StoreError,
+    barrier::{Gate, Lease},
+    btc, read, require, sc, schema, utxo,
+};
+use rusqlite::Connection;
+use std::{sync::Arc, time::Instant};
+
+mod body;
+
+struct Pin {
+    db: Connection,
+    gate: Arc<Gate>,
+    // The lease must outlive the SQLite connection, including on cancellation.
+    _lease: Lease,
+    meta: Meta,
+    clock: Instant,
+    start_ms: u64,
+}
+
+impl Pin {
+    fn check(&self) -> Result<()> {
+        self.gate.check()?;
+        if self.clock.elapsed().as_millis() >= u128::from(self.start_ms) + 5000 {
+            return Err(sc::Fault::Expired.into());
+        }
+        Ok(())
+    }
+
+    fn release(&self) -> Result<()> {
+        if !self.db.is_autocommit() && self.db.execute_batch("ROLLBACK").is_err() {
+            self.gate.fence();
+            return Err(StoreError::Uncertain);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+pub struct SnapshotHandle {
+    pin: Pin,
+    plan: sc::QueryPlan,
+}
+
+pub struct ValidationHandle {
+    pin: Pin,
+    plan: sc::ReadPlan,
+}
+
+fn native_fault(error: StoreError) -> sc::Fault {
+    match error {
+        StoreError::Fault(f) => f,
+        StoreError::Uncertain => sc::Fault::Fenced,
+        StoreError::Sql(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            sc::Fault::Busy
+        }
+        _ => sc::Fault::Unavailable,
+    }
+}
+
+impl Store {
+    fn snapshot(&self, validation: bool) -> Result<Pin> {
+        let ((db, meta, start_ms), lease) = self.gate.pin(validation, || {
+            let db = schema::connect(&self.path, false, true)?;
+            db.execute_batch("BEGIN")?;
+            let start_ms = self.now_ms();
+            let meta = schema::meta(&db)?;
+            if meta.boot != self.boot || meta.network != self.network {
+                return Err(sc::Fault::Stale.into());
+            }
+            Ok((db, meta, start_ms))
+        })?;
+        Ok(Pin {
+            db,
+            meta,
+            clock: self.clock,
+            start_ms,
+            gate: Arc::clone(&self.gate),
+            _lease: lease,
+        })
+    }
+    /// Capture the current WAL view before handing the query to a worker.
+    pub fn pin_native(&self) -> std::result::Result<NativePin, sc::native_query::ReadFailure> {
+        use sc::native_query::ReadFailure;
+        let network = self
+            .network
+            .ok_or(ReadFailure::Before(sc::Fault::Corrupt))?;
+        let pin = self
+            .snapshot(false)
+            .map_err(|e| ReadFailure::Before(native_fault(e)))?;
+        Ok(NativePin { pin, network })
+    }
+    pub fn read_native(
+        &self,
+        plan: &sc::native_query::ReadPlan,
+    ) -> std::result::Result<sc::native_query::SnapshotReply, sc::native_query::ReadFailure> {
+        self.pin_native()?.read(plan)
+    }
+}
+
+/// An owned native query lease. Moving it never reopens a snapshot or restarts its deadline.
+pub struct NativePin {
+    pin: Pin,
+    network: btc::flags::Network,
+}
+impl NativePin {
+    fn release(&self) -> std::result::Result<(), sc::native_query::ReadFailure> {
+        let m = self.pin.meta;
+        self.pin
+            .release()
+            .map_err(|_| sc::native_query::ReadFailure::Pinned {
+                tip: m.tip,
+                generation: m.generation,
+                fault: sc::Fault::Fenced,
+            })
+    }
+
+    /// Surface rollback failure when a queued request is cancelled without a read.
+    pub fn cancel(self) -> std::result::Result<(), sc::native_query::ReadFailure> {
+        self.release()
+    }
+    pub fn read(
+        self,
+        plan: &sc::native_query::ReadPlan,
+    ) -> std::result::Result<sc::native_query::SnapshotReply, sc::native_query::ReadFailure> {
+        use rusqlite::OptionalExtension;
+        use sc::native_query::{Query, SnapshotReply, Value};
+        let pin = &self.pin;
+        let network = self.network;
+        let m = pin.meta;
+        let result = (|| -> Result<Value> {
+            if (
+                plan.boot(),
+                Some(plan.network()),
+                plan.generation(),
+                plan.tip(),
+            ) != (m.boot, m.network, m.generation, m.tip)
+            {
+                return Err(sc::Fault::Stale.into());
+            }
+            pin.check()?;
+            let value = match plan.query() {
+                Query::Tip => Value::Tip,
+                Query::ActiveHash(height) => Value::ActiveHash(
+                    read::header(&pin.db, m, height)?.ok_or(sc::Fault::Unavailable)?,
+                ),
+                Query::Coin(k) => Value::Coin(
+                    read::raw_coin(&pin.db, m.namespace, &k)?
+                        .as_deref()
+                        .map(utxo::parse_coin)
+                        .transpose()?,
+                ),
+                Query::Header(h) => {
+                    let raw = pin.db.query_row("SELECT a.height,substr(b.body,1,80) FROM active a LEFT JOIN blocks b ON b.hash=a.hash WHERE a.hash=?1",[h.as_slice()],|r| Ok((r.get::<_,u32>(0)?,r.get::<_,Option<Vec<u8>>>(1)?))).optional()?;
+                    Value::Header(match raw {
+                        None => None,
+                        Some((0, _)) => Some(
+                            sc::lineage::Lineage::genesis_bytes(plan.network())[..80]
+                                .try_into()
+                                .unwrap(),
+                        ),
+                        Some((_, Some(bytes))) => {
+                            Some(bytes.try_into().map_err(|_| sc::Fault::Corrupt)?)
+                        }
+                        Some((_, None)) => return Err(sc::Fault::Unavailable.into()),
+                    })
+                }
+            };
+            Ok(value)
+        })();
+        // Release takes precedence even when the query failed. Pin::release fences the gate.
+        self.release()?;
+        let result = pin.check().and(result).map_err(native_fault);
+        Ok(SnapshotReply {
+            boot: m.boot,
+            id: plan.id(),
+            generation: m.generation,
+            network,
+            tip: m.tip,
+            query: plan.query(),
+            pinned_ms: pin.start_ms,
+            result,
+        })
+    }
+}
+
+impl Store {
+    pub fn pin(&self, plan: sc::QueryPlan) -> Result<SnapshotHandle> {
+        require(self.network.is_none())?;
+        let pin = self.snapshot(false)?;
+        if (plan.boot(), plan.generation(), plan.tip())
+            != (pin.meta.boot, pin.meta.generation, pin.meta.tip)
+        {
+            return Err(sc::Fault::Stale.into());
+        }
+        Ok(SnapshotHandle { pin, plan })
+    }
+    pub fn pin_validation(&self, plan: sc::ReadPlan) -> Result<ValidationHandle> {
+        require(self.network.is_none())?;
+        let pin = self.snapshot(true)?;
+        let req = plan.need();
+        if (req.boot, req.view.generation, req.view.active)
+            != (pin.meta.boot, pin.meta.generation, pin.meta.tip.hash)
+        {
+            return Err(sc::Fault::Stale.into());
+        }
+        Ok(ValidationHandle { pin, plan })
+    }
+}
+
+impl SnapshotHandle {
+    pub fn finish(self) -> Result<(sc::QueryPlan, sc::SnapshotReply)> {
+        let Self { pin, plan } = self;
+        pin.check()?;
+        let value = read::answer(&pin.db, pin.meta, plan.query())?;
+        pin.release()?;
+        pin.check()?;
+        let reply = sc::SnapshotReply {
+            boot: pin.meta.boot,
+            id: plan.id(),
+            generation: pin.meta.generation,
+            tip: pin.meta.tip,
+            rules: plan.rules(),
+            query: plan.query().clone(),
+            pinned_ms: pin.start_ms,
+            result: Ok(value),
+        };
+        Ok((plan, reply))
+    }
+}
+
+impl ValidationHandle {
+    pub fn finish(self) -> Result<sc::ActiveRead> {
+        let Self { pin, plan } = self;
+        pin.check()?;
+        let reply = read::validation(&pin.db, pin.meta, &plan)?;
+        pin.release()?;
+        pin.check()?;
+        Ok(reply)
+    }
+}
+
+use sc::extension::{RequestId, Step};
+
+/// Coins and ancestor times for one block share a single WAL snapshot.
+pub struct BranchReads {
+    pin: Pin,
+    id: RequestId,
+    read_coins: bool,
+}
+impl Store {
+    pub fn has_block(&self, tip: sc::Tip, generation: u64, hash: btc::Hash) -> Result<bool> {
+        let pin = self.snapshot(true)?;
+        require(
+            pin.meta.network.is_some() && (pin.meta.tip, pin.meta.generation) == (tip, generation),
+        )?;
+        let known = pin.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=?1)",
+            [hash.as_slice()],
+            |r| r.get(0),
+        )?;
+        pin.check()?;
+        pin.release()?;
+        Ok(known)
+    }
+
+    pub fn with_branch<T>(
+        &self,
+        crypto: &impl btc::Crypto,
+        base: sc::Tip,
+        anchor: sc::extension::Anchor,
+        parent: btc::Hash,
+        read: impl FnOnce(&crate::HistoricalReads<'_>, &sc::lineage::Lineage) -> T,
+    ) -> Result<(T, sc::append::Branch)> {
+        let pin = self.snapshot(true)?;
+        let result = (|| {
+            let m = pin.meta;
+            if (m.boot, m.generation, m.tip) != (anchor.boot, anchor.generation, base) {
+                return Err(sc::Fault::Stale.into());
+            }
+            let fork = crate::fork::reconstruct(&pin.db, &pin.db, m, crypto, parent, anchor.now)?;
+            pin.check()?;
+            let view = crate::HistoricalReads {
+                fork: Some(&fork),
+                scratch: &pin.db,
+                history: &pin.db,
+                parent: fork.parent.tip().height,
+                namespace: m.namespace,
+            };
+            let output = read(&view, &fork.parent);
+            pin.check()?;
+            Ok((output, fork.path))
+        })();
+        // A rollback failure must take precedence over an unavailable branch.
+        pin.release()?;
+        pin.gate.check()?;
+        result
+    }
+
+    pub fn pin_extension(&self, id: RequestId) -> Result<BranchReads> {
+        let pin = self.snapshot(true)?;
+        let a = id.anchor();
+        if id.step() != Step::Coins
+            || Some(id.network()) != pin.meta.network
+            || (a.boot, a.generation, id.parent())
+                != (pin.meta.boot, pin.meta.generation, pin.meta.tip.hash)
+        {
+            return Err(sc::Fault::Stale.into());
+        }
+        Ok(BranchReads {
+            pin,
+            id,
+            read_coins: false,
+        })
+    }
+}
+
+impl BranchReads {
+    /// Finish a rejected probe before returning a recoverable block refusal.
+    pub fn cancel(self) -> Result<()> {
+        self.pin.release()?;
+        self.pin.gate.check()
+    }
+
+    pub fn coins(
+        &mut self,
+        id: RequestId,
+        keys: &[btc::OutPoint],
+    ) -> Result<Vec<(btc::OutPoint, Option<btc::Coin>)>> {
+        if self.read_coins || id != self.id {
+            return Err(sc::Fault::Stale.into());
+        }
+        require(keys.len() <= 120_000 && keys.is_sorted_by(|a, b| a < b))?;
+        let mut reply = Vec::with_capacity(keys.len());
+        let m = self.pin.meta;
+        for key in keys {
+            self.pin.check()?;
+            let value = read::raw_coin(&self.pin.db, m.namespace, key)?
+                .as_deref()
+                .map(utxo::parse_coin)
+                .transpose()?;
+            require(value.as_ref().is_none_or(|c| c.height <= m.tip.height))?;
+            reply.push((*key, value));
+        }
+        self.pin.check()?;
+        self.read_coins = true;
+        Ok(reply)
+    }
+
+    pub fn mtps(self, id: RequestId, heights: &[u32]) -> Result<Vec<(u32, u32)>> {
+        let first = self.id;
+        if !self.read_coins
+            || id.step() != Step::Mtp
+            || id.anchor() != first.anchor()
+            || id.network() != first.network()
+            || id.parent() != first.parent()
+            || id.digest() != first.digest()
+        {
+            return Err(sc::Fault::Stale.into());
+        }
+        require(heights.len() <= 120_000 && heights.is_sorted_by(|a, b| a < b))?;
+        let mut reply = Vec::with_capacity(heights.len());
+        let mut q = self
+            .pin
+            .db
+            .prepare_cached("SELECT mtp FROM active WHERE height=?1")?;
+        for &height in heights {
+            self.pin.check()?;
+            require(height <= self.pin.meta.tip.height)?;
+            reply.push((height, q.query_row([height], |r| r.get(0))?));
+        }
+        drop(q);
+        self.pin.release()?;
+        self.pin.check()?;
+        Ok(reply)
+    }
+}

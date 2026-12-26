@@ -1,0 +1,182 @@
+use super::*;
+use btc::flags::Network;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn lost_receipt_fences_reads_until_reconciliation() {
+    let mut genesis = *include_bytes!("../../../../fixtures/mainnet/genesis.bin");
+    genesis[68..80].copy_from_slice(&[0xda, 0xe5, 0x49, 0x4d, 0xff, 0xff, 0x7f, 0x20, 2, 0, 0, 0]);
+    let raw = include_bytes!("../../../../fixtures/regtest/plain/c001.bin");
+    for terminal in [false, true] {
+        let now = 1_780_000_000;
+        let root = std::env::temp_dir().join(format!(
+            "lost-{}-{}-{terminal}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut replay = Replay::create(&root, Network::Regtest, &genesis).unwrap();
+        let anchor = replay.direct.issue(now).unwrap();
+        let Ok(ext) = pool::validate(
+            &replay.crypto,
+            &replay.store,
+            replay.direct.parent(),
+            anchor,
+            raw,
+        ) else {
+            panic!("invalid fixture")
+        };
+        let first = replay
+            .direct
+            .propose(&replay.crypto, raw.to_vec(), ext)
+            .unwrap();
+        let req = first.ticket().request;
+        let reserved = replay.store.persist(first).unwrap();
+        let sc::Effect::Persist(write) = replay.direct.durable(&replay.crypto, reserved).unwrap()
+        else {
+            panic!("missing write")
+        };
+        if terminal {
+            replay.store.persist(*write).unwrap();
+        }
+        replay.fence("receipt lost");
+        assert_eq!(replay.resolve(req.sequence, req.digest), Err(Fault::Fenced));
+        assert!(replay.position().is_err());
+        assert!(replay.write_checkpoint(&mut Vec::new()).is_err());
+        assert!(replay.connect(raw.to_vec(), now).is_err());
+        drop(replay);
+        let mut recovered = Replay::open(&root, Network::Regtest, &genesis, now).unwrap();
+        let sc::Recovery::Replay(out) = recovered.resolve(req.sequence, req.digest).unwrap() else {
+            panic!("unresolved request")
+        };
+        assert_eq!(
+            out.kind,
+            if terminal {
+                sc::Kind::Apply
+            } else {
+                sc::Kind::Cancel
+            }
+        );
+        assert_eq!(recovered.position().unwrap(), (out.tip, out.generation));
+        assert_eq!(out.tip.height, u32::from(terminal));
+        assert_eq!(recovered.connect(raw.to_vec(), now).is_err(), terminal);
+        assert_eq!(recovered.position().unwrap().0.height, 1);
+        drop(recovered);
+        let clean = Replay::open(&root, Network::Regtest, &genesis, now).unwrap();
+        assert_eq!(clean.position().unwrap().0.height, 1);
+        drop(clean);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn native_read_preserves_the_acquired_view_and_fences_on_uncertain_release() {
+    let now = 1_780_000_000;
+    let root = std::env::temp_dir().join(format!(
+        "readerr-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    assert!(!root.exists());
+    let mut replay = Replay::regtest(&root, now).unwrap();
+    let (base, base_gen) = replay.position().unwrap();
+    let plan = replay.direct.plan_query(Query::Tip).unwrap();
+    let busy = ReadFailure::Before(Fault::Busy);
+    assert_eq!(replay.finish_read(plan, Err(busy)), Err(busy));
+    assert_eq!(
+        replay.query(Query::ActiveHash(1)).unwrap_err(),
+        ReadFailure::Pinned {
+            tip: base,
+            generation: base_gen,
+            fault: Fault::Unavailable
+        }
+    );
+    let stale = replay.direct.plan_query(Query::Tip).unwrap();
+    replay
+        .connect(
+            include_bytes!("../../../../fixtures/regtest/plain/c001.bin").to_vec(),
+            now,
+        )
+        .unwrap();
+    let (tip, generation) = replay.position().unwrap();
+    assert_ne!(base_gen, generation);
+    let mut reply = replay.store.read_native(&stale).unwrap();
+    assert_eq!(reply.result, Err(Fault::Stale));
+    reply.result = Ok(Value::Tip);
+    assert_eq!(
+        replay.finish_read(stale, Ok(reply)),
+        Err(ReadFailure::Pinned {
+            tip,
+            generation,
+            fault: Fault::Stale
+        })
+    );
+    let (answer, _) = replay.query(Query::Tip).unwrap();
+    assert_eq!((answer.tip, answer.generation), (tip, generation));
+    let plan = replay.direct.plan_query(Query::Tip).unwrap();
+    let fenced = ReadFailure::Pinned {
+        tip,
+        generation,
+        fault: Fault::Fenced,
+    };
+    assert_eq!(replay.finish_read(plan, Err(fenced)), Err(fenced));
+    assert!(replay.position().is_err());
+    assert_eq!(
+        replay.query(Query::Tip).unwrap_err(),
+        ReadFailure::Before(Fault::Fenced)
+    );
+    drop(replay);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn workers_pin_before_publish_and_reject_other_stores_with_matching_counters() {
+    let now = 1_780_000_000;
+    let root = std::env::temp_dir().join(format!(
+        "owner-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let raw = include_bytes!("../../../../fixtures/regtest/plain/c001.bin");
+    let mut a = Replay::regtest(&root.join("a"), now).unwrap();
+    let mut b = Replay::regtest(&root.join("b"), now).unwrap();
+    let before = a.position().unwrap();
+    assert_eq!(b.position().unwrap(), before);
+    let old = a.begin_query(Query::Tip).unwrap();
+    let other = b.begin_query(Query::Tip).unwrap();
+    assert_eq!(
+        a.complete_query(other.read()),
+        Err(ReadFailure::Before(Fault::Stale))
+    );
+    let lhs = a.prepare(raw.to_vec(), now).unwrap();
+    let rhs = b.prepare(raw.to_vec(), now).unwrap();
+    assert!(a.prepare(raw.to_vec(), now).is_err());
+    assert!(a.publish(rhs.verify(&ScriptVerifier::new())).is_err());
+    assert_eq!(a.position().unwrap(), before);
+    let validated = std::thread::spawn(move || lhs.verify(&ScriptVerifier::new()))
+        .join()
+        .unwrap();
+    assert!(a.prune().unwrap().is_none());
+    let old = std::thread::spawn(move || old.read()).join().unwrap();
+    // No read lease remains, but a checked block still owns the publication slot.
+    let deferred = a.prune();
+    let result = a.publish(validated);
+    let read = a.complete_query(old);
+    let after = a.position();
+    drop((a, b));
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(matches!(deferred, Ok(None)), "prune: {deferred:?}");
+    assert!(matches!(result, Ok(Admission::Accepted(_))));
+    let answer = read.unwrap().0;
+    assert_eq!((answer.tip, answer.generation), before);
+    assert_eq!(after.unwrap().1, before.1 + 1);
+}

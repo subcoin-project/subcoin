@@ -1,0 +1,143 @@
+#![forbid(unsafe_code)]
+
+mod config;
+mod history;
+mod local;
+mod nonces;
+mod peer;
+mod service;
+mod watch;
+
+use std::{
+    net::TcpListener,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use subcoin_node::{Result, direct::Replay};
+use subcoin_rpc::codec::{self, Found, Method, PinContext, PostPin, PrePinError, Reply, RpcRead};
+
+fn now() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|t| t.as_secs())
+        .map_err(|e| e.to_string())
+}
+
+use subcoin_node::direct::{Answer, Query, ReadFailure};
+type ReadResult = std::result::Result<(Answer, [u8; 32]), ReadFailure>;
+
+fn query(req: RpcRead) -> Query {
+    match req.method {
+        Method::Tip => Query::Tip,
+        Method::Coin(k) => Query::Coin(k),
+        Method::Header(h) => Query::Header(h),
+    }
+}
+
+#[cfg(test)]
+fn reply(chain: &mut Replay, req: RpcRead) -> Result<Vec<u8>> {
+    encode(req, chain.query(query(req)))
+}
+
+fn encode(req: RpcRead, result: ReadResult) -> Result<Vec<u8>> {
+    let id = req.id;
+    use subcoin_node::direct::{Fault, Value};
+    use subcoin_rpc::codec::PostPinStatus as Status;
+    let method = req.method.kind();
+    let context;
+    let response = match result {
+        Ok((answer, rules_id)) => {
+            let payload = match (req.method, answer.value) {
+                (Method::Tip, Value::Tip) => Some(Found::Tip),
+                (Method::Coin(outpoint), Value::Coin(value)) => {
+                    value.map(|coin| Found::Coin { outpoint, coin })
+                }
+                (Method::Header(hash), Value::Header(value)) => {
+                    value.map(|header| Found::Header { hash, header })
+                }
+                _ => return Err("wrong query reply".into()),
+            };
+            context = PinContext {
+                rules_id,
+                tip: answer.tip,
+            };
+            let body = match payload {
+                Some(payload) => PostPin::Found {
+                    context: &context,
+                    payload,
+                },
+                None => PostPin::Status {
+                    method,
+                    status: Status::Absent,
+                },
+            };
+            Reply::PostPin {
+                id,
+                generation: answer.generation,
+                body,
+            }
+        }
+        Err(ReadFailure::Before(Fault::Busy)) => Reply::PrePin(PrePinError::Busy { id }),
+        Err(ReadFailure::Before(_)) => Reply::PrePin(PrePinError::Unavailable { id }),
+        Err(ReadFailure::Pinned {
+            generation, fault, ..
+        }) => {
+            let status = match fault {
+                Fault::Busy => Status::Busy,
+                Fault::Expired => Status::Expired,
+                Fault::Unavailable | Fault::Fenced => Status::Unavailable,
+                _ => return Err("inconsistent query reply".into()),
+            };
+            Reply::PostPin {
+                id,
+                generation,
+                body: PostPin::Status { method, status },
+            }
+        }
+    };
+    codec::encode(&response).map_err(|e| e.to_string())
+}
+
+fn run() -> Result<()> {
+    let cfg = config::parse(std::env::args().skip(1))?;
+    watch::run(
+        || match cfg.history {
+            Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {
+                history::open(&cfg.datadir, addr, now()?)
+            }
+            _ => Replay::regtest(&cfg.datadir, now()?),
+        },
+        |chain| {
+            chain.call(Instant::now(), |chain| {
+                let (tip, generation) = chain.position()?;
+                println!("opened height={} generation={generation}", tip.height);
+                Ok(())
+            })?;
+            if !cfg.peers.is_empty() {
+                service::sync(chain, &cfg)?
+            }
+            if cfg.prune {
+                while chain.call(Instant::now(), Replay::prune)?.is_some() {}
+            }
+            if let Some(bind) = cfg.rpc {
+                if !bind.ip().is_loopback() {
+                    return Err("RPC must be loopback".into());
+                }
+                let listener = chain.call(Instant::now(), |_| {
+                    TcpListener::bind(bind).map_err(|e| e.to_string())
+                })?;
+                return service::serve(chain, &cfg, listener);
+            }
+            Ok(())
+        },
+    )
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("subcoind: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

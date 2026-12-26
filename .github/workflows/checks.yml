@@ -1,0 +1,57 @@
+# Requires a fresh isolated macOS ARM64 worker with the offline tool bundle.
+name: Checks
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    if: github.ref_type == 'branch' && github.ref_protected
+    runs-on: [self-hosted, macOS, ARM64, subcoin-offline]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Run offline checks and conformance fixtures
+        run: |
+          set -euo pipefail
+          export CARGO_NET_OFFLINE=true
+
+          case "$(rustc --version)" in
+            "rustc 1.100.1"|"rustc 1.100.1 "*)
+              ;;
+            *)
+              echo "expected rustc 1.100.1, got $(rustc --version)" >&2
+              exit 1
+              ;;
+          esac
+
+          OUT="$(mktemp -d)"
+          OUT="$(cd "$OUT" && pwd -P)"
+          case "$OUT/" in
+            "$PWD/"*)
+              echo "output dir must be outside checkout" >&2
+              exit 1
+              ;;
+          esac
+          export CARGO_TARGET_DIR="$OUT/target"
+
+          shasum -a 256 -c tools/xtask/src/boundaries/lock.sha256
+          cargo metadata --locked --offline --format-version 1 >/dev/null
+          (cd conformance && shasum -a 256 -c manifest)
+          cargo run --offline --locked -p xtask -- boundaries
+          bash tools/xtask/check-forbidden-edge.sh "$OUT/edge"
+          cargo run --offline --locked -p xtask -- coverage --neutral spec --cases conformance --profile profiles/rust --scope UTXO-001
+          cargo fmt --all -- --check
+          cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+          cargo test --offline --locked --workspace
+          SUBCOIN_CASE_OUT="$OUT/cases" cargo run --offline --locked -p xtask -- cases UTXO-001

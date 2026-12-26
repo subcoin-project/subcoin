@@ -1,0 +1,10 @@
+[package]
+name = "subcoin-storage"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rusqlite = "=0.32.1"
+subcoin-chainstate = { path = "../chainstate", default-features = false }
+subcoin-consensus = { path = "../consensus", default-features = false }

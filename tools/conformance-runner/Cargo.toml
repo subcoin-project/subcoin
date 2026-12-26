@@ -1,0 +1,8 @@
+[package]
+name = "conformance-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+subcoin-consensus = { path = "../../crates/consensus", default-features = false }

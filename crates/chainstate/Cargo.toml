@@ -1,0 +1,11 @@
+[package]
+name = "subcoin-chainstate"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+subcoin-consensus = { path = "../consensus", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

@@ -1,0 +1,8 @@
+[package]
+name = "subcoin-replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+subcoin-node = { path = "../../crates/node", default-features = false }

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = [
+    "bins/replay",
+    "bins/subcoind",
+    "crates/chainstate",
+    "crates/consensus",
+    "crates/node",
+    "crates/p2p",
+    "crates/rpc",
+    "crates/storage",
+    "tests/scenarios",
+    "tools/conformance-runner",
+    "tools/fault-driver",
+    "tools/oracle",
+    "tools/storage-pilot",
+    "tools/xtask",
+]

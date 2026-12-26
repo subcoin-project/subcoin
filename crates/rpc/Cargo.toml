@@ -1,0 +1,9 @@
+[package]
+name = "subcoin-rpc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+subcoin-consensus = { path = "../consensus", default-features = false }
+subcoin-chainstate = { path = "../chainstate", default-features = false }

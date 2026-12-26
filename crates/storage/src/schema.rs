@@ -1,0 +1,320 @@
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+use crate::btc::{flags::Network, native::genesis_hash};
+use crate::{Meta, Result, codec, require, sc};
+
+const BUSY_TIMEOUT_MS: u32 = 5_000;
+const SCHEMA_VERSION: i64 = 4;
+const RULES: &str = "regtest-v31-plain";
+const FLOOR: i64 = 0;
+const MAINNET: &str = "mainnet-v31";
+const REGTEST: &str = "regtest-v31";
+
+const TABLES: [(&str, &str); 7] = [
+    (
+        "active",
+        "CREATE TABLE active (height INTEGER PRIMARY KEY NOT NULL CHECK (height BETWEEN 0 AND 2147483647), mtp INTEGER NOT NULL DEFAULT 0 CHECK (mtp BETWEEN 0 AND 4294967295), hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32)) STRICT",
+    ),
+    (
+        "blocks",
+        "CREATE TABLE blocks (hash BLOB PRIMARY KEY NOT NULL CHECK (length(hash) = 32), admission INTEGER NOT NULL UNIQUE CHECK (admission >= 1), parent BLOB NOT NULL CHECK (length(parent) = 32), tip BLOB NOT NULL CHECK (length(tip) = 68), body BLOB NOT NULL, undo BLOB NOT NULL, overwrite INTEGER NOT NULL DEFAULT 0 CHECK (overwrite IN (0,1)), rebuilt INTEGER NOT NULL DEFAULT 0 CHECK(rebuilt IN (0,1)), pruned INTEGER NOT NULL DEFAULT 0 CHECK ((pruned = 0 AND length(body) BETWEEN 81 AND 4000000 AND length(undo) BETWEEN 4 AND 300000000) OR (pruned = 1 AND length(body) = 80 AND length(undo) = 0))) STRICT",
+    ),
+    (
+        "coins",
+        "CREATE TABLE coins (namespace BLOB NOT NULL CHECK (length(namespace) = 8), k BLOB NOT NULL CHECK (length(k) = 36), v BLOB NOT NULL CHECK (length(v) BETWEEN 14 AND 10015), PRIMARY KEY (namespace, k)) STRICT",
+    ),
+    (
+        "meta",
+        "CREATE TABLE meta (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), version INTEGER NOT NULL CHECK (version = 4), rules TEXT NOT NULL CHECK (rules IN ('regtest-v31-plain','mainnet-v31','regtest-v31')), genesis BLOB NOT NULL CHECK (length(genesis) = 32), boot BLOB NOT NULL CHECK (length(boot) = 8), generation BLOB NOT NULL CHECK (length(generation) = 8), tip BLOB NOT NULL CHECK (length(tip) = 68), seq BLOB NOT NULL CHECK (length(seq) = 8), retired BLOB NOT NULL CHECK (length(retired) = 8), floor INTEGER NOT NULL CHECK (floor BETWEEN 0 AND 2147483647), namespace BLOB NOT NULL CHECK (length(namespace) = 8)) STRICT",
+    ),
+    (
+        "outcomes",
+        "CREATE TABLE outcomes (seq BLOB PRIMARY KEY NOT NULL CHECK (length(seq) = 8), result BLOB NOT NULL CHECK (length(result) = 194)) STRICT",
+    ),
+    (
+        "pending",
+        "CREATE TABLE pending (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), request BLOB NOT NULL CHECK (length(request) = 117)) STRICT",
+    ),
+    (
+        "staging",
+        "CREATE TABLE staging (job BLOB NOT NULL CHECK (length(job) = 8), cursor INTEGER NOT NULL CHECK (cursor BETWEEN 0 AND 254), base BLOB NOT NULL CHECK (length(base) = 68), generation BLOB NOT NULL CHECK (length(generation) = 8), target BLOB NOT NULL CHECK (length(target) = 32), hash BLOB NOT NULL CHECK (length(hash) = 32), delta BLOB NOT NULL CHECK (length(delta) BETWEEN 52 AND 460), PRIMARY KEY (job, cursor)) STRICT",
+    ),
+];
+
+const AUTOINDEXES: [(&str, &str); 6] = [
+    ("sqlite_autoindex_active_1", "active"),
+    ("sqlite_autoindex_blocks_1", "blocks"),
+    ("sqlite_autoindex_blocks_2", "blocks"),
+    ("sqlite_autoindex_coins_1", "coins"),
+    ("sqlite_autoindex_outcomes_1", "outcomes"),
+    ("sqlite_autoindex_staging_1", "staging"),
+];
+
+fn pragma_i64(db: &Connection, sql: &str) -> Result<i64> {
+    Ok(db.query_row(sql, [], |row| row.get(0))?)
+}
+
+pub(crate) fn connect(path: &Path, fresh: bool, read_only: bool) -> Result<Connection> {
+    require(!(fresh && read_only))?;
+    require(!path.as_os_str().is_empty() && path.as_os_str() != ":memory:")?;
+
+    let mut flags = OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    if read_only {
+        flags |= OpenFlags::SQLITE_OPEN_READ_ONLY;
+    } else {
+        flags |= OpenFlags::SQLITE_OPEN_READ_WRITE;
+        if fresh {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
+    }
+
+    let db = Connection::open_with_flags(path, flags)?;
+    require(db.is_autocommit())?;
+
+    db.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
+    require(pragma_i64(&db, "PRAGMA busy_timeout")? == i64::from(BUSY_TIMEOUT_MS))?;
+
+    let mode_sql = if fresh {
+        "PRAGMA journal_mode = WAL"
+    } else {
+        "PRAGMA journal_mode"
+    };
+    let mode: String = db.query_row(mode_sql, [], |row| row.get(0))?;
+    require(mode.eq_ignore_ascii_case("wal"))?;
+
+    db.execute_batch(
+        "PRAGMA synchronous = FULL;
+         PRAGMA fullfsync = ON;
+         PRAGMA checkpoint_fullfsync = ON;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 34359738368;",
+    )?;
+    require(pragma_i64(&db, "PRAGMA synchronous")? == 2)?;
+    require(pragma_i64(&db, "PRAGMA fullfsync")? == 1)?;
+    require(pragma_i64(&db, "PRAGMA checkpoint_fullfsync")? == 1)?;
+    require(pragma_i64(&db, "PRAGMA foreign_keys")? == 1)?;
+
+    if read_only {
+        db.execute_batch("PRAGMA query_only = ON;")?;
+    } else {
+        db.execute_batch(
+            "PRAGMA cache_size = -8388608;
+             PRAGMA wal_autocheckpoint = 131072;",
+        )?;
+    }
+    require(pragma_i64(&db, "PRAGMA query_only")? == i64::from(read_only))?;
+    require(db.is_autocommit())?;
+
+    Ok(db)
+}
+
+pub(crate) fn create(db: &Connection, genesis: sc::Tip) -> Result<()> {
+    initialize(db, genesis, None, 0)
+}
+pub(crate) fn initialize(
+    db: &Connection,
+    genesis: sc::Tip,
+    network: Option<Network>,
+    mtp: u32,
+) -> Result<()> {
+    let rules = match network {
+        None => RULES,
+        Some(Network::Mainnet) => MAINNET,
+        Some(Network::Regtest) => REGTEST,
+    };
+    let namespace = u64::from(network.is_some()).to_be_bytes();
+    require(!db.is_autocommit())?;
+    require(genesis.height == 0)?;
+
+    let existing: i64 =
+        db.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| r.get(0))?;
+    require(existing == 0)?;
+
+    for (_, ddl) in TABLES {
+        db.execute(ddl, [])?;
+    }
+
+    let zero = 0u64.to_be_bytes();
+    let one = 1u64.to_be_bytes();
+    let tip = codec::tip(&genesis);
+
+    db.execute(
+        "INSERT INTO meta (id, version, rules, genesis, boot, generation, tip, seq, retired, floor, namespace) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            SCHEMA_VERSION,
+            rules,
+            genesis.hash.as_slice(),
+            zero.as_slice(),
+            one.as_slice(),
+            tip.as_slice(),
+            zero.as_slice(),
+            zero.as_slice(),
+            FLOOR,
+            namespace.as_slice(),
+        ],
+    )?;
+    db.execute(
+        "INSERT INTO active (height, hash, mtp) VALUES (0, ?1, ?2)",
+        params![genesis.hash.as_slice(), mtp],
+    )?;
+
+    Ok(())
+}
+
+pub(crate) fn verify(db: &Connection) -> Result<()> {
+    let mut db_list = db.prepare("PRAGMA database_list")?;
+    let dbs: Vec<String> = db_list
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    require(dbs.len() == 1 && dbs[0] == "main")?;
+
+    let mut stmt = db.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT 14",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut seen_tables = Vec::with_capacity(TABLES.len());
+    let mut seen_indexes = Vec::with_capacity(AUTOINDEXES.len());
+
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let tbl_name: String = row.get(2)?;
+        let sql: Option<String> = row.get(3)?;
+        match kind.as_str() {
+            "table" => {
+                require(tbl_name == name)?;
+                let Some(ddl) = sql else {
+                    return Err(sc::Fault::Corrupt.into());
+                };
+                seen_tables.push((name, ddl));
+            }
+            "index" => {
+                require(sql.is_none())?;
+                seen_indexes.push((name, tbl_name));
+            }
+            _ => return Err(sc::Fault::Corrupt.into()),
+        }
+    }
+
+    require(seen_tables.len() == TABLES.len())?;
+    for ((name, ddl), (expected_name, expected_ddl)) in seen_tables.iter().zip(TABLES) {
+        require(name == expected_name && ddl == expected_ddl)?;
+    }
+
+    require(seen_indexes.len() == AUTOINDEXES.len())?;
+    for ((name, tbl_name), (expected_name, expected_tbl)) in seen_indexes.iter().zip(AUTOINDEXES) {
+        require(name == expected_name && tbl_name == expected_tbl)?;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn meta(db: &Connection) -> Result<Meta> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, version, rules, genesis, boot, generation, tip, seq, retired, floor, namespace \
+         FROM meta",
+    )?;
+    let mut rows = stmt.query([])?;
+    let Some(row) = rows.next()? else {
+        return Err(sc::Fault::Corrupt.into());
+    };
+
+    let id: i64 = row.get(0)?;
+    let version: i64 = row.get(1)?;
+    let rules: String = row.get(2)?;
+    let genesis: Vec<u8> = row.get(3)?;
+    let boot: Vec<u8> = row.get(4)?;
+    let generation: Vec<u8> = row.get(5)?;
+    let tip: Vec<u8> = row.get(6)?;
+    let seq: Vec<u8> = row.get(7)?;
+    let retired: Vec<u8> = row.get(8)?;
+    let floor: i64 = row.get(9)?;
+    let namespace: Vec<u8> = row.get(10)?;
+
+    require(rows.next()?.is_none())?;
+    drop(rows);
+    drop(stmt);
+
+    require(id == 1)?;
+    require(version == SCHEMA_VERSION)?;
+    let network = match rules.as_str() {
+        RULES => None,
+        MAINNET => Some(Network::Mainnet),
+        REGTEST => Some(Network::Regtest),
+        _ => return Err(sc::Fault::Corrupt.into()),
+    };
+    require(
+        genesis
+            == network
+                .map(genesis_hash)
+                .unwrap_or_else(|| crate::btc::Context::genesis().tip()),
+    )?;
+    require(floor == FLOOR || network.is_some())?;
+
+    let boot = codec::num(&boot)?;
+    let generation = codec::num(&generation)?;
+    let tip = codec::parse_tip(&tip)?;
+    require((0..=i64::from(tip.height.saturating_sub(sc::retention::RETAIN))).contains(&floor))?;
+    let seq = codec::num(&seq)?;
+    let retired = codec::num(&retired)?;
+    let namespace = codec::num(&namespace)?;
+
+    require(generation >= 1)?;
+    if network.is_some() {
+        require(namespace == 1)?;
+    } else {
+        require(namespace <= seq && tip.height <= 149)?;
+    }
+    require(retired <= seq)?;
+
+    if tip.height == 0 {
+        require(tip.hash.as_slice() == genesis.as_slice())?;
+    } else {
+        require(tip.hash.as_slice() != genesis.as_slice())?;
+    }
+
+    let active_genesis: Option<Vec<u8>> = db
+        .prepare_cached("SELECT hash FROM active WHERE height = 0")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    require(active_genesis.as_deref() == Some(genesis.as_slice()))?;
+
+    if boot == 0 {
+        require(
+            generation == 1
+                && tip.height == 0
+                && seq == 0
+                && retired == 0
+                && namespace == u64::from(network.is_some()),
+        )?;
+        let fresh: i64 = db.query_row(
+            "SELECT \
+                 (SELECT count(*) FROM active) = 1 \
+                 AND NOT EXISTS (SELECT 1 FROM blocks) \
+                 AND NOT EXISTS (SELECT 1 FROM coins) \
+                 AND NOT EXISTS (SELECT 1 FROM pending) \
+                 AND NOT EXISTS (SELECT 1 FROM outcomes) \
+                 AND NOT EXISTS (SELECT 1 FROM staging)",
+            [],
+            |r| r.get(0),
+        )?;
+        require(fresh == 1)?;
+    }
+
+    Ok(Meta {
+        network,
+        boot,
+        generation,
+        tip,
+        seq,
+        retired,
+        namespace,
+    })
+}

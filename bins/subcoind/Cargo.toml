@@ -1,0 +1,10 @@
+[package]
+name = "subcoind"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+subcoin-node = { path = "../../crates/node", default-features = false }
+subcoin-p2p = { path = "../../crates/p2p", default-features = false }
+subcoin-rpc = { path = "../../crates/rpc", default-features = false }

@@ -1,0 +1,12 @@
+[package]
+name = "fault-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+subcoin-consensus = { path = "../../crates/consensus", default-features = false }
+subcoin-chainstate = { path = "../../crates/chainstate", default-features = false }
+subcoin-storage = { path = "../../crates/storage", default-features = false }
+subcoin-node = { path = "../../crates/node", default-features = false }
+sha2 = "=0.10.9"

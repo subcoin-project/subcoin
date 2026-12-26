@@ -1,0 +1,58 @@
+target = "aarch64-apple-darwin"
+
+[rust]
+release = "1.100.1"
+host = "aarch64-apple-darwin"
+llvm_version = "23.1.5"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+
+[rust.rustc]
+binary = "bin/rustc"
+version = "1.100.1"
+commit_short = "20ddd0171"
+commit_hash = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+commit_date = "2026-11-25"
+sha256 = "e0dcbc50f9763a8e66cc16316bf6d70193897fa7059573f6fbedc5d4fad47359"
+
+[rust.cargo]
+binary = "bin/cargo"
+version = "1.100.1"
+commit_short = "3acc79c0c"
+commit_date = "2026-11-05"
+sha256 = "432da83b271c72c79fcb29a09d71a29f1fc6e7ccb09253545b7b0e1175908808"
+
+[verus]
+platform = "macos_aarch64"
+release = "0.2026.12.20.7c69201"
+commit_hash = "7c69201dc9760da87be2306d74fc2f281a4fbf50"
+asset_id = 913944459
+archive = "verus.zip"
+archive_sha256 = "2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c"
+
+[verus.files]
+"verus-arm64-macos/verus" = "f354b71ad913747eb83da0667957e92d406c9e8ad89e3de934403bf5702c49b3"
+"verus-arm64-macos/z3" = "edae32f9e37ea4b5bb35310d72f0e352d0dc07626cac4e9e30bc1ea9a5bc8efb"
+"verus-arm64-macos/vstd.vir" = "e11250c7bd8b0e6e9b9f0baed0c1123ea3b6a52258125ee34b439674de8c13c5"
+"verus-arm64-macos/libvstd.rlib" = "1613708f63b5a4c8f616bf1467106572a916e78b771cee7414d924a6b61ec20a"
+"verus-arm64-macos/rust_verify" = "4f9dbc17319c58a83c830526ee799610a1db1b95269955e56f7c72675256f529"
+
+[z3]
+version = "4.16.0"
+source = "verus-bundled"
+file = "verus-arm64-macos/z3"
+
+[tlc]
+version = "v1.8.0"
+artifact_id = 936560269
+x_git_revision = "cc8aa015febd8504d74f19b475da489848af9de9"
+build = "2026.12.24.201134"
+file = "tla2tools.jar"
+sha256 = "9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1"
+
+[jdk]
+provider = "jdk4py"
+distribution = "Temurin"
+version = "25.0.5.1+2"
+file = "jdk4py/java-runtime/bin/java"
+sha256 = "2aa0eebf17e59ae9494595aa166e4ffe695128c895e757e6ced7312af68063bb"

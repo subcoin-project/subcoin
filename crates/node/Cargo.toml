@@ -1,0 +1,14 @@
+[package]
+name = "subcoin-node"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+subcoin-consensus = { path = "../consensus", default-features = false }
+subcoin-chainstate = { path = "../chainstate", default-features = false }
+subcoin-storage = { path = "../storage", default-features = false }
+sha2 = "=0.10.9"
+secp256k1 = { version = "=0.31.1", default-features = false, features = ["alloc"] }
+sha1 = "=0.10.7"
+ripemd = "=0.1.3"

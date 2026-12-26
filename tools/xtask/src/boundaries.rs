@@ -1,0 +1,451 @@
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const META: &str = "metadata --locked --offline --format-version 1 --all-features";
+const FORBID: &str = "polkadot- sc- sp- frame- bitcoin subcoin-";
+const NULLS: &str = "kind rename target registry";
+
+#[derive(Clone, Copy)]
+enum Dep {
+    CratesIo(&'static str, &'static str),
+    Local(&'static str, &'static str, bool),
+}
+
+impl Dep {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::CratesIo(n, _) | Self::Local(n, _, _) => n,
+        }
+    }
+}
+
+struct Member {
+    name: &'static str,
+    dir: &'static str,
+    deps: &'static [Dep],
+}
+
+const MEMBERS: [Member; 14] = [
+    Member {
+        name: "subcoind",
+        dir: "bins/subcoind",
+        deps: &[
+            Dep::Local("subcoin-node", "crates/node", false),
+            Dep::Local("subcoin-p2p", "crates/p2p", false),
+            Dep::Local("subcoin-rpc", "crates/rpc", false),
+        ],
+    },
+    Member {
+        name: "subcoin-rpc",
+        dir: "crates/rpc",
+        deps: &[
+            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::Local("subcoin-chainstate", "crates/chainstate", false),
+        ],
+    },
+    Member {
+        name: "subcoin-p2p",
+        dir: "crates/p2p",
+        deps: &[Dep::Local("subcoin-consensus", "crates/consensus", false)],
+    },
+    Member {
+        name: "subcoin-node",
+        dir: "crates/node",
+        deps: &[
+            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::Local("subcoin-chainstate", "crates/chainstate", false),
+            Dep::Local("subcoin-storage", "crates/storage", false),
+            Dep::CratesIo("secp256k1", "0.31.1"),
+            Dep::CratesIo("sha1", "0.10.7"),
+            Dep::CratesIo("ripemd", "0.1.3"),
+            Dep::CratesIo("sha2", "0.10.9"),
+        ],
+    },
+    Member {
+        name: "subcoin-replay",
+        dir: "bins/replay",
+        deps: &[Dep::Local("subcoin-node", "crates/node", false)],
+    },
+    Member {
+        name: "scenarios",
+        dir: "tests/scenarios",
+        deps: &[
+            Dep::Local("subcoin-p2p", "crates/p2p", false),
+            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::Local("subcoin-chainstate", "crates/chainstate", false),
+            Dep::Local("subcoin-storage", "crates/storage", false),
+            Dep::Local("subcoin-node", "crates/node", false),
+            Dep::CratesIo("sha2", "0.10.9"),
+        ],
+    },
+    Member {
+        name: "fault-driver",
+        dir: "tools/fault-driver",
+        deps: &[
+            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::Local("subcoin-chainstate", "crates/chainstate", false),
+            Dep::Local("subcoin-storage", "crates/storage", false),
+            Dep::Local("subcoin-node", "crates/node", false),
+            Dep::CratesIo("sha2", "0.10.9"),
+        ],
+    },
+    Member {
+        name: "oracle",
+        dir: "tools/oracle",
+        deps: &[Dep::CratesIo("sha2", "0.10.9")],
+    },
+    Member {
+        name: "subcoin-chainstate",
+        dir: "crates/chainstate",
+        deps: &[Dep::Local("subcoin-consensus", "crates/consensus", false)],
+    },
+    Member {
+        name: "subcoin-storage",
+        dir: "crates/storage",
+        deps: &[
+            Dep::CratesIo("rusqlite", "0.32.1"),
+            Dep::Local("subcoin-chainstate", "crates/chainstate", false),
+            Dep::Local("subcoin-consensus", "crates/consensus", false),
+        ],
+    },
+    Member {
+        name: "xtask",
+        dir: "tools/xtask",
+        deps: &[
+            Dep::Local("subcoin-storage", "crates/storage", false),
+            Dep::Local("subcoin-chainstate", "crates/chainstate", false),
+            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::Local("subcoin-node", "crates/node", false),
+            Dep::Local("subcoin-p2p", "crates/p2p", false),
+            Dep::Local("subcoin-rpc", "crates/rpc", false),
+            Dep::CratesIo("csv", "1.4.0"),
+            Dep::CratesIo("serde_json", "1.0.157"),
+            Dep::CratesIo("sha2", "0.10.9"),
+        ],
+    },
+    Member {
+        name: "storage-pilot",
+        dir: "tools/storage-pilot",
+        deps: &[Dep::CratesIo("rusqlite", "0.32.1")],
+    },
+    Member {
+        name: "subcoin-consensus",
+        dir: "crates/consensus",
+        deps: &[],
+    },
+    Member {
+        name: "conformance-runner",
+        dir: "tools/conformance-runner",
+        deps: &[Dep::Local("subcoin-consensus", "crates/consensus", false)],
+    },
+];
+
+fn s<'a>(v: &'a Value, k: &str) -> Result<&'a str, &'static str> {
+    v.get(k).and_then(Value::as_str).ok_or("bad string")
+}
+
+fn a<'a>(v: &'a Value, k: &str) -> Result<&'a [Value], &'static str> {
+    v.get(k)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or("bad array")
+}
+
+fn null(v: &Value, k: &str) -> bool {
+    v.get(k).is_none_or(Value::is_null)
+}
+
+fn ok(cond: bool, msg: &'static str) -> Result<(), &'static str> {
+    cond.then_some(()).ok_or(msg)
+}
+
+fn forbidden(name: &str) -> bool {
+    let n = name.to_ascii_lowercase().replace('_', "-");
+    n == "subcoin" || FORBID.split(' ').any(|p| n.starts_with(p))
+}
+
+fn local_id<'a>(name: &str, dir: &str, ids: &[&'a str]) -> Option<&'a str> {
+    MEMBERS
+        .iter()
+        .position(|m| m.name == name && m.dir == dir)
+        .and_then(|i| ids.get(i).copied())
+}
+
+fn check_manifest_deps(p: &Value, m: &Member, root: &Path) -> Result<(), Box<dyn Error>> {
+    let deps = a(p, "dependencies")?;
+    ok(deps.len() == m.deps.len(), "member dep count mismatch")?;
+    let mut seen = HashSet::new();
+    for d in deps {
+        let name = s(d, "name")?;
+        let secp = m.name == "subcoin-node" && name == "secp256k1";
+        let exact_features = if secp {
+            d.get("features") == Some(&serde_json::json!(["alloc"]))
+        } else {
+            a(d, "features")?.is_empty()
+        };
+        let base = NULLS.split(' ').all(|k| null(d, k))
+            && d.get("optional") == Some(&Value::Bool(false))
+            && exact_features;
+        ok(base, "unexpected member dep attrs")?;
+        let i = m
+            .deps
+            .iter()
+            .position(|spec| spec.name() == name)
+            .ok_or("unexpected member dependency")?;
+        ok(seen.insert(i), "duplicate member dependency")?;
+        match m.deps[i] {
+            Dep::CratesIo(_, ver) => {
+                let good = s(d, "source").ok() == Some(CRATES_IO)
+                    && null(d, "path")
+                    && d.get("uses_default_features") == Some(&Value::Bool(!secp))
+                    && s(d, "req")?.strip_prefix('=') == Some(ver);
+                ok(good, "member registry dep mismatch")?;
+            }
+            Dep::Local(_, dir, def) => {
+                let path = fs::canonicalize(s(d, "path")?)?;
+                let good = null(d, "source")
+                    && path == root.join(dir)
+                    && d.get("uses_default_features") == Some(&Value::Bool(def))
+                    && s(d, "req")? == "*";
+                ok(good, "member path dep mismatch")?;
+            }
+        }
+    }
+    ok(seen.len() == m.deps.len(), "missing member dependency")?;
+    Ok(())
+}
+
+fn check_resolved_deps(
+    m: &Member,
+    dids: &[Value],
+    deps: &[Value],
+    pkgs: &HashMap<&str, &Value>,
+    member_ids: &[&str],
+) -> Result<(), &'static str> {
+    ok(
+        dids.len() == m.deps.len() && deps.len() == m.deps.len(),
+        "member resolved dep count",
+    )?;
+    let mut seen = HashSet::new();
+    for d in deps {
+        let (direct, pid) = (s(d, "name")?, s(d, "pkg")?);
+        let target = pkgs.get(pid).ok_or("unknown dep")?;
+        let (pkg_name, pkg_ver) = (s(target, "name")?, s(target, "version")?);
+        let ks = a(d, "dep_kinds")?;
+        let normal = !ks.is_empty() && ks.iter().all(|k| null(k, "kind") && null(k, "target"));
+        ok(normal, "unexpected member dep kind")?;
+        let i = m
+            .deps
+            .iter()
+            .position(|spec| spec.name() == pkg_name)
+            .ok_or("unexpected resolved member dep")?;
+        ok(seen.insert(i), "duplicate resolved member dep")?;
+        ok(
+            direct == pkg_name.replace('-', "_"),
+            "resolved direct name mismatch",
+        )?;
+        match m.deps[i] {
+            Dep::CratesIo(_, ver) => {
+                let good = s(target, "source").ok() == Some(CRATES_IO) && pkg_ver == ver;
+                ok(good, "resolved registry dep mismatch")?;
+            }
+            Dep::Local(n, dir, _) => {
+                let expected = local_id(n, dir, member_ids).ok_or("missing local dep")?;
+                ok(pid == expected, "resolved local dep mismatch")?;
+            }
+        }
+    }
+    ok(seen.len() == m.deps.len(), "missing resolved member dep")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod graph_mutations;
+
+pub fn check() -> Result<(), Box<dyn Error>> {
+    let (root, meta) = metadata()?;
+    validate(&root, &meta)
+}
+
+fn metadata() -> Result<(PathBuf, Value), Box<dyn Error>> {
+    let root = fs::canonicalize(
+        env::current_dir()?
+            .ancestors()
+            .find(|p| p.join("Cargo.toml").is_file() && p.join("tools").is_dir())
+            .ok_or("workspace root not found")?,
+    )?;
+    let out = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(&root)
+        .args(META.split(' '))
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("cargo metadata failed {}", err.trim()).into());
+    }
+    Ok((root, serde_json::from_slice(&out.stdout)?))
+}
+
+fn validate(root: &Path, meta: &Value) -> Result<(), Box<dyn Error>> {
+    let v1 = meta.get("version").and_then(Value::as_u64) == Some(1);
+    let wr = fs::canonicalize(s(meta, "workspace_root")?)?;
+    ok(v1 && wr == root, "workspace root mismatch")?;
+    let raw = a(meta, "workspace_members")?;
+    let members: HashSet<_> = raw.iter().filter_map(Value::as_str).collect();
+    ok(
+        raw.len() == MEMBERS.len() && members.len() == MEMBERS.len(),
+        "bad member count",
+    )?;
+    let mut build_code = Vec::new();
+    let mut pkgs = HashMap::new();
+    let mut by_idx = [None; MEMBERS.len()];
+    let mut by_id = HashMap::new();
+    for p in a(meta, "packages")? {
+        let (id, name) = (s(p, "id")?, s(p, "name")?);
+        let version = s(p, "version")?;
+        ok(pkgs.insert(id, p).is_none(), "duplicate package")?;
+        match p.get("source") {
+            Some(Value::Null) => {
+                let real = fs::canonicalize(s(p, "manifest_path")?)?;
+                let targets = a(p, "targets")?;
+                let good_targets = !targets.is_empty()
+                    && targets.iter().all(|t| {
+                        a(t, "kind").is_ok_and(|ks| {
+                            !ks.is_empty()
+                                && ks.iter().all(|k| {
+                                    k.as_str()
+                                        .is_some_and(|k| k != "custom-build" && k != "proc-macro")
+                                })
+                        })
+                    });
+                let no_features = p
+                    .get("features")
+                    .and_then(Value::as_object)
+                    .is_some_and(Map::is_empty);
+                ok(
+                    members.contains(id) && good_targets && no_features,
+                    "unexpected local package",
+                )?;
+                let idx = MEMBERS
+                    .iter()
+                    .position(|m| m.name == name && root.join(m.dir).join("Cargo.toml") == real)
+                    .ok_or("unexpected workspace member")?;
+                ok(
+                    by_idx[idx].replace(id).is_none(),
+                    "duplicate workspace member",
+                )?;
+                by_id.insert(id, idx);
+                check_manifest_deps(p, &MEMBERS[idx], root)?;
+            }
+            Some(Value::String(src)) if src == CRATES_IO && !members.contains(id) => {
+                ok(!forbidden(name), "forbidden package")?;
+                let targets = a(p, "targets")?;
+                ok(!targets.is_empty(), "no registry targets")?;
+                for t in targets {
+                    let [kind] = a(t, "kind")? else {
+                        return Err("invalid registry target".into());
+                    };
+                    let k = kind.as_str().ok_or("invalid registry target")?;
+                    match k {
+                        "custom-build" | "proc-macro" => {
+                            build_code.push(format!("{name}@{version} {k} {}", s(t, "name")?))
+                        }
+                        "lib" | "test" | "bin" | "example" | "bench" => {}
+                        _ => return Err("unknown registry target".into()),
+                    }
+                }
+            }
+            _ => return Err("unexpected package source".into()),
+        }
+    }
+    let mut member_ids = [""; MEMBERS.len()];
+    for (slot, id) in member_ids.iter_mut().zip(by_idx) {
+        *slot = id.ok_or("missing workspace member")?;
+    }
+
+    let nodes = a(meta.get("resolve").ok_or("no resolve")?, "nodes")?;
+    ok(nodes.len() == pkgs.len(), "node count mismatch")?;
+    let mut seen = HashSet::new();
+    for node in nodes {
+        let id = s(node, "id")?;
+        ok(pkgs.contains_key(id) && seen.insert(id), "bad node")?;
+        let (dids, deps) = (a(node, "dependencies")?, a(node, "deps")?);
+        let set: HashSet<_> = dids.iter().filter_map(Value::as_str).collect();
+        ok(set.len() == dids.len(), "duplicate dep edge")?;
+        let member = by_id.get(id).map(|&i| &MEMBERS[i]);
+        for &d in &set {
+            let allowed_local = member.is_some_and(|m| {
+                m.deps.iter().any(|spec| match *spec {
+                    Dep::Local(n, dir, _) => local_id(n, dir, &member_ids) == Some(d),
+                    Dep::CratesIo(_, _) => false,
+                })
+            });
+            ok(
+                pkgs.contains_key(d) && (!members.contains(d) || allowed_local),
+                "bad edge",
+            )?;
+        }
+        let mut seen_pids = HashSet::new();
+        for d in deps {
+            let (name, pid) = (s(d, "name")?, s(d, "pkg")?);
+            ok(pkgs.contains_key(pid) && set.contains(pid), "bad edge")?;
+            if member.is_none() {
+                let kinds = a(d, "dep_kinds")?;
+                ok(!kinds.is_empty(), "missing dependency kind")?;
+                for kind in kinds {
+                    match kind.get("kind") {
+                        Some(Value::Null) => {}
+                        Some(Value::String(k)) if k == "dev" => {}
+                        Some(Value::String(k)) if k == "build" => {
+                            let (src, dst) = (pkgs[id], pkgs[pid]);
+                            build_code.push(format!(
+                                "{}@{} build {}@{}",
+                                s(src, "name")?,
+                                s(src, "version")?,
+                                s(dst, "name")?,
+                                s(dst, "version")?
+                            ));
+                        }
+                        _ => return Err("unknown dependency kind".into()),
+                    }
+                }
+            }
+            seen_pids.insert(pid);
+            // Local edges must also match the exact resolved path, name and member allowlist.
+            ok(
+                !forbidden(name) || (member.is_some() && members.contains(pid)),
+                "forbidden edge",
+            )?;
+        }
+        ok(seen_pids.len() == set.len(), "missing dep entry")?;
+        if let Some(m) = member {
+            ok(
+                a(node, "features")?.is_empty(),
+                "unexpected member features",
+            )?;
+            check_resolved_deps(m, dids, deps, &pkgs, &member_ids)?;
+        }
+    }
+    build_code.sort_unstable();
+    ok(
+        build_code
+            .iter()
+            .map(String::as_str)
+            .eq(include_str!("boundaries/build-code.txt").lines()),
+        "unapproved registry build code",
+    )?;
+    let lock = Sha256::digest(fs::read(root.join("Cargo.lock"))?);
+    ok(
+        format!("{lock:x}  Cargo.lock\n") == include_str!("boundaries/lock.sha256"),
+        "unreviewed lockfile",
+    )?;
+    Ok(())
+}

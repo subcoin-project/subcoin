@@ -1,0 +1,13 @@
+ID,Deliverable,Role,Obligations,Method_Domain,Invalidation_Pins,Owner,Candidate,Bundle_SHA256,Result,UTC,Evidence_path,Evidence_SHA256,Reviewer,Review_UTC,Notes
+M4-01,Shared specification and v1 inventory,Specification,P0 X1,R | neutral suite and Rust bindings,,,,,OPEN,,,,,,
+M4-02,Decision proofs,Verification,P0 H1 B1 T1 S1 U1 F1 C1 C2 Q1 N1 X1,V R | native obligations,,,,,OPEN,,,,,,
+M4-03,Models and correspondence,Verification,P0 F1 C1 C2 Q1 X1,V T F R | model and mapping,,,,,OPEN,,,,,,
+M4-04,Consensus and Script,Consensus,H1 B1 T1 S1 U1,V D R | both networks,,,,,OPEN,,,,,,
+M4-05,Historical replay,Compatibility,H1 B1 T1 S1 U1 F1,D | A genesis to 935000,,,,,OPEN,,,,,,
+M4-06,Active chain selection,Chainstate,F1 B1 U1,V T D F | valid and invalid forks,,,,,OPEN,,,,,,
+M4-07,Durability,Storage,C1 C2 U1,V T F R | durable restart and B2,,,,,OPEN,,,,,,
+M4-08,Native P2P,Networking,N1 B1,V F R | B1 Core peers,,,,,OPEN,,,,,,
+M4-09,Pruning and queries,Host,N1 Q1 C2,V T F R | B1 and B2,,,,,OPEN,,,,,,
+M4-10,Candidate integrity,Packaging,P0 X1,R F | target and build,,,,,OPEN,,,,,,
+M4-11,Independent operation,Isolated runner,C2 Q1 N1 F1,F D | B1 and B2 fresh state with external reconciliation,,,,,OPEN,,,,,,
+M4-12,Handoff,Operations,P0 X1,R F | guides and independent final controls,,,,,OPEN,,,,,,

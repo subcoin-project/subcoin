@@ -1,0 +1,734 @@
+use crate::{Result, btc, crypto::ScriptVerifier, db, sc};
+use std::{path::Path, sync::Arc};
+
+pub mod deep;
+mod pool;
+mod serve;
+pub use pool::{Checked, Snapshot, SnapshotResult, Validation};
+
+/// Sole publication authority for this store.
+pub struct Replay {
+    crypto: ScriptVerifier,
+    store: Arc<db::Store>,
+    direct: sc::append::Direct,
+    boot: u64,
+    fenced: bool,
+}
+
+pub enum PruneStep {
+    Idle,
+    Deferred,
+    Applied(Box<sc::Outcome>),
+}
+
+type History<'a> = dyn FnMut(u32, btc::Hash) -> Result<Vec<u8>> + 'a;
+
+enum ReadErr {
+    Local(String),
+    Host(String),
+}
+
+pub use sc::{
+    Fault,
+    native_query::{Answer, Query, ReadFailure, Value},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admission<T> {
+    Accepted(T),
+    Refused(String),
+}
+
+impl<T> Admission<T> {
+    fn into_result(self) -> Result<T> {
+        match self {
+            Self::Accepted(value) => Ok(value),
+            Self::Refused(reason) => Err(reason),
+        }
+    }
+}
+
+fn validate_branch(
+    crypto: &ScriptVerifier,
+    view: &db::HistoricalReads<'_>,
+    parent: &sc::lineage::Lineage,
+    anchor: sc::extension::Anchor,
+    raw: &[u8],
+) -> std::result::Result<sc::extension::Extension, ReadErr> {
+    let invalid = |e| ReadErr::Local(format!("admission: {e:?}"));
+    let host = |e| ReadErr::Host(format!("branch read: {e:?}"));
+    let probe = sc::extension::start(crypto, parent, anchor, raw).map_err(invalid)?;
+    let id = probe.id();
+    let coins = probe
+        .keys()
+        .iter()
+        .map(|k| view.coin(k).map(|v| (*k, v)))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(host)?;
+    let pending = probe.coins(id, coins).map_err(invalid)?;
+    let id = pending.id();
+    let times = pending
+        .heights()
+        .iter()
+        .map(|h| view.mtp(*h).map(|v| (*h, v)))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(host)?;
+    pending.complete(crypto, id, times).map_err(invalid)
+}
+
+/// Header-only cursor for an untrusted recovery peer. No publication authority.
+pub struct RecoveryHeaders {
+    crypto: ScriptVerifier,
+    lineage: sc::lineage::Lineage,
+}
+
+impl RecoveryHeaders {
+    pub fn regtest() -> Result<Self> {
+        let network = btc::flags::Network::Regtest;
+        let crypto = ScriptVerifier::new();
+        let lineage = sc::lineage::Lineage::genesis(
+            &crypto,
+            network,
+            sc::lineage::Lineage::genesis_bytes(network),
+        )
+        .map_err(|e| format!("regtest genesis: {e:?}"))?;
+        Ok(Self { crypto, lineage })
+    }
+
+    pub fn tip(&self) -> (btc::Hash, u32) {
+        let tip = self.lineage.tip();
+        (tip.hash, tip.height)
+    }
+
+    pub fn advance(&mut self, now: u64, raw: &[[u8; 80]]) -> Result<Vec<(btc::Hash, u32)>> {
+        let batch = sc::headers::check(&self.crypto, &self.lineage, now, raw)
+            .map_err(|e| format!("recovery headers: {e:?}"))?;
+        let tips = batch.tips().iter().map(|t| (t.hash, t.height)).collect();
+        self.lineage = batch.into_lineage();
+        Ok(tips)
+    }
+}
+
+impl Replay {
+    pub fn query(&mut self, query: Query) -> std::result::Result<(Answer, btc::Hash), ReadFailure> {
+        let snapshot = self.begin_query(query)?;
+        self.complete_query(snapshot.read())
+    }
+
+    pub fn begin_query(&mut self, query: Query) -> std::result::Result<Snapshot, ReadFailure> {
+        if self.fenced {
+            return Err(ReadFailure::Before(Fault::Fenced));
+        }
+        let plan = self.direct.plan_query(query).map_err(ReadFailure::Before)?;
+        let pin = self.store.pin_native().inspect_err(|e| {
+            if matches!(e, ReadFailure::Before(Fault::Fenced)) {
+                self.fence("native snapshot fenced");
+            }
+        })?;
+        Ok(Snapshot {
+            store: self.store.clone(),
+            plan,
+            pin,
+        })
+    }
+
+    pub fn complete_query(
+        &mut self,
+        result: SnapshotResult,
+    ) -> std::result::Result<(Answer, btc::Hash), ReadFailure> {
+        if self.fenced {
+            return Err(ReadFailure::Before(Fault::Fenced));
+        }
+        if !Arc::ptr_eq(&self.store, &result.store) {
+            return Err(ReadFailure::Before(Fault::Stale));
+        }
+        let answer = self.finish_read(result.plan, result.read)?;
+        let tag: &[u8] = match answer.network {
+            btc::flags::Network::Regtest => b"regtest-v31",
+            btc::flags::Network::Mainnet => b"mainnet-v31",
+        };
+        let genesis = btc::Crypto::sha256d(
+            &self.crypto,
+            &sc::lineage::Lineage::genesis_bytes(answer.network)[..80],
+        );
+        let rules_id = btc::Crypto::sha256d(
+            &self.crypto,
+            &[
+                b"subcoin/rules-id/1\0",
+                tag,
+                b"\0",
+                &genesis,
+                b"6574cb40869b96b9ffc79c19dc8f4e467d60f321",
+            ]
+            .concat(),
+        );
+        Ok((answer, rules_id))
+    }
+
+    fn finish_read(
+        &mut self,
+        plan: sc::native_query::ReadPlan,
+        read: std::result::Result<sc::native_query::SnapshotReply, ReadFailure>,
+    ) -> std::result::Result<Answer, ReadFailure> {
+        let result = read.and_then(|reply| {
+            let (tip, generation) = (reply.tip, reply.generation);
+            plan.finish(&self.crypto, &self.direct, reply, self.store.now_ms())
+                .map_err(|fault| ReadFailure::Pinned {
+                    tip,
+                    generation,
+                    fault,
+                })
+        });
+        if matches!(
+            result,
+            Err(ReadFailure::Before(Fault::Fenced)
+                | ReadFailure::Pinned {
+                    fault: Fault::Fenced,
+                    ..
+                })
+        ) {
+            self.fence("native snapshot fenced");
+        }
+        result
+    }
+
+    pub fn regtest(dir: &Path, now: u64) -> Result<Self> {
+        let network = btc::flags::Network::Regtest;
+        let genesis = sc::lineage::Lineage::genesis_bytes(network);
+        if dir.try_exists().map_err(|e| e.to_string())? {
+            Self::open(dir, network, genesis, now)
+        } else {
+            Self::create(dir, network, genesis)
+        }
+    }
+
+    /// Header acceptance permits only a download. Each body still goes through connect.
+    pub fn download_headers(&mut self, headers: &[[u8; 80]], now: u64) -> Result<Vec<sc::Tip>> {
+        self.try_download_headers(headers, now)?.into_result()
+    }
+
+    /// Typed header admission: outer Err is fatal host/anchor/storage failure.
+    pub fn try_download_headers(
+        &mut self,
+        headers: &[[u8; 80]],
+        now: u64,
+    ) -> Result<Admission<Vec<sc::Tip>>> {
+        let (tip, _) = self.position()?;
+        let Some(first) = headers.first() else {
+            return Ok(Admission::Accepted(Vec::new()));
+        };
+        let hash = first[4..36].try_into().map_err(|_| "parent")?;
+        let check =
+            |parent: &sc::lineage::Lineage| sc::headers::check(&self.crypto, parent, now, headers);
+        let batch = if hash == tip.hash {
+            check(self.direct.parent())
+        } else {
+            let anchor = self
+                .direct
+                .issue(now)
+                .map_err(|e| format!("header: {e:?}"))?;
+            let side = self
+                .store
+                .with_branch(&self.crypto, tip, anchor, hash, |_, p| check(p));
+            self.direct
+                .abandon(anchor)
+                .map_err(|e| self.fence(format!("header abandon: {e:?}")))?;
+            match side {
+                Ok((batch, _)) => batch,
+                Err(e @ db::StoreError::Fault(Fault::Unsupported | Fault::Unavailable)) => {
+                    return Ok(Admission::Refused(format!("header parent: {e}")));
+                }
+                Err(e) => return Err(self.fence(format!("header parent: {e}"))),
+            }
+        };
+        match batch {
+            Ok(batch) => Ok(Admission::Accepted(batch.tips().to_vec())),
+            Err(e @ sc::headers::BatchError::Unavailable) => Err(format!("header batch: {e:?}")),
+            Err(e) => Ok(Admission::Refused(format!("header batch: {e:?}"))),
+        }
+    }
+
+    pub fn known(&self, hash: btc::Hash) -> Result<bool> {
+        let (tip, generation) = self.position()?;
+        self.store
+            .has_block(tip, generation, hash)
+            .map_err(|e| format!("block lookup: {e}"))
+    }
+
+    pub fn create(dir: &Path, network: btc::flags::Network, genesis: &[u8]) -> Result<Self> {
+        let crypto = ScriptVerifier::new();
+        let lineage = sc::lineage::Lineage::genesis(&crypto, network, genesis)
+            .map_err(|e| format!("admission: genesis: {e:?}"))?;
+        let (store, boot) =
+            db::Store::create_native(dir, &lineage).map_err(|e| format!("host: store: {e:?}"))?;
+        let direct = sc::append::Direct::open(boot, 1, lineage, Default::default())
+            .map_err(|e| format!("host: direct: {e:?}"))?;
+        Ok(Self {
+            crypto,
+            store: Arc::new(store),
+            direct,
+            boot,
+            fenced: false,
+        })
+    }
+    pub fn open(
+        dir: &Path,
+        network: btc::flags::Network,
+        genesis: &[u8],
+        now: u64,
+    ) -> Result<Self> {
+        Self::reopen(dir, network, genesis, now, None)
+    }
+
+    pub fn recover_regtest(
+        dir: &Path,
+        now: u64,
+        mut fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let network = btc::flags::Network::Regtest;
+        Self::reopen(
+            dir,
+            network,
+            sc::lineage::Lineage::genesis_bytes(network),
+            now,
+            Some(&mut fetch),
+        )
+    }
+
+    pub(crate) fn resume_mainnet(
+        dir: &Path,
+        now: u64,
+        mut fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let network = btc::flags::Network::Mainnet;
+        Self::reopen(
+            dir,
+            network,
+            sc::lineage::Lineage::genesis_bytes(network),
+            now,
+            Some(&mut fetch),
+        )
+    }
+
+    // A mainnet stream rechecks the entire prefix without persisting deleted history.
+    fn reopen(
+        dir: &Path,
+        network: btc::flags::Network,
+        genesis: &[u8],
+        now: u64,
+        mut fetch: Option<&mut History<'_>>,
+    ) -> Result<Self> {
+        let crypto = ScriptVerifier::new();
+        let initial = sc::lineage::Lineage::genesis(&crypto, network, genesis)
+            .map_err(|e| format!("genesis: {e:?}"))?;
+        let open = if network == btc::flags::Network::Mainnet && fetch.is_some() {
+            db::Store::resume_stream
+        } else {
+            db::Store::reopen_native
+        };
+        let (store, boot, reopened) = open(
+            dir,
+            &initial,
+            &crypto,
+            now,
+            |height, hash| {
+                let source = fetch.as_mut().ok_or(sc::Fault::Unavailable)?;
+                source(height, hash).map_err(|_| db::StoreError::Fault(sc::Fault::Unavailable))
+            },
+            |view: &db::HistoricalReads<'_>, lineage: &sc::lineage::Lineage, anchor, raw: &[u8]| {
+                validate_branch(&crypto, view, lineage, anchor, raw)
+                    .map_err(|_| db::StoreError::Fault(sc::Fault::Corrupt))
+            },
+        )
+        .map_err(|e| format!("host: recovery: {e}"))?;
+        let db::Recovered {
+            lineage: parent,
+            generation,
+            journal,
+        } = reopened;
+        let (direct, cancel) = sc::append::Direct::recover(boot, generation, parent, journal)
+            .map_err(|e| format!("open: {e:?}"))?;
+        let mut replay = Self {
+            crypto,
+            store: Arc::new(store),
+            direct,
+            boot,
+            fenced: true,
+        };
+        if let Some(write) = cancel {
+            let receipt = replay.persist(write)?;
+            if !matches!(replay.direct.durable(&replay.crypto,receipt),Ok(sc::Effect::Reply(sc::Reply::Committed(o))) if o.kind==sc::Kind::Cancel)
+            {
+                return Err(replay.fence("failed recovery cancellation"));
+            }
+        }
+        replay.fenced = false;
+        Ok(replay)
+    }
+
+    /// A fresh request still requires authorization before publication.
+    pub fn resolve(
+        &mut self,
+        sequence: u64,
+        digest: btc::Hash,
+    ) -> std::result::Result<sc::Recovery, Fault> {
+        if self.fenced {
+            return Err(Fault::Fenced);
+        }
+        match self.store.resolve(sequence, digest) {
+            Ok(answer) => Ok(answer),
+            Err(db::StoreError::Fault(f @ (Fault::Conflict | Fault::Retired))) => Err(f),
+            Err(_) => {
+                self.fence("resolve failed");
+                Err(Fault::Fenced)
+            }
+        }
+    }
+
+    pub fn position(&self) -> Result<(sc::Tip, u64)> {
+        if self.fenced {
+            return Err("host: fenced".into());
+        }
+        Ok((self.direct.parent().tip(), self.direct.generation()))
+    }
+
+    pub fn write_checkpoint(&mut self, out: &mut impl std::io::Write) -> Result<u64> {
+        if self.fenced {
+            return Err("host: fenced".into());
+        }
+        let (tip, generation) = self.position()?;
+        Arc::get_mut(&mut self.store)
+            .ok_or("checkpoint: worker active")?
+            .write_checkpoint(tip, generation, out)
+            .map_err(|e| self.fence(format!("checkpoint: {e}")))
+    }
+
+    /// Delete at most one eligible batch. Reopening requires a verified history source.
+    pub fn prune(&mut self) -> Result<Option<sc::Outcome>> {
+        Ok(match self.prune_step()? {
+            PruneStep::Applied(o) => Some(*o),
+            PruneStep::Deferred | PruneStep::Idle => None,
+        })
+    }
+
+    pub fn prune_step(&mut self) -> Result<PruneStep> {
+        let (tip, generation) = self.position()?;
+        let floor = match self.store.prune_floor(tip, generation) {
+            Ok(floor) => floor,
+            Err(db::StoreError::Fault(Fault::Busy)) => return Ok(PruneStep::Deferred),
+            Err(e) => return Err(self.fence(format!("prune floor: {e}"))),
+        };
+        let reserve = match self.direct.propose_prune(&self.crypto, floor) {
+            Ok(Some(reserve)) => reserve,
+            Ok(None) => return Ok(PruneStep::Idle),
+            Err(Fault::Busy) => return Ok(PruneStep::Deferred),
+            Err(e) => return Err(self.fence(format!("prune plan: {e:?}"))),
+        };
+        self.fenced = true;
+        let request = reserve.ticket().request;
+        let write = self.round(reserve)?;
+        if !matches!(write, sc::Write::Prune(_)) || write.ticket().request != request {
+            return Err(self.fence("missing prune permit"));
+        }
+        let receipt = self.persist(write)?;
+        match self.direct.durable(&self.crypto, receipt) {
+            Ok(sc::Effect::Reply(sc::Reply::Committed(o)))
+                if o.request == request
+                    && o.kind == sc::Kind::Prune
+                    && o.tip == tip
+                    && o.generation == generation
+                    && self.direct.generation() == generation
+                    && self.direct.parent().tip() == tip =>
+            {
+                self.fenced = false;
+                Ok(PruneStep::Applied(Box::new(o)))
+            }
+            _ => Err(self.fence("unexpected prune receipt")),
+        }
+    }
+
+    pub fn connect(&mut self, raw: Vec<u8>, now: u64) -> Result<sc::Outcome> {
+        if raw.get(4..36) != Some(self.position()?.0.hash.as_slice()) {
+            return Err("admission: expected direct child".into());
+        }
+        self.admit(raw, now)
+    }
+
+    pub fn admit(&mut self, raw: Vec<u8>, now: u64) -> Result<sc::Outcome> {
+        self.try_admit(raw, now)?.into_result()
+    }
+
+    /// Typed block admission: outer Err is fatal host/anchor/storage failure.
+    pub fn try_admit(&mut self, raw: Vec<u8>, now: u64) -> Result<Admission<sc::Outcome>> {
+        let job = self.prepare(raw, now)?;
+        let checked = job.verify(&self.crypto);
+        self.publish(checked)
+    }
+
+    pub fn prepare(&mut self, raw: Vec<u8>, now: u64) -> Result<Validation> {
+        let (_, generation) = self.position()?;
+        generation
+            .checked_add(1)
+            .ok_or_else(|| self.fence("generation-overflow"))?;
+        let anchor = self
+            .direct
+            .issue(now)
+            .map_err(|e| format!("issue: {e:?}"))?;
+        if anchor.boot != self.boot || anchor.generation != generation {
+            return Err(self.fence("anchor-mismatch"));
+        }
+        Ok(Validation {
+            store: self.store.clone(),
+            anchor,
+            lineage: self.direct.parent().clone(),
+            raw,
+        })
+    }
+
+    pub fn publish(&mut self, checked: Checked) -> Result<Admission<sc::Outcome>> {
+        let (prev_tip, prev_gen) = self.position()?;
+        let Checked { job, validated } = checked;
+        let Validation {
+            store,
+            anchor,
+            lineage,
+            raw,
+        } = job;
+        if !Arc::ptr_eq(&self.store, &store)
+            || lineage != *self.direct.parent()
+            || anchor.generation != prev_gen
+            || anchor.boot != self.boot
+        {
+            return Err("wrong validation owner or generation".into());
+        }
+        let next_gen = prev_gen
+            .checked_add(1)
+            .ok_or_else(|| self.fence("generation-overflow"))?;
+        self.fenced = true;
+        let parent = raw.get(4..36).and_then(|b| btc::Hash::try_from(b).ok());
+        let (ext, branch) = match validated {
+            Ok(ext) => ext,
+            Err(ReadErr::Local(err)) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(Admission::Refused(err));
+            }
+            Err(ReadErr::Host(err)) => {
+                let _ = self.direct.abandon(anchor);
+                return Err(self.fence(err));
+            }
+        };
+        let child_tip = ext.next().tip();
+        if ext.anchor() != anchor
+            || Some(ext.parent().hash) != parent
+            || ext.parent().height.checked_add(1) != Some(child_tip.height)
+        {
+            let _ = self.direct.abandon(anchor);
+            return Err(self.fence("extension-mismatch"));
+        }
+        let mut reserve = self
+            .direct
+            .propose_from(&self.crypto, raw, ext, branch)
+            .map_err(|e| self.fence(format!("propose: {e:?}")))?;
+        while reserve.ticket().request.kind == sc::Kind::Stage {
+            let stage = self.round(reserve)?;
+            if !matches!(stage, sc::Write::AdvanceBranch(_)) {
+                return Err(self.fence("missing stage permit"));
+            }
+            reserve = self.round(stage)?;
+            if !matches!(reserve, sc::Write::ReserveExtension(_))
+                || self.direct.generation() != prev_gen
+                || self.direct.parent().tip() != prev_tip
+            {
+                return Err(self.fence("stage changed active view"));
+            }
+        }
+        let t1 = reserve.ticket();
+        let published = match t1.request.kind {
+            sc::Kind::Apply => child_tip,
+            sc::Kind::Catalog => prev_tip,
+            _ => return Err(self.fence("invalid disposition")),
+        };
+        if !matches!(reserve, sc::Write::ReserveExtension(_))
+            || t1.boot != self.boot
+            || t1.dispatch == 0
+            || t1.request.generation != prev_gen
+            || t1.request.base != prev_tip
+        {
+            return Err(self.fence("reserve-write-mismatch"));
+        }
+        let r1 = self.persist(reserve)?;
+        let extend = match &r1.result {
+            sc::ResultKind::Reserved => match self.direct.durable(&self.crypto, r1) {
+                Ok(sc::Effect::Persist(w)) if matches!(&*w, sc::Write::Extend(_)) => *w,
+                Ok(_) => return Err(self.fence("expected-extend")),
+                Err(e) => return Err(self.fence(format!("durable-reserve: {e:?}"))),
+            },
+            sc::ResultKind::RolledBack => {
+                let _ = self.direct.durable(&self.crypto, r1);
+                return Err(self.fence("reserve-rolled-back"));
+            }
+            sc::ResultKind::Terminal(_) => return Err(self.fence("unexpected-reserve-terminal")),
+        };
+        let t2 = extend.ticket();
+        if t2.boot != self.boot || t2.dispatch <= t1.dispatch || t2.request != t1.request {
+            return Err(self.fence("extend-write-mismatch"));
+        }
+        let r2 = match self.store.persist(extend) {
+            Ok(receipt) if receipt.ticket == t2 => receipt,
+            Ok(_) => return Err(self.fence("extend-ticket-mismatch")),
+            Err(db::StoreError::RolledBack(cause)) => {
+                let rollback = sc::Receipt {
+                    ticket: t2,
+                    result: sc::ResultKind::RolledBack,
+                };
+                return self
+                    .cancel_and_fence(rollback, t2, prev_gen, prev_tip)
+                    .map_err(|e| format!("{e}: {cause}"));
+            }
+            Err(e) => return Err(self.fence(format!("persist: {e}"))),
+        };
+        let expected = match &r2.result {
+            sc::ResultKind::Terminal(o)
+                if o.request == t1.request
+                    && o.kind == t1.request.kind
+                    && o.generation == next_gen
+                    && o.tip == published =>
+            {
+                **o
+            }
+            sc::ResultKind::RolledBack => return self.cancel_and_fence(r2, t2, prev_gen, prev_tip),
+            _ => return Err(self.fence("unexpected-extend-receipt")),
+        };
+        match self.direct.durable(&self.crypto, r2) {
+            Ok(sc::Effect::Reply(sc::Reply::Committed(o)))
+                if o == expected
+                    && self.direct.generation() == next_gen
+                    && self.direct.parent().tip() == published =>
+            {
+                self.fenced = false;
+                Ok(Admission::Accepted(o))
+            }
+            Ok(_) => Err(self.fence("unexpected-extend-effect")),
+            Err(e) => Err(self.fence(format!("durable-extend: {e:?}"))),
+        }
+    }
+
+    fn round(&mut self, write: sc::Write) -> Result<sc::Write> {
+        let receipt = self.persist(write)?;
+        match self.direct.durable(&self.crypto, receipt) {
+            Ok(sc::Effect::Persist(next)) => Ok(*next),
+            _ => Err(self.fence("missing write permit, reopen required")),
+        }
+    }
+
+    fn cancel_and_fence(
+        &mut self,
+        r2: sc::Receipt,
+        t2: sc::Ticket,
+        prev_gen: u64,
+        prev_tip: sc::Tip,
+    ) -> Result<Admission<sc::Outcome>> {
+        if let Ok(sc::Effect::Persist(w)) = self.direct.durable(&self.crypto, r2) {
+            let t3 = w.ticket();
+            if !matches!(&*w, sc::Write::Cancel(_))
+                || t3.boot != self.boot
+                || t3.dispatch <= t2.dispatch
+                || t3.request != t2.request
+            {
+                return Err(self.fence("cancel-write-mismatch"));
+            }
+            let r3 = self.persist(*w)?;
+            if !matches!(&r3.result, sc::ResultKind::Terminal(o) if o.request == t2.request && o.kind != t2.request.kind && o.generation == prev_gen && o.tip == prev_tip)
+            {
+                return Err(self.fence("unexpected-cancel-receipt"));
+            }
+            if !matches!(
+                self.direct.durable(&self.crypto, r3),
+                Ok(sc::Effect::Reply(_) | sc::Effect::Idle)
+            ) || self.direct.generation() != prev_gen
+                || self.direct.parent().tip() != prev_tip
+            {
+                return Err(self.fence("cancel-state-mismatch"));
+            }
+        }
+        Err(self.fence("extend-rolled-back"))
+    }
+
+    fn persist(&mut self, write: sc::Write) -> Result<sc::Receipt> {
+        let expected = write.ticket();
+        let receipt = self
+            .store
+            .persist(write)
+            .map_err(|e| self.fence(format!("persist: {e:?}")))?;
+        if receipt.ticket != expected {
+            return Err(self.fence("receipt-ticket-mismatch"));
+        }
+        Ok(receipt)
+    }
+
+    fn fence(&mut self, reason: impl std::fmt::Display) -> String {
+        self.fenced = true;
+        self.store.interrupt_writer();
+        format!("host: {reason}")
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn typed_admission_refuses_recoverable_inputs_without_fencing() {
+        let path = std::env::temp_dir().join(format!(
+            "subcoin-direct-admission-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!path.exists());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut chain = Replay::regtest(&path, now).unwrap();
+        let before = chain.position().unwrap();
+
+        let mut bad_header = [0u8; 80];
+        bad_header[4..36].copy_from_slice(&before.0.hash);
+        assert!(matches!(
+            chain.try_download_headers(&[bad_header], now),
+            Ok(Admission::Refused(_))
+        ));
+        assert_eq!(chain.position().unwrap(), before);
+
+        let unknown_parent = [0u8; 80];
+        assert!(matches!(
+            chain.try_download_headers(&[unknown_parent], now),
+            Ok(Admission::Refused(_))
+        ));
+        assert_eq!(chain.position().unwrap(), before);
+
+        let mut bad_block = bad_header.to_vec();
+        bad_block.push(0);
+        assert!(matches!(
+            chain.try_admit(bad_block.clone(), now),
+            Ok(Admission::Refused(_))
+        ));
+        assert_eq!(chain.position().unwrap(), before);
+
+        assert!(chain.download_headers(&[bad_header], now).is_err());
+        assert!(chain.admit(bad_block, now).is_err());
+        assert_eq!(chain.position().unwrap(), before);
+
+        drop(chain);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
