@@ -291,6 +291,7 @@ pub fn fragments() -> Result<(), Box<dyn Error>> {
         "verification/verus/readers.rs",
         "crates/consensus/src/tx/locks.rs",
         "crates/consensus/src/tx/money.rs",
+        "crates/consensus/src/tx/money_spec.rs",
         "crates/primitives/src/codec/compact.rs",
         "crates/consensus/src/context/bip30.rs",
         "crates/consensus/src/header/target.rs",
