@@ -52,7 +52,7 @@ impl Activity {
 struct Live<'a> {
     stop: &'a AtomicBool,
     activity: &'a Activity,
-    crypto: subcoin_node::crypto::ScriptVerifier,
+    crypto: subcoin_crypto::ScriptVerifier,
 }
 
 type Job = (Instant, Box<dyn FnOnce(&mut Replay) -> Result<()> + Send>);
@@ -397,7 +397,7 @@ fn refresh(
     let live = Live {
         stop,
         activity,
-        crypto: subcoin_node::crypto::ScriptVerifier::new(),
+        crypto: subcoin_crypto::ScriptVerifier::new(),
     };
     loop {
         thread::park_timeout(REFRESH);

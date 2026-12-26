@@ -309,6 +309,7 @@ dependencies = [
  "sha2",
  "subcoin-chainstate",
  "subcoin-consensus",
+ "subcoin-crypto",
  "subcoin-node",
  "subcoin-p2p",
  "subcoin-storage",
@@ -427,15 +428,23 @@ name = "subcoin-consensus"
 version = "0.1.0"
 
 [[package]]
-name = "subcoin-node"
+name = "subcoin-crypto"
 version = "0.1.0"
 dependencies = [
  "ripemd",
  "secp256k1",
  "sha1",
  "sha2",
+ "subcoin-consensus",
+]
+
+[[package]]
+name = "subcoin-node"
+version = "0.1.0"
+dependencies = [
  "subcoin-chainstate",
  "subcoin-consensus",
+ "subcoin-crypto",
  "subcoin-storage",
 ]
 
@@ -474,6 +483,7 @@ dependencies = [
 name = "subcoind"
 version = "0.1.0"
 dependencies = [
+ "subcoin-crypto",
  "subcoin-node",
  "subcoin-p2p",
  "subcoin-rpc",
@@ -587,7 +597,7 @@ dependencies = [
  "sha2",
  "subcoin-chainstate",
  "subcoin-consensus",
- "subcoin-node",
+ "subcoin-crypto",
  "subcoin-p2p",
  "subcoin-rpc",
  "subcoin-storage",

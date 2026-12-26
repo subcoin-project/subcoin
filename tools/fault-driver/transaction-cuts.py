@@ -48,8 +48,8 @@ for line in base.splitlines():
     h, name = line.split("  ", 1)
     assert digest(root/name) == h
 (out/"base.sha256").write_text(base)
-shutil.copyfile(src/"tools/fault-driver/transactions.rs", src/"crates/node/src/driver/transactions.rs")
-with (src/"crates/node/src/driver.rs").open("a") as f:
+shutil.copyfile(src/"tools/fault-driver/transactions.rs", src/"crates/node/src/regtest_fixture/driver/transactions.rs")
+with (src/"crates/node/src/regtest_fixture/driver.rs").open("a") as f:
     f.write("\n#[cfg(test)] mod transactions;\n")
 with (src/"crates/storage/src/lib.rs").open("a") as f:
     f.write('''
@@ -142,8 +142,8 @@ inject("storage/src/handles.rs", "        let _ = self.release();",
        '        if !self._lease.is_validation() {crate::stall_mark("cleanup");} let _ = self.release();')
 with (src/"crates/storage/src/barrier.rs").open("a") as f:
     f.write("impl Lease {pub(crate) fn is_validation(&self)->bool{self.validation}}\n")
-inject("node/src/observe.rs","BufWriter::new(file)", "BufWriter::with_capacity(8192,StallSink(file))")
-with (src/"crates/node/src/observe.rs").open("a") as f:
+inject("node/src/regtest_fixture/observe.rs","BufWriter::new(file)", "BufWriter::with_capacity(8192,StallSink(file))")
+with (src/"crates/node/src/regtest_fixture/observe.rs").open("a") as f:
     f.write('''
 struct StallSink(std::fs::File);
 impl Write for StallSink{
@@ -184,7 +184,7 @@ print("compiled", binary_id, flush=True)
 def run(mode, work, role, target="", rc=0):
     assert digest(binary) == binary_id
     label = work.name + "." + role
-    proc = subprocess.run([binary,"--exact","driver::transactions::cut_case","--nocapture"],
+    proc = subprocess.run([binary,"--exact","regtest_fixture::driver::transactions::cut_case","--nocapture"],
                           cwd=src, env=dict(env,CUT_WORK=str(work),CUT_ROLE=role,
                                            CUT_MODE=mode,CUT_TARGET=target),
                           capture_output=True, text=True, timeout=20)

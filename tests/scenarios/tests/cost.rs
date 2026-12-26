@@ -8,7 +8,7 @@ use subcoin_consensus::{
     wiretx::{Tx, read_tx},
     witness::{self, WitnessProgram},
 };
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 fn wit_prog(s: &[u8]) -> Option<(u8, &[u8])> {
     WitnessProgram::decode(s).map(|p| (p.version().as_u8(), p.program()))
 }

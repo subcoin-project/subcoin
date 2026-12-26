@@ -5,6 +5,7 @@ members = [
     "bins/subcoind",
     "crates/chainstate",
     "crates/consensus",
+    "crates/crypto",
     "crates/node",
     "crates/p2p",
     "crates/rpc",
@@ -25,6 +26,7 @@ publish = false
 [workspace.dependencies]
 subcoin-chainstate = { path = "crates/chainstate", default-features = false }
 subcoin-consensus = { path = "crates/consensus", default-features = false }
+subcoin-crypto = { path = "crates/crypto", default-features = false }
 subcoin-node = { path = "crates/node", default-features = false }
 subcoin-p2p = { path = "crates/p2p", default-features = false }
 subcoin-rpc = { path = "crates/rpc", default-features = false }

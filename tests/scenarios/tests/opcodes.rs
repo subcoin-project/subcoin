@@ -4,7 +4,7 @@ use subcoin_consensus::engine::{EvalContext, SignatureChecker};
 use subcoin_consensus::{
     Error, eval::eval, flags::ScriptFlags, fragment::ScriptVersion, stack::Stack,
 };
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 
 const EXAMPLES_CSV: &str = include_str!("../../../fixtures/script/opcode-examples.csv");
 const EXPECTED_CASES: usize = 112;

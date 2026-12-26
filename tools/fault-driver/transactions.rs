@@ -1,9 +1,7 @@
 // Compiled only in the isolated copy made by transaction-cuts.py.
+use super::super::config::Item;
 use super::*;
-use crate::{
-    btc::{Context, Crypto},
-    config::Item,
-};
+use crate::btc::{Context, Crypto};
 use std::{env, fs};
 
 fn fixture() -> Plan {

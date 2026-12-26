@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 subcoin-consensus.workspace = true
 subcoin-chainstate.workspace = true
+subcoin-crypto.workspace = true
 subcoin-storage.workspace = true
 subcoin-node.workspace = true
 sha2.workspace = true

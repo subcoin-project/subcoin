@@ -9,7 +9,7 @@ use subcoin_consensus::{
     tapsighash::{TapSighashCache, TapscriptExt, parse_signature, tapleaf_hash},
     wiretx::{read_stripped, read_tx},
 };
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 
 fn hex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2));

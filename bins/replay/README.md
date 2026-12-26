@@ -3,7 +3,7 @@
 Deterministic offline replay CLI for full mainnet historical verification (`--case mainnet`) and local regtest fixture replay (`--case fork|order`).
 
 ## Scope
-- **Owns:** strict `OsString`-preserving CLI parsing (`--manifest`, `--case`, `--datadir`, `--trace`) and dispatch to `subcoin_node::archive::replay` (u32-BE framed stdin stream + synchronized `subcoin/coins/1` checkpoints) or `subcoin_node::replay`.
+- **Owns:** strict `OsString`-preserving CLI parsing (`--manifest`, `--case`, `--datadir`, `--trace`) and dispatch to `subcoin_node::archive::replay` (u32-BE framed stdin stream + synchronized `subcoin/coins/1` checkpoints) or `subcoin_node::regtest_fixture::replay`.
 - **Out of scope:** networking, RPC serving, and background daemons.
 
 ## Usage

@@ -1,10 +1,11 @@
-use crate::{Hashing, Result, btc, db, sc};
+use crate::{Result, btc, db, sc};
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use subcoin_crypto::Sha256d as Hashing;
 
 const MAX_VALIDATION: usize = 2;
 const MAX_WRITE: usize = 1;
@@ -634,8 +635,8 @@ mod tests {
 
 #[cfg(test)]
 mod supervisor {
+    use super::super::NOW;
     use super::*;
-    use crate::NOW;
     use std::{env, fs, path::PathBuf, process::Command, sync::mpsc};
 
     fn child(dir: PathBuf) {
@@ -645,7 +646,7 @@ mod supervisor {
         let mut e = state.step(
             &Hashing,
             sc::Event::Submit {
-                bytes: include_bytes!("../../../fixtures/regtest/plain/c001.bin").to_vec(),
+                bytes: include_bytes!("../../../../fixtures/regtest/plain/c001.bin").to_vec(),
                 now: NOW,
             },
         );
@@ -698,7 +699,7 @@ mod supervisor {
         let mut process = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
-                "workers::supervisor::unjoined_writer_forces_process_exit",
+                "regtest_fixture::workers::supervisor::unjoined_writer_forces_process_exit",
             ])
             .env(VAR, &dir)
             .spawn()

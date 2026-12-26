@@ -10,7 +10,7 @@ use subcoin_chainstate::{
     lineage::Lineage,
 };
 use subcoin_consensus::flags::Network;
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 use subcoin_storage::Store;
 
 const NOW: u64 = 1_780_000_000;

@@ -20,7 +20,8 @@ Single navigation hub and canonical-home map for all repository documentation. *
   - [crates/storage/README.md](../crates/storage/README.md) — single-process SQLite v4 schema, durability pragmas, `owner.lock`, and snapshot lease gate
   - [crates/p2p/README.md](../crates/p2p/README.md) — pure Bitcoin v1 peer framing, sessions, serving budgets, and reservation windows
   - [crates/rpc/README.md](../crates/rpc/README.md) — bounded NDJSON `LOCAL-RPC` codec
-  - [crates/node/README.md](../crates/node/README.md) — trusted crypto adapter, sole publication coordinator `Replay`, and archive replay runner
+  - [crates/crypto/README.md](../crates/crypto/README.md) — isolated trusted cryptographic adapter (`secp256k1`, `sha2`, `sha1`, `ripemd`)
+  - [crates/node/README.md](../crates/node/README.md) — sole publication coordinator `Replay` and archive replay runner
 - **Binaries:**
   - [bins/subcoind/README.md](../bins/subcoind/README.md) — full-node daemon executable (outbound-only P2P + local RPC)
   - [bins/replay/README.md](../bins/replay/README.md) — deterministic offline replay CLI

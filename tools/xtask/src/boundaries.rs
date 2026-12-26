@@ -35,12 +35,13 @@ struct Member {
     deps: &'static [Dep],
 }
 
-const MEMBERS: [Member; 14] = [
+const MEMBERS: [Member; 15] = [
     Member {
         name: "subcoind",
         dir: "bins/subcoind",
         no_std: false,
         deps: &[
+            Dep::Local("subcoin-crypto", "crates/crypto", false),
             Dep::Local("subcoin-node", "crates/node", false),
             Dep::Local("subcoin-p2p", "crates/p2p", false),
             Dep::Local("subcoin-rpc", "crates/rpc", false),
@@ -62,17 +63,26 @@ const MEMBERS: [Member; 14] = [
         deps: &[Dep::Local("subcoin-consensus", "crates/consensus", false)],
     },
     Member {
+        name: "subcoin-crypto",
+        dir: "crates/crypto",
+        no_std: false,
+        deps: &[
+            Dep::Local("subcoin-consensus", "crates/consensus", false),
+            Dep::CratesIo("secp256k1", "0.31.1"),
+            Dep::CratesIo("sha1", "0.10.7"),
+            Dep::CratesIo("ripemd", "0.1.3"),
+            Dep::CratesIo("sha2", "0.10.9"),
+        ],
+    },
+    Member {
         name: "subcoin-node",
         dir: "crates/node",
         no_std: false,
         deps: &[
             Dep::Local("subcoin-consensus", "crates/consensus", false),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
+            Dep::Local("subcoin-crypto", "crates/crypto", false),
             Dep::Local("subcoin-storage", "crates/storage", false),
-            Dep::CratesIo("secp256k1", "0.31.1"),
-            Dep::CratesIo("sha1", "0.10.7"),
-            Dep::CratesIo("ripemd", "0.1.3"),
-            Dep::CratesIo("sha2", "0.10.9"),
         ],
     },
     Member {
@@ -89,6 +99,7 @@ const MEMBERS: [Member; 14] = [
             Dep::Local("subcoin-p2p", "crates/p2p", false),
             Dep::Local("subcoin-consensus", "crates/consensus", false),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
+            Dep::Local("subcoin-crypto", "crates/crypto", false),
             Dep::Local("subcoin-storage", "crates/storage", false),
             Dep::Local("subcoin-node", "crates/node", false),
             Dep::CratesIo("sha2", "0.10.9"),
@@ -136,7 +147,7 @@ const MEMBERS: [Member; 14] = [
             Dep::Local("subcoin-storage", "crates/storage", false),
             Dep::Local("subcoin-chainstate", "crates/chainstate", false),
             Dep::Local("subcoin-consensus", "crates/consensus", false),
-            Dep::Local("subcoin-node", "crates/node", false),
+            Dep::Local("subcoin-crypto", "crates/crypto", false),
             Dep::Local("subcoin-p2p", "crates/p2p", false),
             Dep::Local("subcoin-rpc", "crates/rpc", false),
             Dep::CratesIo("csv", "1.4.0"),
@@ -201,7 +212,7 @@ fn check_manifest_deps(p: &Value, m: &Member, root: &Path) -> Result<(), Box<dyn
     let mut seen = HashSet::new();
     for d in deps {
         let name = s(d, "name")?;
-        let secp = m.name == "subcoin-node" && name == "secp256k1";
+        let secp = m.name == "subcoin-crypto" && name == "secp256k1";
         let exact_features = if secp {
             d.get("features") == Some(&serde_json::json!(["alloc"]))
         } else {

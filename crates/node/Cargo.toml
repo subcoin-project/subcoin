@@ -1,18 +1,15 @@
 [package]
 name = "subcoin-node"
-description = "Trusted crypto adapter, sole publication coordinator Replay, and archive replay runner"
+description = "Sole publication coordinator Replay and offline mainnet archive replay runner"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-subcoin-consensus.workspace = true
 subcoin-chainstate.workspace = true
+subcoin-consensus.workspace = true
+subcoin-crypto.workspace = true
 subcoin-storage.workspace = true
-sha2.workspace = true
-secp256k1.workspace = true
-sha1.workspace = true
-ripemd.workspace = true
 
 [lints]
 workspace = true

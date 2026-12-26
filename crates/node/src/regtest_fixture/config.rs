@@ -290,7 +290,7 @@ fn verify_digest(bytes: &[u8], expected_hex: &str) -> Result<btc::Hash> {
     if !is_lower_hex64(expected_hex) {
         return Err("invalid expected digest".to_owned());
     }
-    let digest = crate::hash(bytes);
+    let digest = subcoin_crypto::sha256(bytes);
     let actual = crate::hex(&digest);
     if actual != expected_hex {
         return Err(format!(

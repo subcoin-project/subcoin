@@ -1,11 +1,11 @@
 //! A consistent package still needs an external digest pin and independent block validation.
-use crate::{Result, btc::flags::Network, hash, sc::lineage::Lineage};
-use sha2::{Digest, Sha256};
+use crate::{Result, btc::flags::Network, sc::lineage::Lineage};
 use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, Read},
     path::Path,
 };
+use subcoin_crypto::{Sha256Hasher, sha256 as hash};
 
 const CSV_HEADER: &[u8] = b"height,display_hash,parent,length,sha256\n";
 const MAX_ROWS: usize = 935_001;
@@ -71,8 +71,8 @@ impl Index {
         if header != CSV_HEADER {
             return Err("invalid index header".into());
         }
-        let mut hasher = Sha256::new();
-        hasher.update(header);
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(&header);
         let mut consumed = header.len();
         let mut line = String::with_capacity(MAX_LINE);
         loop {
@@ -129,7 +129,7 @@ impl Index {
         }
         Ok(Self {
             entries,
-            digest: hasher.finalize().into(),
+            digest: hasher.finalize(),
         })
     }
 

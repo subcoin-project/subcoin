@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use subcoin_node::replay;
+use subcoin_node::regtest_fixture::replay;
 
 fn manifest() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

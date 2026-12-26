@@ -26,7 +26,7 @@ use subcoin_consensus::{
     precheck::Block,
     spend::verify_input,
 };
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 
 const HEIGHT: u32 = 935_000;
 const BLOCK_SHA256: &str = "1919a9338cc26c94c01ae5613387266328922089405ab1464ebb2bde8c79f221";

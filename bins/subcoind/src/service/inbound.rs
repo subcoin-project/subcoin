@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     net::TcpStream,
 };
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 use subcoin_p2p::{
     message::{self, NetAddr},
     packets,

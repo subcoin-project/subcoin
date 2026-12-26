@@ -20,7 +20,7 @@ Pure, I/O-free logic crates carry formal proofs (Verus + MIR erasure + TLC); thi
 | **1. Pure Consensus** | [crates/consensus](../crates/consensus/README.md) (`#![no_std]` + `alloc`, 0 deps) | **Yes** | Verus leaves, `xtask erasure` MIR bijection, `48`-rule conformance, Bitcoin Core `v31.0` mainnet differential replay | `TR-BUILD`, `TR-U1-FRAME`, `TR-CORE` |
 | **2. Pure Chainstate** | [crates/chainstate](../crates/chainstate/README.md) (`#![no_std]` + `alloc`) | **Yes** | Verus selection/publication/journal/undo/reader proofs, MIR erasure, TLC (`Node`, `Storage`, `Ledger`, `NativeTrace`) | `TR-MODEL`, `TR-BUILD` |
 | **3. Protocol & Codec Shells** | [crates/p2p](../crates/p2p/README.md), [crates/rpc](../crates/rpc/README.md) (pure, no sockets) | **Bounds (`p2p`)** | Verus leaves (`budget`, `serving`, `options`, `reservation`) + MIR erasure, `NET-*`/`LOCAL-RPC` conformance | `TR-NET` |
-| **4. Physical Adapters** | [crates/storage](../crates/storage/README.md), [crates/node](../crates/node/README.md) | **No (TCB)** | Storage fault cuts, crash-cut fault-driver matrix, late-chain capacity pilot, historical crypto binding controls | `TR-SQLITE`, `TR-CRYPTO`, `TR-IO`, `TR-CAP` |
+| **4. Physical Adapters** | [crates/crypto](../crates/crypto/README.md), [crates/storage](../crates/storage/README.md), [crates/node](../crates/node/README.md) | **No (TCB)** | Storage fault cuts, crash-cut fault-driver matrix, late-chain capacity pilot, historical crypto binding controls | `TR-SQLITE`, `TR-CRYPTO`, `TR-IO`, `TR-CAP` |
 | **5. Executables** | [bins/subcoind](../bins/subcoind/README.md), [bins/replay](../bins/replay/README.md) | **No (TCB)** | Live two-Core-peer suite, full mainnet differential replay, CLI tests | `TR-NET`, `TR-HISTORY`, `TR-INDEX` |
 
 ## 3. Crate Dependency DAG (Enforced by [boundaries.rs](../tools/xtask/src/boundaries.rs))
@@ -29,13 +29,14 @@ Dependencies flow strictly downward; cycles, upward edges, and forbidden externa
 
 ```
 subcoin-consensus (0 external deps, #![no_std])
+  ├── subcoin-crypto (secp256k1/sha2/sha1/ripemd — sole crypto FFI crate)
   ├── subcoin-p2p
   ├── subcoin-chainstate (#![no_std])
   │     ├── subcoin-rpc (+ consensus)
   │     └── subcoin-storage (+ consensus, rusqlite =0.32.1)
-  │           └── subcoin-node (+ consensus, chainstate, secp256k1/sha2/sha1/ripemd)
+  │           └── subcoin-node (+ consensus, chainstate, crypto)
   │                 ├── subcoin-replay
-  │                 └── subcoind (+ p2p, rpc)
+  │                 └── subcoind (+ crypto, p2p, rpc)
 ```
 
 Verification and qualification tools (`tools/{xtask,fault-driver,oracle,conformance-runner,storage-pilot}`, `tests/scenarios`) sit outside shipped runtime binaries and are independently allowlisted.

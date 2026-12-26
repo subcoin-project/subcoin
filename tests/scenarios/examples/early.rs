@@ -15,7 +15,7 @@ use subcoin_consensus::ancestry::Context;
 use subcoin_consensus::difficulty::block_work;
 use subcoin_consensus::flags::Network;
 use subcoin_consensus::{Change, Coin, Hash, OutPoint};
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 
 const PINNED_NOW: u64 = 1_780_000_000;
 const MAX_HEIGHT: u32 = 91_881;

@@ -16,6 +16,6 @@ subcoind --datadir /path/to/datadir --regtest-peer 127.0.0.1:19444 --rpc-bind 12
 Refuses malformed peer data or invalid blocks without fencing; exits nonzero cleanly on config refusal, watchdog timeout, or fatal storage fence.
 
 ## Safety & Verification
-- `#![forbid(unsafe_code)]` · **Dependencies:** `subcoin-node`, `subcoin-p2p`, `subcoin-rpc`.
+- `#![forbid(unsafe_code)]` · **Dependencies:** `subcoin-crypto`, `subcoin-node`, `subcoin-p2p`, `subcoin-rpc`.
 - **Verified:** live integration suite against two isolated Bitcoin Core `v31.0` peers (fork/tie/restart, prune + deep-fork refusal, startup peer refusal + live RPC), plus watchdog and malformed-frame controls (`TR-NET`).
 - **Trusted boundary:** OS networking stack (`TR-NET`) and public-internet DoS hardening.

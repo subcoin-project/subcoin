@@ -1,5 +1,5 @@
 use subcoin_consensus::Crypto;
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 use subcoin_p2p::inbound::{
     BLOCK_COMMAND, BlockInfo, CompleteFrame, FeedEvent, InboundError, InboundFramer, Reservation,
 };

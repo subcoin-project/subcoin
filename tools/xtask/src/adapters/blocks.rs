@@ -3,7 +3,7 @@ use subcoin_consensus::{
     Error, Hash, ancestry, merkle,
     precheck::{self, PrecheckError},
 };
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 
 pub(super) fn run(rule: &str, input: &[u8]) -> Result<Vec<u8>, String> {
     let Some(network) = parse_header(input) else {

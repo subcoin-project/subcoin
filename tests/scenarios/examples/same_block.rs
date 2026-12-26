@@ -8,7 +8,7 @@ use subcoin_consensus::{
     precheck::Block,
     spend::verify_input,
 };
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 
 fn main() {
     let dir = PathBuf::from(

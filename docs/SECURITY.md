@@ -20,7 +20,7 @@ Canonical home for threat modeling, adversary boundaries, trusted computing base
 
 ## 3. Trusted Computing Base (Anchored to [trusted.csv](../verification/trusted.csv))
 Components below sit **outside formal proofs** and are protected by version pins, narrow interfaces, and negative controls:
-- **`TR-CRYPTO`:** Pinned `secp256k1 =0.31.1` (alloc-only, `secp256k1-sys`), `sha2 =0.10.9`, `sha1 =0.10.7`, `ripemd =0.1.3`, and [crypto.rs](../crates/node/src/crypto.rs) (historical signature-binding vectors + mutated amount/signature/sighash/`dersig` controls).
+- **`TR-CRYPTO`:** Pinned `secp256k1 =0.31.1` (alloc-only, `secp256k1-sys`), `sha2 =0.10.9`, `sha1 =0.10.7`, `ripemd =0.1.3`, and [crates/crypto](../crates/crypto/README.md) (historical signature-binding vectors + mutated amount/signature/sighash/`dersig` controls).
 - **`TR-SQLITE`:** Pinned `rusqlite =0.32.1` + system SQLite implementing `WAL`/`FULL`/`fullfsync`/`owner.lock` (storage fault cuts, crash-cut fault-driver, late-chain capacity pilot).
 - **`TR-NET` / `TR-IO`:** OS TCP/Unix sockets, monotonic clocks, and finite file I/O (two-Core-peer suite, malformed-frame rejections, watchdog controls).
 - **`TR-BUILD` / `TR-U1-FRAME` / `TR-MODEL`:** Pinned Rust toolchain, Verus, Z3, and TLC (leaf + native MIR erasure bijection, negative mutants, TLC mutant counterexamples).
@@ -28,10 +28,10 @@ Components below sit **outside formal proofs** and are protected by version pins
 
 ## 4. Explicitly Unproved Scope
 For what *is* formally proved per layer, see the Layer Map in [docs/ARCHITECTURE.md](ARCHITECTURE.md). The following remain outside formal proofs:
-- SQLite C internals, `crates/storage` SQL queries, `bins/subcoind` socket loops, and `crates/node/src/crypto.rs` FFI internals (verified via fault injection, differential replay, and binding controls).
+- SQLite C internals, `crates/storage` SQL queries, `bins/subcoind` socket loops, and `crates/crypto` FFI internals (verified via fault injection, differential replay, and binding controls).
 - Public-internet P2P DoS resistance (eclipse protection, peer bucketing, ban scoring, addr relay, compact blocks) — mandatory before enabling inbound listeners or public P2P.
 
 ## 5. Rules for Security-Sensitive Changes
 - Never relax a trust check, schema constraint, pragma verification, or [boundaries.rs](../tools/xtask/src/boundaries.rs) allowlist to make a test pass.
 - Avoid redundant defensive checks between trusted internal layers that already enforce invariants at the boundary.
-- Any change to [crypto.rs](../crates/node/src/crypto.rs), [schema.rs](../crates/storage/src/schema.rs), [peer.rs](../bins/subcoind/src/peer.rs), [local.rs](../bins/subcoind/src/local.rs), [boundaries.rs](../tools/xtask/src/boundaries.rs), or [trusted.csv](../verification/trusted.csv) must update this document and pass independent review.
+- Any change to [crates/crypto/src/lib.rs](../crates/crypto/src/lib.rs), [schema.rs](../crates/storage/src/schema.rs), [peer.rs](../bins/subcoind/src/peer.rs), [local.rs](../bins/subcoind/src/local.rs), [boundaries.rs](../tools/xtask/src/boundaries.rs), or [trusted.csv](../verification/trusted.csv) must update this document and pass independent review.

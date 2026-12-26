@@ -7,10 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::{
-    Result, btc, db, hex, sc,
-    workers::{SHUTDOWN_EXIT_CODE, SHUTDOWN_POLL_INTERVAL, SHUTDOWN_TIMEOUT},
-};
+use super::workers::{SHUTDOWN_EXIT_CODE, SHUTDOWN_POLL_INTERVAL, SHUTDOWN_TIMEOUT};
+use crate::{Result, btc, db, hex, sc};
 
 const PROFILE: &str = "regtest-v31-plain";
 const MAX_ROWS: u64 = 32_768;

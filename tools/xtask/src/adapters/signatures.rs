@@ -1,7 +1,7 @@
 use subcoin_consensus::engine::ScriptCrypto;
 use subcoin_consensus::sigops::script_sigops;
 use subcoin_consensus::{Error, legacy, push, wiretx};
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 
 const MAX_SCR_143_TX_LEN: u32 = 1_000_000;
 const MAX_MONEY: u64 = 2_100_000_000_000_000;

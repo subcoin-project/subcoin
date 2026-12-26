@@ -10,6 +10,44 @@ use std::sync::{
 };
 use subcoin_consensus::{Crypto, Error, Hash, engine::ScriptCrypto};
 
+/// Computes a single SHA-256 digest.
+pub fn sha256(data: &[u8]) -> Hash {
+    Sha256::digest(data).into()
+}
+
+/// Computes Bitcoin double-SHA-256 (`SHA256(SHA256(data))`).
+pub fn sha256d(data: &[u8]) -> Hash {
+    sha256(&sha256(data))
+}
+
+/// Incremental SHA-256 hasher for bounded streaming verification.
+#[derive(Default)]
+pub struct Sha256Hasher(Sha256);
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finalize(self) -> Hash {
+        self.0.finalize().into()
+    }
+}
+
+/// Lightweight `Crypto` implementation without a `Secp256k1` verification context.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sha256d;
+
+impl Crypto for Sha256d {
+    fn sha256d(&self, msg: &[u8]) -> Hash {
+        sha256d(msg)
+    }
+}
+
 /// One v1 payload per stream. The final chunk returns SHA256d and resets the state.
 #[derive(Default)]
 pub struct StreamChecksum(Sha256);

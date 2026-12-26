@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+subcoin-crypto.workspace = true
 subcoin-node.workspace = true
 subcoin-p2p.workspace = true
 subcoin-rpc.workspace = true

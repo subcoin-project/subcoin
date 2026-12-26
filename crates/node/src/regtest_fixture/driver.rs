@@ -1,11 +1,10 @@
-use crate::{
-    Hashing, NOW, Result, Y,
+use super::{
+    NOW, Y,
     config::Plan,
-    db, hash, hex,
     observe::Trace,
-    sc,
     workers::{Completion, Workers},
 };
+use crate::{Result, db, hex, sc};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -14,6 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use subcoin_crypto::{Sha256d as Hashing, sha256 as hash};
 type Position = (u64, sc::Tip);
 enum Phase {
     Validate,

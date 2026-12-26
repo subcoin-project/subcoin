@@ -26,7 +26,7 @@ impl DeepPlan {
         for (i, &hash) in self.hashes.iter().enumerate() {
             let body = read(i as u32 + 1, hash)?;
             if !(81..=4_000_000).contains(&body.len())
-                || btc::Crypto::sha256d(&crate::Hashing, &body[..80]) != hash
+                || btc::Crypto::sha256d(&subcoin_crypto::Sha256d, &body[..80]) != hash
             {
                 return Err("wrong recovery block".into());
             }

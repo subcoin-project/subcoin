@@ -7,7 +7,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use subcoin_node::crypto::{ScriptVerifier, StreamChecksum};
+use subcoin_crypto::{ScriptVerifier, StreamChecksum};
 use subcoin_node::direct::{Query, Replay, Value};
 use subcoin_p2p::inbound::{CompleteFrame, FeedEvent, InboundError, InboundFramer};
 use subcoin_p2p::message::{self, NetAddr};

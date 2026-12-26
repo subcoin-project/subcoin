@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-use subcoin_node::replay;
+use subcoin_node::regtest_fixture::replay;
 use subcoin_storage::Store;
 
 const MANIFEST_SHA: &str = "17d40e6b981ada017c7d0beab6dc26904476d2384c1950a690c0fd29cf42aba2";

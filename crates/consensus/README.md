@@ -12,7 +12,7 @@ Callers supply an authenticated `UtxoView` and `Crypto`/`ScriptCrypto` implement
 ```rust,ignore
 use subcoin_consensus::{Crypto, engine::ScriptCrypto, flags::Network};
 
-// Core consensus traits implemented by `subcoin-node::crypto::ScriptVerifier`:
+// Core consensus traits implemented by `subcoin_crypto::ScriptVerifier`:
 // - `Crypto::sha256d`
 // - `ScriptCrypto::{sha256, sha1, ripemd160, verify_ecdsa, verify_schnorr, check_tweak, verify_batch}`
 // Native block validation entry points live under `subcoin_consensus::native`, `precheck`, and `readset`.

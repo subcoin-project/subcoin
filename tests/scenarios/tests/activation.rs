@@ -10,7 +10,7 @@ use subcoin_consensus::flags::{Network, ScriptFlags, script_flags};
 use subcoin_consensus::locks::{LockDeployment, select_locktime_cutoff};
 use subcoin_consensus::target::{POW_LIMIT_MAINNET, check_pow};
 use subcoin_consensus::{Crypto as _, Error};
-use subcoin_node::crypto::ScriptVerifier;
+use subcoin_crypto::ScriptVerifier;
 
 const ACTIVATION_TSV: &str = include_str!("../../../conformance/dispatch/activation.tsv");
 const BOUNDARIES_TSV: &str =

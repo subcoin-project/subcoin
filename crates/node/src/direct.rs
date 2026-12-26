@@ -2,8 +2,9 @@ pub mod deep;
 mod pool;
 mod serve;
 
-use crate::{Result, btc, crypto::ScriptVerifier, db, sc};
+use crate::{Result, btc, db, sc};
 use std::{path::Path, sync::Arc};
+use subcoin_crypto::ScriptVerifier;
 
 pub use pool::{Checked, Snapshot, SnapshotResult, Validation};
 pub use sc::{

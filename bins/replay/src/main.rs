@@ -75,7 +75,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             std::io::stdin().lock(),
         );
     }
-    subcoin_node::replay(&args.manifest, args.case, &args.datadir, &args.trace)
+    subcoin_node::regtest_fixture::replay(&args.manifest, args.case, &args.datadir, &args.trace)
 }
 
 fn main() -> ExitCode {
