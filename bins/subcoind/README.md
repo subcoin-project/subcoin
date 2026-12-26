@@ -10,10 +10,10 @@ Subcoin v2 full-node daemon executable wiring outbound-only Bitcoin v1 peer conn
 Run against a dedicated private datadir (`0700`) and explicit peer addresses (see [docs/guides/regtest.md](../../docs/guides/regtest.md) and [docs/guides/recovery.md](../../docs/guides/recovery.md)):
 
 ```bash
-subcoind --datadir /path/to/datadir --regtest-peer 127.0.0.1:19444 --rpc-bind 127.0.0.1:19332
+subcoind --chain regtest --datadir /path/to/datadir --connect 127.0.0.1:19444 --rpc-bind 127.0.0.1:19332
 ```
 
-Refuses malformed peer data or invalid blocks without fencing; exits nonzero cleanly on config refusal, watchdog timeout, or fatal storage fence.
+Run `subcoind --help` for all flags (supports `--flag=value`, flexible key=value `--config`, and legacy `--regtest-*` aliases). Refuses malformed peer data or invalid blocks without fencing; exits nonzero cleanly on config refusal, watchdog timeout, or fatal storage fence.
 
 ## Safety & Verification
 - `#![forbid(unsafe_code)]` · **Dependencies:** `subcoin-crypto`, `subcoin-node`, `subcoin-p2p`, `subcoin-rpc`.

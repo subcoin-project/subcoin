@@ -100,7 +100,17 @@ fn encode(req: RpcRead, result: ReadResult) -> Result<Vec<u8>> {
 }
 
 fn run() -> Result<()> {
-    let cfg = config::parse(std::env::args().skip(1))?;
+    let cfg = match config::parse_cli(std::env::args().skip(1))? {
+        config::CliAction::Help => {
+            print!("{}", config::USAGE);
+            return Ok(());
+        }
+        config::CliAction::Version => {
+            println!("{}", config::VERSION);
+            return Ok(());
+        }
+        config::CliAction::Run(cfg) => cfg,
+    };
     watch::run(
         || match cfg.history {
             Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {

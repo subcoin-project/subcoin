@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -6,6 +7,25 @@ use std::path::{Component, Path, PathBuf};
 const FORBIDDEN_PORTS: [u16; 4] = [8332, 8333, 18443, 18444];
 const PRUNE_RETAIN: &str = "288";
 const MAX_PROFILE_BYTES: usize = 4096;
+
+pub(crate) const USAGE: &str = "\
+Usage: subcoind --datadir <DIR> [OPTIONS]
+       subcoind --config <FILE>
+
+Options:
+  --datadir <DIR>             Exclusive absolute data directory (required)
+  --chain <regtest>           Chain selection (default: regtest)
+  --connect <ADDR>            Outbound loopback peer (repeatable, max 8; alias: --peer)
+  --history-peer <ADDR>       Loopback history peer for pruned recovery
+  --serve-peer <ADDR>         Loopback peer for serving retained blocks (requires --rpc-bind)
+  --rpc-bind <ADDR>           Loopback NDJSON LOCAL-RPC bind address (port 0 allowed)
+  --prune-retain <288>        Enable pruning with 288-block retention floor
+  --config <FILE>             Read key=value configuration file (must be used alone)
+  -h, --help                  Print this help text and exit
+  -V, --version               Print version and exit
+";
+
+pub(crate) const VERSION: &str = concat!("subcoind ", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
@@ -17,50 +37,97 @@ pub(crate) struct Config {
     pub prune: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CliAction {
+    Run(Config),
+    Help,
+    Version,
+}
+
+fn split_flag(raw: &str) -> (&str, Option<&str>) {
+    if raw.starts_with("--")
+        && let Some((flag, val)) = raw.split_once('=')
+    {
+        return (flag, Some(val));
+    }
+    (raw, None)
+}
+
+pub(crate) fn parse_cli(args: impl Iterator<Item = String>) -> Result<CliAction, String> {
+    let raw: Vec<String> = args.collect();
+    if raw.len() == 1 {
+        match raw[0].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            _ => {}
+        }
+    }
+    parse(raw.into_iter()).map(CliAction::Run)
+}
+
 pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
     let mut args = args.peekable();
-    if args.peek().is_some_and(|s| s == "--config") {
-        args.next();
-        let path = args.next().ok_or("missing --config path")?;
-        if args.next().is_some() {
-            return Err("--config must be used alone".into());
+    if let Some(first) = args.peek() {
+        let (flag, inline) = split_flag(first);
+        if flag == "--config" {
+            let inline = inline.map(str::to_owned);
+            args.next();
+            let path = match inline {
+                Some(v) => v,
+                None => args.next().ok_or("missing --config path")?,
+            };
+            if args.next().is_some() {
+                return Err("--config must be used alone".into());
+            }
+            let path = parse_path("--config", &path)?;
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.len() > MAX_PROFILE_BYTES as u64 {
+                return Err("expected a regular config file of at most 4096 bytes".into());
+            }
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            let mut text = String::new();
+            file.take(MAX_PROFILE_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+            if text.len() as u64 != meta.len() {
+                return Err("config length changed".into());
+            }
+            return profile(&text);
         }
-        let path = parse_path("--config", &path)?;
-        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if !meta.is_file() || meta.len() > MAX_PROFILE_BYTES as u64 {
-            return Err("expected a regular config file of at most 4096 bytes".into());
-        }
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let mut text = String::new();
-        file.take(MAX_PROFILE_BYTES as u64 + 1)
-            .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
-        if text.len() as u64 != meta.len() {
-            return Err("config length changed".into());
-        }
-        return profile(&text);
     }
-    let (mut datadir, mut history, mut rpc, mut prune) = (None, None, None, None);
+    let (mut datadir, mut chain, mut history, mut rpc, mut prune) = (None, None, None, None, None);
     let mut peers = Vec::new();
     let mut serve_peer = None;
-    while let Some(flag) = args.next() {
-        let mut val = || {
-            args.next()
-                .ok_or_else(|| format!("missing value for {flag}"))
+    while let Some(raw_flag) = args.next() {
+        let (flag_name, inline) = split_flag(&raw_flag);
+        let flag = flag_name.to_owned();
+        let inline = inline.map(str::to_owned);
+        let val = || match inline {
+            Some(v) => Ok(v),
+            None => args
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}")),
         };
         match flag.as_str() {
             "--datadir" => set_once(&mut datadir, &flag, parse_path(&flag, &val()?)?)?,
-            "--regtest-peer" => {
+            "--chain" => {
+                let c = val()?;
+                if c != "regtest" {
+                    return Err(format!("unsupported --chain: {c} (expected regtest)"));
+                }
+                set_once(&mut chain, &flag, c)?;
+            }
+            "--connect" | "--peer" | "--regtest-peer" => {
                 let addr = parse_addr(&flag, &val()?, false)?;
                 if peers.len() == 8 || peers.contains(&addr) {
                     return Err("expected at most eight distinct regtest peers".into());
                 }
                 peers.push(addr);
             }
-            "--regtest-serve-peer" => {
+            "--serve-peer" | "--regtest-serve-peer" => {
                 set_once(&mut serve_peer, &flag, parse_addr(&flag, &val()?, false)?)?
             }
-            "--regtest-history-peer" => {
+            "--history-peer" | "--regtest-history-peer" => {
                 set_once(&mut history, &flag, parse_addr(&flag, &val()?, false)?)?
             }
             "--rpc-bind" => set_once(&mut rpc, &flag, parse_addr(&flag, &val()?, true)?)?,
@@ -78,26 +145,50 @@ pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Config, String
     )
 }
 
-// The local kit has one network, transport, clock and set of queue bounds.
-const LOCAL: &str = "version=1\nnetwork=regtest\nrules=regtest-v31\nclock=system\ntransport=v1\nrpc_workers=2\njobs=3\n";
+const REQUIRED_FIXED: [(&str, &str); 7] = [
+    ("version", "1"),
+    ("network", "regtest"),
+    ("rules", "regtest-v31"),
+    ("clock", "system"),
+    ("transport", "v1"),
+    ("rpc_workers", "2"),
+    ("jobs", "3"),
+];
 
 fn profile(text: &str) -> Result<Config, String> {
-    let mut rest = text
-        .strip_prefix(LOCAL)
-        .ok_or("unsupported local profile")?;
-    let mut value = |field: &str| {
-        let (line, tail) = rest.split_once('\n').ok_or("missing config line")?;
-        rest = tail;
-        line.strip_prefix(field)
-            .ok_or_else(|| format!("expected {field}"))
+    if text.contains('\r') || (!text.is_empty() && !text.ends_with('\n')) {
+        return Err("config must use LF line endings".into());
+    }
+    let mut map: BTreeMap<&str, &str> = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| format!("malformed config line: {line}"))?;
+        if map.insert(k, v).is_some() {
+            return Err(format!("duplicate config key: {k}"));
+        }
+    }
+    for (k, want) in REQUIRED_FIXED {
+        match map.remove(k) {
+            Some(v) if v == want => {}
+            _ => return Err("unsupported local profile".into()),
+        }
+    }
+    let mut take = |key: &str| {
+        map.remove(key)
+            .ok_or_else(|| format!("missing config key: {key}"))
     };
-    let dir = parse_path("datadir", value("datadir=")?)?;
-    let peer = parse_opt_addr("peer", value("peer=")?, false)?;
-    let history = parse_opt_addr("history_peer", value("history_peer=")?, false)?;
-    let rpc = parse_opt_addr("rpc_bind", value("rpc_bind=")?, true)?;
-    let depth = value("prune_retain=")?;
+    let dir = parse_path("datadir", take("datadir")?)?;
+    let peer = parse_opt_addr("peer", take("peer")?, false)?;
+    let history = parse_opt_addr("history_peer", take("history_peer")?, false)?;
+    let rpc = parse_opt_addr("rpc_bind", take("rpc_bind")?, true)?;
+    let depth = take("prune_retain")?;
     let prune = depth != "off" && parse_prune_cli(depth)?;
-    if !rest.is_empty() {
+    if !map.is_empty() {
         return Err("extra config lines".into());
     }
     finish(dir, peer.into_iter().collect(), None, history, rpc, prune)
@@ -120,7 +211,7 @@ fn finish(
         return Err("serving requires RPC and a distinct private peer".into());
     }
     if prune && history.is_none() {
-        return Err("pruning requires --regtest-history-peer for restart recovery".into());
+        return Err("pruning requires --history-peer for restart recovery".into());
     }
     if rpc.is_some_and(|addr| peers.contains(&addr)) {
         return Err("peer and rpc addresses must differ".to_owned());
@@ -184,17 +275,52 @@ fn parse_prune_cli(raw: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const LOCAL: &str = "version=1\nnetwork=regtest\nrules=regtest-v31\nclock=system\ntransport=v1\nrpc_workers=2\njobs=3\n";
+
     fn run(args: &[&str]) -> Result<Config, String> {
         parse(args.iter().map(|s| (*s).to_owned()))
     }
+
+    #[test]
+    fn help_version_and_idiomatic_flags() {
+        assert_eq!(
+            parse_cli(["--help".to_owned()].into_iter()),
+            Ok(CliAction::Help)
+        );
+        assert_eq!(
+            parse_cli(["-h".to_owned()].into_iter()),
+            Ok(CliAction::Help)
+        );
+        assert_eq!(
+            parse_cli(["--version".to_owned()].into_iter()),
+            Ok(CliAction::Version)
+        );
+        assert_eq!(
+            parse_cli(["-V".to_owned()].into_iter()),
+            Ok(CliAction::Version)
+        );
+
+        let cfg = run(&[
+            "--chain=regtest",
+            "--datadir=/tmp/sc",
+            "--connect=127.0.0.1:19444",
+            "--history-peer=127.0.0.1:19445",
+            "--rpc-bind=127.0.0.1:19332",
+            "--prune-retain=288",
+        ])
+        .unwrap();
+        assert_eq!(cfg.datadir, PathBuf::from("/tmp/sc"));
+        assert_eq!(cfg.peers, vec!["127.0.0.1:19444".parse().unwrap()]);
+        assert_eq!(cfg.history, Some("127.0.0.1:19445".parse().unwrap()));
+        assert_eq!(cfg.rpc, Some("127.0.0.1:19332".parse().unwrap()));
+        assert!(cfg.prune);
+
+        assert!(run(&["--datadir", "/tmp/sc", "--chain", "main"]).is_err());
+    }
+
     #[test]
     fn serve_only_on_explicit_distinct_loopback_session() {
-        let base = [
-            "--datadir",
-            "/tmp/sc",
-            "--regtest-serve-peer",
-            "127.0.0.1:22000",
-        ];
+        let base = ["--datadir", "/tmp/sc", "--serve-peer", "127.0.0.1:22000"];
         assert!(run(&base).is_err());
         let args = [base.as_slice(), &["--rpc-bind", "127.0.0.1:0"]].concat();
         assert_eq!(
@@ -202,8 +328,11 @@ mod tests {
             Some("127.0.0.1:22000".parse().unwrap())
         );
         for flag in [
+            "--serve-peer",
             "--regtest-serve-peer",
+            "--connect",
             "--regtest-peer",
+            "--history-peer",
             "--regtest-history-peer",
         ] {
             assert!(run(&[args.as_slice(), &[flag, "127.0.0.1:22000"]].concat()).is_err());
@@ -221,16 +350,18 @@ mod tests {
         let addrs: Vec<_> = (1..=8).map(|i| format!("127.0.0.1:2210{i}")).collect();
         let mut many = args;
         for a in &addrs {
-            many.extend(["--regtest-peer", a]);
+            many.extend(["--connect", a]);
         }
         assert!(run(&many).is_err());
         assert!(run(&many[..many.len() - 2]).is_ok());
     }
+
     #[test]
     fn valid_cases() {
         type Case<'a> = (&'a [&'a str], &'a str, Option<&'a str>, Option<&'a str>);
         let cases: &[Case<'_>] = &[
             (&["--datadir", "/tmp/sc"], "/tmp/sc", None, None),
+            (&["--datadir=/tmp/sc"], "/tmp/sc", None, None),
             (
                 &[
                     "--rpc-bind",
@@ -248,7 +379,7 @@ mod tests {
                 &[
                     "--datadir",
                     "/tmp/sc",
-                    "--regtest-peer",
+                    "--connect",
                     "[::1]:19444",
                     "--rpc-bind",
                     "[::1]:19445",
@@ -278,14 +409,12 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn configured_peers_are_ordered_distinct_and_bounded() {
         let mut args = vec!["--datadir".to_owned(), "/tmp/sc".to_owned()];
         for i in 1..=8 {
-            args.extend([
-                "--regtest-peer".to_owned(),
-                format!("127.0.0.1:{}", 19400 + i),
-            ]);
+            args.extend(["--connect".to_owned(), format!("127.0.0.1:{}", 19400 + i)]);
         }
         let cfg = parse(args.clone().into_iter()).unwrap();
         assert_eq!(
@@ -293,7 +422,7 @@ mod tests {
             (19401..=19408).collect::<Vec<_>>()
         );
         for (flag, addr) in [
-            ("--regtest-peer", "127.0.0.1:19409"),
+            ("--connect", "127.0.0.1:19409"),
             ("--rpc-bind", "127.0.0.1:19408"),
         ] {
             assert!(
@@ -313,7 +442,7 @@ mod tests {
             &[],
             &["--rpc-bind", "127.0.0.1:19445"],
             &["--datadir"],
-            &["--datadir=/tmp/sc"],
+            &["--datadir="],
             &["--datadir", ""],
             &["--datadir", "rel/dir"],
             &["--datadir", "/"],
@@ -322,12 +451,12 @@ mod tests {
             &["--datadir", "/tmp/a", "--datadir", "/tmp/b"],
         ];
         let tail: &[&[&str]] = &[
-            &["--regtest-peer"],
+            &["--connect"],
             &["--rpc-bind"],
             &["--mainnet"],
             &["extra"],
             &[
-                "--regtest-peer",
+                "--connect",
                 "127.0.0.1:19444",
                 "--regtest-peer",
                 "127.0.0.1:19444",
@@ -338,21 +467,21 @@ mod tests {
                 "--rpc-bind",
                 "127.0.0.1:19445",
             ],
-            &["--regtest-peer", "localhost:19444"],
+            &["--connect", "localhost:19444"],
             &["--rpc-bind", "localhost:19445"],
-            &["--regtest-peer", "192.168.1.1:19444"],
+            &["--connect", "192.168.1.1:19444"],
             &["--rpc-bind", "0.0.0.0:19445"],
             &["--rpc-bind", "[::]:19445"],
             &["--rpc-bind", "[::ffff:127.0.0.1]:19445"],
-            &["--regtest-peer", "127.0.0.1:0"],
-            &["--regtest-peer", "[::1]:0"],
+            &["--connect", "127.0.0.1:0"],
+            &["--connect", "[::1]:0"],
             &[
-                "--regtest-peer",
+                "--connect",
                 "127.0.0.1:19444",
                 "--rpc-bind",
                 "127.0.0.1:19444",
             ],
-            &["--regtest-peer", "[::1]:19444", "--rpc-bind", "[::1]:19444"],
+            &["--connect", "[::1]:19444", "--rpc-bind", "[::1]:19444"],
         ];
         for args in raw {
             assert!(run(args).is_err(), "{args:?}");
@@ -363,7 +492,13 @@ mod tests {
                 "{extra:?}"
             );
         }
-        for flag in ["--regtest-peer", "--regtest-history-peer", "--rpc-bind"] {
+        for flag in [
+            "--connect",
+            "--history-peer",
+            "--regtest-peer",
+            "--regtest-history-peer",
+            "--rpc-bind",
+        ] {
             for port in FORBIDDEN_PORTS {
                 for host in ["127.0.0.1", "[::1]"] {
                     assert!(
@@ -375,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_matches_cli_and_rejects_drift() {
+    fn profile_matches_cli_allows_reordering_and_rejects_drift() {
         let cfg = format!(
             "{LOCAL}datadir=/tmp/sc\npeer=off\nhistory_peer=127.0.0.1:19444\nrpc_bind=off\nprune_retain=288\n"
         );
@@ -385,13 +520,31 @@ mod tests {
             run(&[
                 "--datadir",
                 "/tmp/sc",
-                "--regtest-history-peer",
+                "--history-peer",
                 "127.0.0.1:19444",
                 "--prune-retain",
                 "288"
             ])
             .unwrap()
         );
+        // Reordered keys with comments and blank lines produce the same Config.
+        let reordered = "\
+# local regtest config
+prune_retain=288
+datadir=/tmp/sc
+
+jobs=3
+rpc_workers=2
+transport=v1
+clock=system
+rules=regtest-v31
+network=regtest
+version=1
+rpc_bind=off
+history_peer=127.0.0.1:19444
+peer=off
+";
+        assert_eq!(profile(reordered).unwrap(), got);
         assert!(got.prune && got.history.is_some() && got.peers.is_empty());
         for bad in [
             cfg.replace("jobs=3", "jobs=4"),
@@ -403,8 +556,9 @@ mod tests {
             cfg.replace("peer=off\n", ""),
             cfg.replace('\n', "\r\n"),
             format!("{cfg}peer=off\n"),
+            format!("{cfg}unknown=1\n"),
         ] {
-            assert!(profile(&bad).is_err());
+            assert!(profile(&bad).is_err(), "{bad:?}");
         }
         assert!(run(&["--config", "/tmp/profile", "--prune-retain", "288"]).is_err());
         assert!(run(&["--datadir", "/tmp/sc", "--prune-retain", "288"]).is_err());

@@ -6,35 +6,36 @@ Bitcoin Core `v31.0`, commit `6574cb40869b96b9ffc79c19dc8f4e467d60f321`. All pee
 ## Start with flags
 ```
 subcoind \
+  --chain regtest \
   --datadir /var/subcoin/run-a \
-  --regtest-peer 127.0.0.1:19444 \
-  --regtest-history-peer 127.0.0.1:19445 \
+  --connect 127.0.0.1:19444 \
+  --history-peer 127.0.0.1:19445 \
   --rpc-bind 127.0.0.1:19446 \
   --prune-retain 288
 ```
-`--datadir` is required. The path must be absolute, must hold at least one normal path component, and must not contain `..`, NUL, CR or LF. `/` and `/tmp/../a` are refused. Each flag takes a separate value. `--datadir=/tmp/sc` is refused.
+`--datadir` is required. The path must be absolute, must hold at least one normal path component, and must not contain `..`, NUL, CR or LF. `/` and `/tmp/../a` are refused. Both `--flag value` and `--flag=value` forms are accepted; legacy `--regtest-*` aliases remain accepted. Run `subcoind --help` or `subcoind --version` for usage and version.
 
 ## Addresses
 - Peer, history and serve addresses must be loopback: `127.0.0.1` or `[::1]`. `localhost` is refused.
 - Port `0` is allowed only for `--rpc-bind`. It means an ephemeral port.
 - Ports `8332`, `8333`, `18443` and `18444` are refused on all three address flags.
-- `--regtest-peer` is repeatable. Use at most eight distinct addresses. Order is kept as given. A repeat is refused.
-- `--regtest-history-peer`, `--regtest-serve-peer`, `--rpc-bind` and `--prune-retain` are single use. A repeat is refused.
+- `--connect` (alias `--peer`, `--regtest-peer`) is repeatable. Use at most eight distinct addresses. Order is kept as given. A repeat is refused.
+- `--history-peer`, `--serve-peer`, `--rpc-bind` and `--prune-retain` are single use. A repeat is refused.
 - Peer, history and serve sessions together must not exceed eight.
-- `--regtest-serve-peer` also needs `--rpc-bind`. Its address must differ from the RPC bind, from the history peer, and from every peer. Its port may not be `0`.
+- `--serve-peer` also needs `--rpc-bind`. Its address must differ from the RPC bind, from the history peer, and from every peer. Its port may not be `0`.
 - The RPC bind address must differ from every peer address, and must differ from the history address.
 
 ## Pruning
 `--prune-retain 288` is the only accepted value. It turns pruning on. Any other value is refused.
 
-Pruning needs `--regtest-history-peer`. Startup fails without it: `pruning requires --regtest-history-peer for restart recovery`.
+Pruning needs `--history-peer`. Startup fails without it: `pruning requires --history-peer for restart recovery`.
 
 Why: pruning drops old blocks from the local datadir. On restart the node must rebuild state below the retain depth. The history peer is the only source for that data. Local disk alone is not enough.
 
 ## Start with a local profile
 `--config <path>` must be the only argument. The file must be a regular file of at most 4096 bytes, and its size must not change during the read.
 
-The file must open with this block, in this order:
+Keys may appear in any order, and blank lines or `#` comments are ignored. Required fixed fields:
 ```
 version=1
 network=regtest
@@ -44,7 +45,7 @@ transport=v1
 rpc_workers=2
 jobs=3
 ```
-Then exactly these lines, in this order:
+Required node fields:
 ```
 datadir=/var/subcoin/run-a
 peer=127.0.0.1:19444
@@ -54,7 +55,7 @@ prune_retain=288
 ```
 - `peer`, `history_peer` and `rpc_bind` accept `off`.
 - `prune_retain` accepts `off` to leave pruning off.
-- Missing line, extra line, CRLF endings, or a changed value such as `jobs=4`, `mainnet` or `287` is refused.
+- Missing key, duplicate key, unknown key, CRLF endings, or a changed value such as `jobs=4`, `mainnet` or `287` is refused.
 - The profile sets no serve peer. Serve is CLI only.
 
 ## LOCAL-RPC
