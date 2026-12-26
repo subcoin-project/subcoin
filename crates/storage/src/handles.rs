@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Instant};
 
 mod body;
 
-struct Pin {
+pub(crate) struct Pin {
     db: Connection,
     gate: Arc<Gate>,
     // The lease must outlive the SQLite connection, including on cancellation.
@@ -70,8 +70,8 @@ fn native_fault(error: StoreError) -> sc::Fault {
 }
 
 impl Store {
-    fn snapshot(&self, validation: bool) -> Result<Pin> {
-        if !validation && self.gate.has_wal_pressure() {
+    pub(crate) fn snapshot(&self, validation: bool) -> Result<Pin> {
+        if self.gate.has_wal_pressure() {
             self.clear_wal_pressure()?;
         }
         let ((db, meta, start_ms), lease) = self.gate.pin(validation, || {

@@ -140,57 +140,121 @@ fn interrupted_sql_transaction_keeps_old_generation() {
     assert!(image.coins.is_empty());
 }
 
+struct DummyCrypto;
+
+impl btc::Crypto for DummyCrypto {
+    fn sha256d(&self, _: &[u8]) -> btc::Hash {
+        [0; 32]
+    }
+}
+
+fn open_with_pending_cancel(dir: &Path) -> (Store, State, Box<sc::Write>) {
+    let _ = fs::remove_dir_all(dir);
+    let (store, _, image) = Store::create(dir).unwrap();
+    let req = sc::Request {
+        sequence: 1,
+        digest: [7; 32],
+        generation: image.generation,
+        base: image.tip,
+        kind: sc::Kind::Apply,
+    };
+    {
+        let mut db = store.writer.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO pending(id, request) VALUES (1, ?1)",
+            [codec::request(&req)],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE meta SET seq = ?1 WHERE id = 1",
+            [1u64.to_be_bytes()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    drop(store);
+    let (store, boot, image) = Store::open(dir).unwrap();
+    let (state, effect) = State::open(&DummyCrypto, boot, image, 1).unwrap();
+    let sc::Effect::Persist(write) = effect else {
+        panic!("expected cancel permit on reopen");
+    };
+    (store, state, write)
+}
+
 #[test]
-fn wal_maintenance_truncates_and_breaks_reader_starvation() {
-    let dir = path("wal-pressure");
-    let _ = fs::remove_dir_all(&dir);
-    let (mut store, boot, _) = Store::create(&dir).unwrap();
+fn persist_truncates_wal_drains_validation_pins_and_breaks_reader_starvation() {
+    use std::sync::mpsc;
+    use std::thread;
+
+    // 1. Direct persist() with zero readers must truncate WAL to 0 bytes.
+    let dir1 = path("wal-persist-idle");
+    let (mut store, _, cancel) = open_with_pending_cancel(&dir1);
     store.wal_soft_bytes = 1;
     store.wal_hard_bytes = 1;
-
-    // With zero active readers, maintain_wal truncates WAL to 0 bytes immediately.
-    {
-        let mut db = store.writer.lock().unwrap();
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "INSERT INTO outcomes(seq, result) VALUES (X'0000000000000001', zeroblob(194))",
-            [],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        assert!(fs::metadata(&store.wal_path).unwrap().len() > 0);
-        store.maintain_wal(&db);
-    }
+    store.persist(*cancel).unwrap();
     assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
     assert!(!store.gate.has_wal_pressure());
+    drop(store);
+    let _ = fs::remove_dir_all(&dir1);
 
-    // With an active reader pin, WAL cannot truncate and query backpressure engages.
-    let mut state = State::genesis(boot).unwrap();
-    let pin = store.pin(state.plan_query(Query::Tip).unwrap()).unwrap();
-    {
-        let mut db = store.writer.lock().unwrap();
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "INSERT INTO outcomes(seq, result) VALUES (X'0000000000000002', zeroblob(194))",
-            [],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        store.maintain_wal(&db);
-    }
+    // 2. Hard WAL pressure during persist() holds gate.fenced while an active validation pin
+    //    drains, preventing a second validation pin from overlapping, then truncates to 0 bytes.
+    let dir2 = path("wal-persist-drain-validation");
+    let (mut store, _, cancel) = open_with_pending_cancel(&dir2);
+    store.wal_soft_bytes = 1;
+    store.wal_hard_bytes = 1;
+    store.wal_drain_wait = Duration::from_secs(2);
+    let store = Arc::new(store);
+    let v1 = store.snapshot(true).unwrap();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(40));
+        drop(v1);
+    });
+    let s2 = Arc::clone(&store);
+    let (v2_tx, v2_rx) = mpsc::channel();
+    let overlapper = thread::spawn(move || {
+        // Wait briefly so persist() enters gate.fenced first, then attempt a second validation pin.
+        thread::sleep(Duration::from_millis(15));
+        let v2 = s2.snapshot(true).unwrap();
+        v2_tx
+            .send(fs::metadata(&s2.wal_path).unwrap().len())
+            .unwrap();
+        drop(v2);
+    });
+    release_tx.send(()).unwrap();
+    store.persist(*cancel).unwrap();
+    holder.join().unwrap();
+    let wal_seen_by_v2 = v2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    overlapper.join().unwrap();
+    assert_eq!(wal_seen_by_v2, 0);
+    assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
+    assert!(!store.gate.has_wal_pressure());
+    drop(store);
+    let _ = fs::remove_dir_all(&dir2);
+
+    // 3. A reader that outlives wal_drain_wait triggers query backpressure without deadlocking,
+    //    and dropping it lets the very next query clear pressure and truncate WAL to 0 bytes.
+    let dir3 = path("wal-persist-timeout");
+    let (mut store, _, cancel) = open_with_pending_cancel(&dir3);
+    store.wal_soft_bytes = 1;
+    store.wal_hard_bytes = 1;
+    store.wal_drain_wait = Duration::from_millis(20);
+    let pin = store.snapshot(false).unwrap();
+    store.persist(*cancel).unwrap();
     assert!(fs::metadata(&store.wal_path).unwrap().len() > 0);
     assert!(store.gate.has_wal_pressure());
     assert!(matches!(
-        store.pin(state.plan_query(Query::Tip).unwrap()),
+        store.snapshot(false),
         Err(StoreError::Fault(Fault::Busy))
     ));
-
-    // Dropping the blocking pin lets the next query clear backpressure and truncate WAL to 0.
     drop(pin);
-    let recovered = store.pin(state.plan_query(Query::Tip).unwrap()).unwrap();
+    let recovered = store.snapshot(false).unwrap();
     assert!(!store.gate.has_wal_pressure());
     assert_eq!(fs::metadata(&store.wal_path).unwrap().len(), 0);
     drop(recovered);
     drop(store);
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir3);
 }

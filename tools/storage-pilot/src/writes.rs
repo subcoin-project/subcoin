@@ -7,7 +7,7 @@ use std::io::{BufRead, BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 const KEY_HEX_LEN: usize = 72;
 const MIN_VAL_HEX_LEN: usize = 13 * 2;
@@ -55,8 +55,15 @@ struct Block {
     ops: Vec<Op>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+struct RunStats {
+    wal_peak: u64,
+    max_post_block_wal: u64,
+}
+
 pub(super) fn run(dir: &Path, input: impl BufRead, seeded: bool) -> Result<(), Box<dyn Error>> {
-    run_with_wal_limit(dir, input, seeded, WAL_CHECKPOINT_BYTES)
+    let _ = run_with_wal_limit(dir, input, seeded, WAL_CHECKPOINT_BYTES)?;
+    Ok(())
 }
 
 fn run_with_wal_limit(
@@ -64,7 +71,7 @@ fn run_with_wal_limit(
     mut input: impl BufRead,
     seeded: bool,
     wal_limit: u64,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<RunStats, Box<dyn Error>> {
     fs::create_dir(dir)?;
     let started = Instant::now();
     let db_path = dir.join("pilot.sqlite");
@@ -73,8 +80,11 @@ fn run_with_wal_limit(
     let (mut writer, settings) = super::open_writer(&db_path)?;
     init_schema(&mut writer)?;
     let mut reader = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut wal_peak = 0u64;
     let mut cur = if seeded {
-        let meta = seed(&mut writer, &mut input)?;
+        let meta = seed(&mut writer, &mut input, &wal_path, &mut wal_peak)?;
+        // Truncate seed WAL before blocks start while keeping the true seed peak in wal_peak.
+        wal_peak = wal_peak.max(fs::metadata(&wal_path)?.len());
         checkpoint_wal(&writer, &wal_path, 1)?;
         meta
     } else {
@@ -83,7 +93,7 @@ fn run_with_wal_limit(
     let start = cur.generation;
     let max_ops = if seeded { MAX_BLOCK_OPS } else { 4096 };
     let mut line_buf = Vec::new();
-    let mut wal_peak = 0u64;
+    let mut max_post_block_wal = 0u64;
 
     loop {
         let next_height = cur
@@ -127,6 +137,7 @@ fn run_with_wal_limit(
         let db_bytes = fs::metadata(&db_path)?.len();
         let wal_bytes = fs::metadata(&wal_path)?.len();
         wal_peak = wal_peak.max(wal_bytes);
+        max_post_block_wal = max_post_block_wal.max(wal_bytes);
         println!(
             "block height={} mode={} ops={} stages={stages} elapsed_us={} db_bytes={db_bytes} wal_bytes={wal_bytes}",
             block.height,
@@ -173,7 +184,10 @@ fn run_with_wal_limit(
         cur.tip,
         started.elapsed().as_millis(),
     );
-    Ok(())
+    Ok(RunStats {
+        wal_peak,
+        max_post_block_wal,
+    })
 }
 
 fn init_schema(writer: &mut Connection) -> Result<(), Box<dyn Error>> {
@@ -195,7 +209,7 @@ fn init_schema(writer: &mut Connection) -> Result<(), Box<dyn Error>> {
          CREATE TABLE coins (ns INTEGER NOT NULL CHECK (ns >= 0), \
              k BLOB NOT NULL CHECK (length(k) = 36), \
              v BLOB NOT NULL CHECK (length(v) BETWEEN 13 AND 10013), \
-             PRIMARY KEY (ns, k)) STRICT;
+             PRIMARY KEY (ns, k)) STRICT, WITHOUT ROWID;
          CREATE TABLE undo (gen INTEGER NOT NULL CHECK (gen >= 1), \
              seq INTEGER NOT NULL CHECK (seq >= 0), \
              k BLOB NOT NULL CHECK (length(k) = 36), \
@@ -414,14 +428,24 @@ fn delete_namespace(
     wal_peak: &mut u64,
 ) -> Result<(), Box<dyn Error>> {
     loop {
+        let cutoff: Option<Vec<u8>> = writer
+            .query_row(
+                "SELECT k FROM coins WHERE ns = ?1 ORDER BY k LIMIT 1 OFFSET ?2",
+                params![ns, DELETE_BATCH_ROWS - 1],
+                |r| r.get(0),
+            )
+            .optional()?;
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deleted = tx.execute(
-            "DELETE FROM coins WHERE rowid IN (SELECT rowid FROM coins WHERE ns = ?1 LIMIT ?2)",
-            params![ns, DELETE_BATCH_ROWS],
-        )?;
+        let deleted = match cutoff.as_deref() {
+            Some(hi) => tx.execute(
+                "DELETE FROM coins WHERE ns = ?1 AND k <= ?2",
+                params![ns, hi],
+            )?,
+            None => tx.execute("DELETE FROM coins WHERE ns = ?1", params![ns])?,
+        };
         tx.commit()?;
         *wal_peak = (*wal_peak).max(fs::metadata(wal_path)?.len());
-        if deleted == 0 {
+        if deleted == 0 || cutoff.is_none() {
             break;
         }
         checkpoint_wal(writer, wal_path, wal_limit)?;
@@ -474,9 +498,14 @@ fn publish_block(
     Ok(())
 }
 
-fn seed(writer: &mut Connection, input: &mut impl BufRead) -> Result<Meta, Box<dyn Error>> {
+fn seed(
+    writer: &mut Connection,
+    input: &mut impl BufRead,
+    wal_path: &Path,
+    wal_peak: &mut u64,
+) -> Result<Meta, Box<dyn Error>> {
     const SEED_NS: i64 = 1;
-    const SEED_BATCH_ROWS: u64 = 1024;
+    const SEED_BATCH_ROWS: u64 = 65_536;
     const MAX_SEED_HEIGHT: u64 = 932_984;
     const MAX_SEED_COUNT: u64 = 500_000_000;
 
@@ -543,6 +572,7 @@ fn seed(writer: &mut Connection, input: &mut impl BufRead) -> Result<Meta, Box<d
             }
         }
         tx.commit()?;
+        *wal_peak = (*wal_peak).max(fs::metadata(wal_path)?.len());
         remaining -= batch_len;
     }
 
@@ -793,9 +823,20 @@ mod limits {
              B 3 {:064x} D\nP {k3} {v}\nE\n",
             1, 2, 3
         );
-        // With a 1-byte limit, every zero-reader window must truncate the WAL cleanly.
-        run_with_wal_limit(&dir, input.as_bytes(), false, 1)?;
+        // With a 1-byte limit, every zero-reader window must truncate the WAL to 0 while open.
+        let stats = run_with_wal_limit(&dir, input.as_bytes(), false, 1)?;
+        assert!(stats.wal_peak > 0);
+        assert_eq!(stats.max_post_block_wal, 0);
         let conn = Connection::open(dir.join("pilot.sqlite"))?;
+        let plan: String = conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT k, v FROM coins WHERE ns = 1 ORDER BY k",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            plan.contains("USING PRIMARY KEY"),
+            "unexpected plan: {plan}"
+        );
         let ns_counts: (i64, i64) = conn.query_row(
             "SELECT (SELECT COUNT(*) FROM coins WHERE ns = 0), \
                     (SELECT COUNT(*) FROM coins WHERE ns = 1)",
@@ -808,6 +849,34 @@ mod limits {
             3
         );
         drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn seeded_run_retains_seed_wal_peak_before_truncation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir =
+            std::env::temp_dir().join(format!("subcoin-pilot-seed-peak-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut input = format!("A 1 {:064x} 64\n", 1);
+        let big_val = "ab".repeat(4096);
+        for i in 1u64..=64 {
+            input.push_str(&format!("{i:072x},{big_val}\n"));
+        }
+        let tiny_val = format!("{:026x}", 1);
+        input.push_str(&format!(
+            "E\nB 2 {:064x} D\nP {:072x} {tiny_val}\nE\n",
+            2, 999
+        ));
+        let stats = run_with_wal_limit(&dir, input.as_bytes(), true, 1)?;
+        assert_eq!(stats.max_post_block_wal, 0);
+        // 64 rows * 4 KiB > 256 KiB seed WAL, much larger than a single tiny direct block.
+        assert!(
+            stats.wal_peak >= 200_000,
+            "seed WAL peak lost before truncation: {}",
+            stats.wal_peak
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

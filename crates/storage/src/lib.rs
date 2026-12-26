@@ -30,7 +30,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use subcoin_chainstate as sc;
 use subcoin_primitives as btc;
@@ -88,9 +88,10 @@ struct Meta {
     namespace: u64,
 }
 
-// Truncate WAL in reader-free gaps at 512 MiB; pause new queries at 4 GiB to prevent starvation.
+// Truncate WAL in reader-free gaps at 512 MiB; drain active readers and truncate at 4 GiB.
 const WAL_SOFT_BYTES: u64 = 512 * 1024 * 1024;
 const WAL_HARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const WAL_DRAIN_WAIT: Duration = Duration::from_secs(6);
 
 pub struct Store {
     network: Option<btc::flags::Network>,
@@ -98,6 +99,7 @@ pub struct Store {
     wal_path: PathBuf,
     wal_soft_bytes: u64,
     wal_hard_bytes: u64,
+    wal_drain_wait: Duration,
     clock: Instant,
     boot: u64,
     writer: Mutex<Connection>,
@@ -195,6 +197,7 @@ impl Store {
                 wal_path,
                 wal_soft_bytes: WAL_SOFT_BYTES,
                 wal_hard_bytes: WAL_HARD_BYTES,
+                wal_drain_wait: WAL_DRAIN_WAIT,
                 clock: Instant::now(),
                 boot,
                 interrupt: db.get_interrupt_handle(),
@@ -220,6 +223,9 @@ impl Store {
         let ticket = write.ticket();
         let commit = || {
             let mut db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
+            if self.gate.has_wal_pressure() {
+                self.maintain_wal(&db);
+            }
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let result = schema::meta(&tx).and_then(|m| {
                 require(m.boot == self.boot && m.network == self.network)?;
@@ -276,6 +282,11 @@ impl Store {
         if wal_len < self.wal_soft_bytes {
             self.gate.set_wal_pressure(false);
             return;
+        }
+        if wal_len >= self.wal_hard_bytes && self.gate.active_readers() > 0 {
+            self.gate.set_wal_pressure(true);
+            // Holding gate.fenced blocks new query and validation pins while active ones drain.
+            let _ = self.gate.wait_readers_zero(self.wal_drain_wait);
         }
         if self.gate.active_readers() == 0 {
             let truncated = db
