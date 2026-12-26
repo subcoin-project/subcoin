@@ -532,11 +532,12 @@ fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
     drop(store);
     let _ = fs::remove_dir_all(&dir);
 
-    // A WAL checkpoint failure mid-flush fences the store and leaves coins_synced=0.
+    // A WAL checkpoint failure at flush finalization (after batches commit) fences the store
+    // and leaves coins_synced=0 so reopening fails closed.
     let dir_ckpt_fail = path("buffered-wal-ckpt-fail");
     let _ = fs::remove_dir_all(&dir_ckpt_fail);
     let (mut fail_store, _) = Store::create_native_buffered(&dir_ckpt_fail, &genesis).unwrap();
-    fail_store.wal_soft_bytes = 1;
+    fail_store.wal_soft_bytes = u64::MAX;
     {
         let db = fail_store.writer.lock().unwrap();
         db.execute(
@@ -588,6 +589,17 @@ fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
         fail_store.gate.check(),
         Err(StoreError::Fault(Fault::Fenced))
     ));
+    let (coin_rows, synced_after_fail): (i64, i64) = fail_store
+        .writer
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT (SELECT count(*) FROM coins), (SELECT coins_synced FROM meta WHERE id = 1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((coin_rows, synced_after_fail), (2, 0));
     drop(blocker);
     drop(fail_store);
     assert!(matches!(

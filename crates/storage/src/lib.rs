@@ -384,7 +384,11 @@ impl Store {
             }
             require(written == expected && cache.len() == 0)?;
 
+            // Checkpoint all bulk coin pages out of WAL before flipping coins_synced = 1 so
+            // any checkpoint failure fails closed with coins_synced = 0.
             started = true;
+            self.truncate_wal_strict(&db)?;
+
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let post = schema::meta(&tx)?;
             require(
@@ -396,7 +400,9 @@ impl Store {
             )?;
             require(tx.execute("UPDATE meta SET coins_synced = 1 WHERE id = 1", [])? == 1)?;
             tx.commit().map_err(|_| StoreError::Uncertain)?;
-            self.truncate_wal_strict(&db)?;
+            // coins_synced = 1 is now durably committed (single meta page); best-effort truncate.
+            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.gate.set_wal_pressure(false);
             Ok(())
         });
         match result {
