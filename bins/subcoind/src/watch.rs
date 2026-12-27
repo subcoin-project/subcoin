@@ -12,6 +12,9 @@ pub(super) const DEADLINE: Duration = Duration::from_secs(5);
 // extend this hang budget during recovery; a genuine hang still exits 75.
 pub(super) const BOOT_DEADLINE: Duration = Duration::from_secs(120);
 
+/// Generous hang budget for a buffered `checkpoint_coins()` flush.
+pub(super) const CHECKPOINT_DEADLINE: Duration = Duration::from_secs(120);
+
 fn monitor(rx: Receiver<Option<Instant>>, first: Instant) {
     let mut until = Some(first);
     loop {
@@ -124,10 +127,19 @@ impl Guarded {
         start: Instant,
         job: impl FnOnce(&mut Replay) -> Result<T>,
     ) -> Result<T> {
+        self.call_with_deadline(start, DEADLINE, job)
+    }
+
+    pub(super) fn call_with_deadline<T>(
+        &mut self,
+        start: Instant,
+        deadline: Duration,
+        job: impl FnOnce(&mut Replay) -> Result<T>,
+    ) -> Result<T> {
         if self.until.is_some() {
             return Err("native owner stopping".into());
         }
-        self.update(Some(start + DEADLINE));
+        self.update(Some(start + deadline));
         let result = job(self.chain.as_mut().ok_or("closed owner")?)?;
         self.update(None);
         Ok(result)

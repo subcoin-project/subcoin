@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod discovery;
 mod history;
 mod local;
 mod nonces;
@@ -100,7 +101,7 @@ fn encode(req: RpcRead, result: ReadResult) -> Result<Vec<u8>> {
 }
 
 fn run() -> Result<()> {
-    let cfg = match config::parse_cli(std::env::args().skip(1))? {
+    let mut cfg = match config::parse_cli(std::env::args().skip(1))? {
         config::CliAction::Help => {
             print!("{}", config::USAGE);
             return Ok(());
@@ -115,6 +116,9 @@ fn run() -> Result<()> {
         subcoin_p2p::session::Network::Mainnet => subcoin_node::Network::Mainnet,
         subcoin_p2p::session::Network::Regtest => subcoin_node::Network::Regtest,
     };
+    if cfg.dns_seeds && cfg.peers.is_empty() {
+        cfg.peers = discovery::resolve_mainnet_seeds(8)?;
+    }
     let use_chain = |chain: &mut watch::Guarded| -> Result<()> {
         chain.call(Instant::now(), |chain| {
             let (tip, generation) = chain.position()?;
@@ -123,6 +127,13 @@ fn run() -> Result<()> {
         })?;
         if !cfg.peers.is_empty() {
             service::sync(chain, &cfg)?
+        }
+        if cfg.ibd_cache {
+            chain.call_with_deadline(
+                Instant::now(),
+                watch::CHECKPOINT_DEADLINE,
+                Replay::flush_coins,
+            )?;
         }
         if cfg.prune {
             while chain.call(Instant::now(), Replay::prune)?.is_some() {}
@@ -145,9 +156,23 @@ fn run() -> Result<()> {
                 Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {
                     history::open(&cfg.datadir, addr, now()?, cfg.network, Some(heartbeat))
                 }
-                _ => Replay::open_network_with_progress(&cfg.datadir, btc_network, now()?, || {
-                    heartbeat.beat()
-                }),
+                _ => {
+                    if cfg.ibd_cache {
+                        Replay::open_buffered_network_with_progress(
+                            &cfg.datadir,
+                            btc_network,
+                            now()?,
+                            || heartbeat.beat(),
+                        )
+                    } else {
+                        Replay::open_network_with_progress(
+                            &cfg.datadir,
+                            btc_network,
+                            now()?,
+                            || heartbeat.beat(),
+                        )
+                    }
+                }
             },
             use_chain,
         ),
@@ -156,7 +181,18 @@ fn run() -> Result<()> {
                 Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {
                     history::open(&cfg.datadir, addr, now()?, cfg.network, None)
                 }
-                _ => Replay::open_network(&cfg.datadir, btc_network, now()?),
+                _ => {
+                    if cfg.ibd_cache {
+                        Replay::open_buffered_network_with_progress(
+                            &cfg.datadir,
+                            btc_network,
+                            now()?,
+                            || {},
+                        )
+                    } else {
+                        Replay::open_network(&cfg.datadir, btc_network, now()?)
+                    }
+                }
             },
             use_chain,
         ),

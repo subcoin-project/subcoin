@@ -22,6 +22,8 @@ Options:
   --serve-peer <ADDR>         Loopback peer for serving retained blocks (requires --rpc-bind)
   --rpc-bind <ADDR>           Loopback NDJSON LOCAL-RPC bind address (port 0 allowed)
   --prune-retain <288>        Enable pruning with 288-block retention floor
+  --no-dns-seeds              Disable mainnet DNS seed discovery (mainnet only)
+  --ibd-cache                 Buffered IBD: checkpoint dirty UTXOs periodically
   --config <FILE>             Read key=value configuration file (must be used alone)
   -h, --help                  Print this help text and exit
   -V, --version               Print version and exit
@@ -38,6 +40,8 @@ pub(crate) struct Config {
     pub history: Option<SocketAddr>,
     pub rpc: Option<SocketAddr>,
     pub prune: bool,
+    pub dns_seeds: bool,
+    pub ibd_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +103,8 @@ pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Config, String
         }
     }
     let (mut datadir, mut chain, mut history, mut rpc, mut prune) = (None, None, None, None, None);
+    let mut no_dns_seeds = false;
+    let mut ibd_cache = false;
     let mut peers = Vec::new();
     let mut serve_peer = None;
     while let Some(raw_flag) = args.next() {
@@ -141,18 +147,27 @@ pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Config, String
             }
             "--rpc-bind" => set_once(&mut rpc, &flag, parse_addr_raw(&flag, &val()?)?)?,
             "--prune-retain" => set_once(&mut prune, &flag, parse_prune_cli(&val()?)?)?,
+            "--no-dns-seeds" => no_dns_seeds = true,
+            "--ibd-cache" => ibd_cache = true,
             _ => return Err(format!("unknown argument: {flag}")),
         }
     }
-    finish(
-        datadir.ok_or("missing required --datadir")?,
-        chain.unwrap_or(Network::Regtest),
+    let network = chain.unwrap_or(Network::Regtest);
+    if no_dns_seeds && network == Network::Regtest {
+        return Err("--no-dns-seeds is only supported on mainnet".into());
+    }
+    let dns_seeds = network == Network::Mainnet && peers.is_empty() && !no_dns_seeds;
+    finish(Config {
+        datadir: datadir.ok_or("missing required --datadir")?,
+        network,
         peers,
         serve_peer,
         history,
         rpc,
-        prune.unwrap_or(false),
-    )
+        prune: prune.unwrap_or(false),
+        dns_seeds,
+        ibd_cache,
+    })
 }
 
 const REQUIRED_FIXED: [(&str, &str); 5] = [
@@ -204,67 +219,61 @@ fn profile(text: &str) -> Result<Config, String> {
     if !map.is_empty() {
         return Err("extra config lines".into());
     }
-    finish(
-        dir,
+    finish(Config {
+        datadir: dir,
         network,
-        peer.into_iter().collect(),
-        None,
+        peers: peer.into_iter().collect(),
+        serve_peer: None,
         history,
         rpc,
         prune,
-    )
+        dns_seeds: false,
+        ibd_cache: false,
+    })
 }
 
-fn finish(
-    datadir: PathBuf,
-    network: Network,
-    peers: Vec<SocketAddr>,
-    serve_peer: Option<SocketAddr>,
-    history: Option<SocketAddr>,
-    rpc: Option<SocketAddr>,
-    prune: bool,
-) -> Result<Config, String> {
-    if serve_peer.is_some() && network == Network::Mainnet {
+fn finish(cfg: Config) -> Result<Config, String> {
+    if cfg.ibd_cache && cfg.history.is_some() {
+        return Err("--ibd-cache cannot be combined with --history-peer".into());
+    }
+    if cfg.serve_peer.is_some() && cfg.network == Network::Mainnet {
         return Err("--serve-peer is only supported on regtest".into());
     }
-    for addr in &peers {
-        validate_connect_addr(network, *addr)?;
+    for addr in &cfg.peers {
+        validate_connect_addr(cfg.network, *addr)?;
     }
-    if let Some(addr) = serve_peer {
+    if let Some(addr) = cfg.serve_peer {
         validate_strict_addr("serve peer", addr, false)?;
     }
-    if let Some(addr) = history {
+    if let Some(addr) = cfg.history {
         validate_strict_addr("history peer", addr, false)?;
     }
-    if let Some(addr) = rpc {
+    if let Some(addr) = cfg.rpc {
         validate_strict_addr("rpc bind", addr, true)?;
     }
-    if peers.len() + usize::from(history.is_some()) + usize::from(serve_peer.is_some()) > 8 {
+    if cfg.peers.len() + usize::from(cfg.history.is_some()) + usize::from(cfg.serve_peer.is_some())
+        > 8
+    {
         return Err("at most eight private peer sessions".into());
     }
-    if let Some(addr) = serve_peer
-        && (rpc.is_none() || rpc == Some(addr) || history == Some(addr) || peers.contains(&addr))
+    if let Some(addr) = cfg.serve_peer
+        && (cfg.rpc.is_none()
+            || cfg.rpc == Some(addr)
+            || cfg.history == Some(addr)
+            || cfg.peers.contains(&addr))
     {
         return Err("serving requires RPC and a distinct private peer".into());
     }
-    if prune && history.is_none() {
+    if cfg.prune && cfg.history.is_none() {
         return Err("pruning requires --history-peer for restart recovery".into());
     }
-    if rpc.is_some_and(|addr| peers.contains(&addr)) {
+    if cfg.rpc.is_some_and(|addr| cfg.peers.contains(&addr)) {
         return Err("peer and rpc addresses must differ".to_owned());
     }
-    if rpc.is_some() && rpc == history {
+    if cfg.rpc.is_some() && cfg.rpc == cfg.history {
         return Err("history peer and rpc addresses must differ".to_owned());
     }
-    Ok(Config {
-        datadir,
-        network,
-        peers,
-        serve_peer,
-        history,
-        rpc,
-        prune,
-    })
+    Ok(cfg)
 }
 
 fn set_once<T>(slot: &mut Option<T>, label: &str, value: T) -> Result<(), String> {
@@ -455,6 +464,8 @@ mod tests {
                     serve_peer: None,
                     history: None,
                     prune: false,
+                    dns_seeds: false,
+                    ibd_cache: false,
                     peers: peer.into_iter().map(|s| s.parse().unwrap()).collect(),
                     rpc: rpc.map(|s| s.parse().unwrap())
                 })
@@ -614,6 +625,65 @@ peer=off
         }
         assert!(run(&["--config", "/tmp/profile", "--prune-retain", "288"]).is_err());
         assert!(run(&["--datadir", "/tmp/sc", "--prune-retain", "288"]).is_err());
+    }
+
+    #[test]
+    fn mainnet_dns_seeds_default_and_overrides() {
+        assert!(
+            run(&["--chain", "mainnet", "--datadir", "/tmp/sc"])
+                .unwrap()
+                .dns_seeds
+        );
+        assert!(
+            !run(&[
+                "--chain",
+                "mainnet",
+                "--datadir",
+                "/tmp/sc",
+                "--connect",
+                "1.2.3.4:8333",
+            ])
+            .unwrap()
+            .dns_seeds
+        );
+        assert!(
+            !run(&[
+                "--chain",
+                "mainnet",
+                "--datadir",
+                "/tmp/sc",
+                "--no-dns-seeds",
+            ])
+            .unwrap()
+            .dns_seeds
+        );
+        assert!(!run(&["--datadir", "/tmp/sc"]).unwrap().dns_seeds);
+        assert!(run(&["--datadir", "/tmp/sc", "--no-dns-seeds"]).is_err());
+    }
+
+    #[test]
+    fn ibd_cache_flag_rejects_history_peer() {
+        assert!(
+            run(&["--chain", "mainnet", "--datadir", "/tmp/sc", "--ibd-cache"])
+                .unwrap()
+                .ibd_cache
+        );
+        assert!(
+            run(&["--datadir", "/tmp/sc", "--ibd-cache"])
+                .unwrap()
+                .ibd_cache
+        );
+        assert!(!run(&["--datadir", "/tmp/sc"]).unwrap().ibd_cache);
+        assert!(
+            run(&[
+                "--datadir",
+                "/tmp/sc",
+                "--ibd-cache",
+                "--history-peer",
+                "127.0.0.1:19444",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

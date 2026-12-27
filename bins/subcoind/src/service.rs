@@ -3,7 +3,7 @@ mod inbound;
 use super::{
     config::Config,
     local, now, peer,
-    watch::{DEADLINE, Guarded},
+    watch::{CHECKPOINT_DEADLINE, DEADLINE, Guarded},
 };
 use std::{
     io::ErrorKind,
@@ -21,6 +21,7 @@ use subcoin_node::{
     direct::{Admission, Replay},
 };
 
+const CHECKPOINT_EVERY: usize = 2_000;
 const RPC_WORKERS: usize = 2;
 const REFRESH: Duration = Duration::from_secs(2);
 const MAINNET_VALIDATION_DEADLINE: Duration = Duration::from_secs(30);
@@ -77,6 +78,7 @@ impl Owner<'_> {
         generation: Option<u64>,
         f: impl FnOnce(&mut Replay) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let deadline = DEADLINE;
         let execute = move |chain: &mut Replay| {
             if let Some(expected) = generation
                 && chain.position()?.1 != expected
@@ -86,7 +88,9 @@ impl Owner<'_> {
             f(chain)
         };
         let queue = match self {
-            Self::Startup(chain) => return chain.call(Instant::now(), execute),
+            Self::Startup(chain) => {
+                return chain.call_with_deadline(Instant::now(), deadline, execute);
+            }
             Self::Running(queue) => queue,
         };
         let (tx, rx) = mpsc::sync_channel(1);
@@ -95,11 +99,11 @@ impl Owner<'_> {
             .try_send((
                 start,
                 Box::new(move |chain| {
-                    if start.elapsed() >= DEADLINE {
+                    if start.elapsed() >= deadline {
                         return Err("driver dispatch timeout".into());
                     }
                     let value = execute(chain)?;
-                    if start.elapsed() >= DEADLINE {
+                    if start.elapsed() >= deadline {
                         return Err("driver reply expired".into());
                     }
                     chain.position()?;
@@ -107,7 +111,7 @@ impl Owner<'_> {
                 }),
             ))
             .map_err(|_| "driver unavailable")?;
-        rx.recv_timeout(DEADLINE)
+        rx.recv_timeout(deadline)
             .map_err(|e| format!("driver reply: {e}").into())
     }
 }
@@ -145,8 +149,9 @@ fn classify_startup_sync(
 }
 
 pub(super) fn sync(chain: &mut Guarded, cfg: &Config) -> Result<()> {
+    let mut since_checkpoint = 0usize;
     classify_startup_sync(
-        round(&mut Owner::Startup(chain), cfg, None),
+        round(&mut Owner::Startup(chain), cfg, None, &mut since_checkpoint),
         cfg.rpc.is_some(),
     )
 }
@@ -155,6 +160,7 @@ fn round(
     owner: &mut Owner<'_>,
     cfg: &Config,
     live: Option<&Live<'_>>,
+    since_checkpoint: &mut usize,
 ) -> std::result::Result<(), Failure> {
     let mut available = false;
     let mut last = String::from("no configured peers");
@@ -162,7 +168,7 @@ fn round(
         if live.is_some_and(|worker| worker.stop.load(Ordering::Acquire)) {
             break;
         }
-        match session(owner, addr, cfg, live) {
+        match session(owner, addr, cfg, live, since_checkpoint) {
             Ok(()) => available = true,
             Err(Failure::Peer(e)) => last = e,
             Err(error) => return Err(error),
@@ -263,6 +269,7 @@ fn session(
     addr: SocketAddr,
     cfg: &Config,
     live: Option<&Live<'_>>,
+    since_checkpoint: &mut usize,
 ) -> std::result::Result<(), Failure> {
     let (tip, mut generation, locator) = owner.call(None, |chain| {
         let (tip, generation) = chain.position()?;
@@ -350,6 +357,19 @@ fn session(
                             validation_deadline(cfg.network),
                         )?;
                         generation = next;
+                        if active && cfg.ibd_cache && live.is_none() {
+                            *since_checkpoint += 1;
+                            if *since_checkpoint >= CHECKPOINT_EVERY {
+                                if let Owner::Startup(chain) = &mut *owner {
+                                    chain.call_with_deadline(
+                                        Instant::now(),
+                                        CHECKPOINT_DEADLINE,
+                                        Replay::checkpoint_coins,
+                                    )?;
+                                }
+                                *since_checkpoint = 0;
+                            }
+                        }
 
                         if active
                             && cfg.prune
@@ -435,12 +455,18 @@ fn refresh(
         deadline: validation_deadline(cfg.network),
         crypto: subcoin_crypto::ScriptVerifier::new(),
     };
+    let mut since_checkpoint = 0usize;
     loop {
         thread::park_timeout(REFRESH);
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        match round(&mut Owner::Running(queue), cfg, Some(&live)) {
+        match round(
+            &mut Owner::Running(queue),
+            cfg,
+            Some(&live),
+            &mut since_checkpoint,
+        ) {
             Ok(()) | Err(Failure::Peer(_)) => {}
             Err(Failure::Host(e)) => return Err(e.into()),
         }

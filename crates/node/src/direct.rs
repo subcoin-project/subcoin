@@ -232,6 +232,30 @@ impl Replay {
         }
     }
 
+    /// Buffered IBD: reopen via `reopen_native_buffered` (fails closed unless
+    /// `meta.coins_synced == 1`) or create with `create_native_buffered`.
+    pub fn open_buffered_network_with_progress(
+        dir: &Path,
+        network: btc::flags::Network,
+        now: u64,
+        mut on_block: impl FnMut(),
+    ) -> Result<Self> {
+        let genesis = sc::lineage::Lineage::genesis_bytes(network);
+        if dir.try_exists().map_err(|e| e.to_string())? {
+            Self::reopen(
+                dir,
+                network,
+                genesis,
+                now,
+                None,
+                ReopenMode::Buffered,
+                &mut on_block,
+            )
+        } else {
+            Self::create_inner(dir, network, genesis, true)
+        }
+    }
+
     pub fn mainnet(dir: &Path, now: u64) -> Result<Self> {
         Self::open_network(dir, btc::flags::Network::Mainnet, now)
     }
@@ -526,7 +550,7 @@ impl Replay {
             .map_err(|e| self.fence(format!("checkpoint: {e}")))
     }
 
-    pub(crate) fn flush_coins(&mut self) -> Result<()> {
+    pub fn flush_coins(&mut self) -> Result<()> {
         if self.fenced {
             return Err(NodeError::Fenced("host: fenced".into()));
         }
