@@ -3,8 +3,8 @@
 Pure Bitcoin v1 peer protocol state machine and wire framing library (no sockets, no threads, no I/O).
 
 ## Scope
-- **Owns:** bounded Bitcoin v1 wire framing and SHA256d checksums (`wire`, `message`, `packets`), outbound peer handshakes and sync state (`session`, `sync`, `options`, `inbound`), serving budgets (`budget`, `serving`, `retained`), and request reservation windows (`reservation`).
-- **Out of scope:** TCP sockets, DNS seed discovery, inbound listeners, peer ban-scoring, mempool/tx relay, consensus validation, and storage persistence (peers suggest work only).
+- **Owns:** bounded Bitcoin v1 wire framing and SHA256d checksums (`wire`, `message`, `packets`), outbound peer handshakes and sync state (`session`, `sync`, `options`, `inbound`), serving budgets (`budget`, `serving`, `retained`), request reservation windows (`reservation`), and pure `addr` / BIP 155 `addrv2` codecs (`addr.rs`).
+- **Out of scope:** TCP sockets, DNS seed discovery, `PeerPool`, inbound listeners, peer ban-scoring, mempool/tx relay, consensus validation, and storage persistence (peers suggest work only).
 
 ## Usage
 The transport shell ([bins/subcoind](../../bins/subcoind/README.md)) owns TCP sockets and monotonic deadlines, feeding raw bytes and `subcoin_consensus::Crypto` into the pure protocol codecs and state machines:

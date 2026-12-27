@@ -13,7 +13,9 @@ use subcoin_node::direct::{Query, Replay, Value};
 use subcoin_p2p::inbound::{CompleteFrame, FeedEvent, InboundError, InboundFramer};
 use subcoin_p2p::message::{self, NetAddr};
 use subcoin_p2p::packets;
-use subcoin_p2p::session::{HANDSHAKE_TIMEOUT_SECS, InboundMessage, NODE_NONE, Network, Phase};
+use subcoin_p2p::session::{
+    FatalError, HANDSHAKE_TIMEOUT_SECS, InboundMessage, NODE_NONE, Network, Phase,
+};
 use subcoin_p2p::sync::{
     BLOCK_TIMEOUT_SECS, BlockHash, BlockReceipt, DisconnectReason, HEADERS_TIMEOUT_SECS,
     HeaderAdmission, HeaderLocator, InvReceipt, MSG_BLOCK, MSG_WITNESS_BLOCK, OrderedBody,
@@ -21,6 +23,39 @@ use subcoin_p2p::sync::{
     ValidatedHeader,
 };
 use subcoin_p2p::wire;
+
+pub(crate) const MAX_ADDR_MSGS_PER_SESSION: usize = 16;
+pub(crate) const MAX_LEARNED_PER_SESSION: usize = 1_000;
+
+#[derive(Debug, Clone)]
+pub(crate) enum PeerError {
+    Transport(String),
+    Refused(String),
+    Misbehavior(String),
+}
+
+impl std::fmt::Display for PeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) | Self::Refused(e) | Self::Misbehavior(e) => f.write_str(e),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConnectOpts {
+    pub(super) slot: usize,
+    pub(super) ibd: bool,
+    pub(super) learn_addrs: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TipEvent {
+    Stop,
+    PollTimeout,
+    Inv,
+    Headers,
+}
 
 const READ_CHUNK_LEN: usize = 8192;
 const TICK_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -47,6 +82,8 @@ const CMD_BLOCK: [u8; 12] = cmd(b"block");
 const CMD_NOTFOUND: [u8; 12] = cmd(b"notfound");
 const CMD_INV: [u8; 12] = cmd(b"inv");
 const CMD_SENDHEADERS: [u8; 12] = cmd(b"sendheaders");
+const CMD_ADDR: [u8; 12] = cmd(b"addr");
+const CMD_GETADDR: [u8; 12] = cmd(b"getaddr");
 const CMD_SENDADDRV2: [u8; 12] = cmd(b"sendaddrv2");
 const CMD_ADDRV2: [u8; 12] = cmd(b"addrv2");
 const CMD_SENDCMPCT: [u8; 12] = cmd(b"sendcmpct");
@@ -74,6 +111,11 @@ pub(crate) struct Peer {
     crypto: ScriptVerifier,
     started: Instant,
     headers_timeout: Duration,
+    ibd: bool,
+    learn_addrs: bool,
+    learned_addrs: Vec<subcoin_p2p::addr::AddrEntry>,
+    addr_msgs_seen: usize,
+    addr_entries_total: usize,
 }
 
 impl Peer {
@@ -84,7 +126,31 @@ impl Peer {
         locator: HeaderLocator,
         network: Network,
     ) -> Result<Self, String> {
-        Self::connect_slot(addr, height, now, locator, network, 0)
+        Self::connect_with_options(addr, height, now, locator, network, true, false)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn connect_with_options(
+        addr: SocketAddr,
+        height: u32,
+        now: u64,
+        locator: HeaderLocator,
+        network: Network,
+        ibd: bool,
+        learn_addrs: bool,
+    ) -> Result<Self, PeerError> {
+        Self::connect_slot(
+            addr,
+            height,
+            now,
+            locator,
+            network,
+            ConnectOpts {
+                slot: 0,
+                ibd,
+                learn_addrs,
+            },
+        )
     }
 
     fn connect_slot(
@@ -93,41 +159,52 @@ impl Peer {
         now: u64,
         locator: HeaderLocator,
         network: Network,
-        slot: usize,
-    ) -> Result<Self, String> {
+        opts: ConnectOpts,
+    ) -> Result<Self, PeerError> {
+        let ConnectOpts {
+            slot,
+            ibd,
+            learn_addrs,
+        } = opts;
+        let t = |e: String| PeerError::Transport(e);
         if addr.port() == 0 {
-            return Err("nonzero port required".into());
+            return Err(t("nonzero port required".into()));
         }
         if network == Network::Regtest && !addr.ip().is_loopback() {
-            return Err("loopback peer required on regtest".into());
+            return Err(t("loopback peer required on regtest".into()));
         }
         let start_height =
-            i32::try_from(height).map_err(|_| "start height overflow".to_string())?;
-        let wall_time = i64::try_from(now).map_err(|_| "timestamp overflow".to_string())?;
+            i32::try_from(height).map_err(|_| t("start height overflow".to_string()))?;
+        let wall_time = i64::try_from(now).map_err(|_| t("timestamp overflow".to_string()))?;
         let hs_timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
         let started = Instant::now();
         let deadline = started
             .checked_add(hs_timeout)
-            .ok_or_else(|| "clock overflow".to_string())?;
-        let nonce = crate::nonces::issue()?;
-        let stream =
-            TcpStream::connect_timeout(&addr, hs_timeout).map_err(|e| format!("connect: {e}"))?;
+            .ok_or_else(|| t("clock overflow".to_string()))?;
+        let nonce = crate::nonces::issue().map_err(t)?;
+        let stream = TcpStream::connect_timeout(&addr, hs_timeout)
+            .map_err(|e| t(format!("connect: {e}")))?;
         let _ = stream.set_nodelay(true);
         let id = PeerId(slot as u64 + 1);
         let mut config = SchedulerConfig::new(network);
         config.online = true;
+        config.ibd = ibd;
+        config.sendheaders_permitted = !ibd;
         config.max_target_window = subcoin_p2p::sync::MAX_BLOCKS_IN_TRANSIT_PER_PEER as usize;
         let mut scheduler =
-            SyncScheduler::new(config).map_err(|e| format!("scheduler config: {e:?}"))?;
+            SyncScheduler::new(config).map_err(|e| t(format!("scheduler config: {e:?}")))?;
         scheduler
             .add_peer(id)
-            .map_err(|e| format!("add peer: {e:?}"))?;
+            .map_err(|e| t(format!("add peer: {e:?}")))?;
+        if !ibd {
+            scheduler.set_recent_header_tip(Some(height));
+        }
         let connect_action = scheduler
             .connect_peer(id, 0, wall_time, nonce.value())
-            .map_err(|e| format!("session connect: {e:?}"))?;
+            .map_err(|e| t(format!("session connect: {e:?}")))?;
         let session_id = match &connect_action {
             OutboundAction::SendVersion { session_id, .. } => *session_id,
-            other => return Err(format!("unexpected connect action: {other:?}")),
+            other => return Err(t(format!("unexpected connect action: {other:?}"))),
         };
 
         let mut peer = Self {
@@ -148,19 +225,24 @@ impl Peer {
             crypto: ScriptVerifier::new(),
             started,
             headers_timeout: Duration::from_secs(HEADERS_TIMEOUT_SECS),
+            ibd,
+            learn_addrs,
+            learned_addrs: Vec::new(),
+            addr_msgs_seen: 0,
+            addr_entries_total: 0,
         };
-        peer.execute_action(connect_action, deadline)?;
+        peer.execute_action_err(connect_action, deadline)?;
         while peer.scheduler.peer_phase(id) != Some(Phase::Ready) {
-            let frame = peer.read_frame(deadline)?;
+            let frame = peer.read_frame_err(deadline)?;
             let elapsed = peer.elapsed_secs();
             let action = match frame.command {
                 CMD_VERSION => {
                     if peer.scheduler.peer_phase(id) == Some(Phase::WaitVer)
                         && let Ok(version) = message::decode_version(&frame.payload)
                         && let Some(remote) = version.peer.nonce
-                        && crate::nonces::is_local(remote)?
+                        && crate::nonces::is_local(remote).map_err(t)?
                     {
-                        return Err(peer.fail("self connection"));
+                        return Err(PeerError::Refused(peer.fail("self connection")));
                     }
                     peer.scheduler
                         .on_version_payload(id, session_id, elapsed, &frame.payload)
@@ -180,10 +262,389 @@ impl Peer {
                 ),
             };
             if let Some(action) = action {
-                peer.execute_action(action, deadline)?;
+                peer.execute_action_err(action, deadline)?;
             }
         }
+        if learn_addrs {
+            peer.send_frame(CMD_GETADDR, &subcoin_p2p::addr::encode_getaddr(), deadline)
+                .map_err(PeerError::Transport)?;
+        }
         Ok(peer)
+    }
+
+    pub(crate) fn take_learned_addrs(&mut self) -> Vec<subcoin_p2p::addr::AddrEntry> {
+        std::mem::take(&mut self.learned_addrs)
+    }
+
+    pub(crate) fn start_sweep(
+        &mut self,
+        locator: HeaderLocator,
+        _current: BlockHash,
+        validate: impl FnOnce(&[[u8; 80]]) -> Result<Vec<(BlockHash, u32)>, String>,
+    ) -> Result<Vec<Target>, PeerError> {
+        let deadline = self
+            .request_deadline(self.headers_timeout)
+            .map_err(PeerError::Transport)?;
+        self.locator = locator;
+        if !self.initial {
+            self.drive_tick_err(deadline)?;
+            let action = self
+                .scheduler
+                .request_headers(self.locator.clone(), [0; 32], self.elapsed_secs())
+                .ok_or_else(|| {
+                    PeerError::Transport(self.fail("scheduler declined headers request"))
+                })?;
+            self.execute_action_err(action, deadline)?;
+        }
+        let frame = self.next_ready_frame_err(deadline, false)?;
+        let mut validated = Ok(Vec::new());
+        let ibd = self.ibd;
+        let action = self.scheduler.on_headers_payload(
+            self.id,
+            self.session_id,
+            self.elapsed_secs(),
+            &frame.payload,
+            |raw| {
+                if let Some(first) = raw.first()
+                    && !self
+                        .locator
+                        .hashes()
+                        .iter()
+                        .any(|hash| hash[..] == first[4..36])
+                {
+                    validated = Err("headers did not extend requested ancestry".into());
+                    return HeaderAdmission::Invalid;
+                }
+                validated = validate(raw).and_then(|targets| {
+                    if raw.len() != targets.len() {
+                        return Err("header admission length mismatch".into());
+                    }
+                    Ok(raw
+                        .iter()
+                        .copied()
+                        .zip(targets)
+                        .map(|(h, (hash, height))| (h, hash, height))
+                        .collect())
+                });
+                if validated.is_ok() && !ibd && raw.len() < subcoin_p2p::sync::MAX_HEADERS_RESULTS {
+                    HeaderAdmission::Connected {
+                        locator: self.locator.clone(),
+                        above_min_work: true,
+                    }
+                } else if validated.is_ok() {
+                    HeaderAdmission::Deferred
+                } else {
+                    HeaderAdmission::Invalid
+                }
+            },
+        );
+        let batch = validated.map_err(|e| PeerError::Misbehavior(self.fail(e)))?;
+        if let Some(action) = action {
+            self.execute_action_err(action, deadline)?;
+        }
+        self.initial = false;
+        if batch.len() == subcoin_p2p::sync::MAX_HEADERS_RESULTS {
+            self.locator = continuation(&batch, &self.locator)
+                .map_err(|e| PeerError::Misbehavior(self.fail(e)))?;
+        }
+        if let Some(&(_, _, height)) = batch.last() {
+            self.scheduler.set_recent_header_tip(Some(height));
+        }
+        self.admitted = batch
+            .iter()
+            .map(|&(_, hash, height)| ValidatedHeader { height, hash })
+            .collect();
+        Ok(batch)
+    }
+
+    pub(crate) fn next_headers_page(
+        &mut self,
+        current: BlockHash,
+        validate: impl FnOnce(&[[u8; 80]]) -> Result<Vec<(BlockHash, u32)>, String>,
+    ) -> Result<Vec<Target>, PeerError> {
+        let deadline = self
+            .request_deadline(self.headers_timeout)
+            .map_err(PeerError::Transport)?;
+        if !self.initial {
+            self.drive_tick_err(deadline)?;
+            let action = self
+                .scheduler
+                .request_headers(self.locator.clone(), [0; 32], self.elapsed_secs())
+                .ok_or_else(|| {
+                    PeerError::Transport(self.fail("scheduler declined headers request"))
+                })?;
+            self.execute_action_err(action, deadline)?;
+        }
+        let frame = self.next_ready_frame_err(deadline, false)?;
+        let mut validated = Ok(Vec::new());
+        let action = self.scheduler.on_headers_payload(
+            self.id,
+            self.session_id,
+            self.elapsed_secs(),
+            &frame.payload,
+            |raw| {
+                if let Some(first) = raw.first()
+                    && first[4..36] != current[..]
+                {
+                    validated = Err("headers did not extend requested ancestry".into());
+                    return HeaderAdmission::Invalid;
+                }
+                validated = validate(raw).and_then(|targets| {
+                    if raw.len() != targets.len() {
+                        return Err("header admission length mismatch".into());
+                    }
+                    Ok(raw
+                        .iter()
+                        .copied()
+                        .zip(targets)
+                        .map(|(h, (hash, height))| (h, hash, height))
+                        .collect())
+                });
+                if validated.is_ok() {
+                    HeaderAdmission::Deferred
+                } else {
+                    HeaderAdmission::Invalid
+                }
+            },
+        );
+        let batch = validated.map_err(|e| PeerError::Misbehavior(self.fail(e)))?;
+        if let Some(action) = action {
+            self.execute_action_err(action, deadline)?;
+        }
+        self.initial = false;
+        if batch.len() == subcoin_p2p::sync::MAX_HEADERS_RESULTS {
+            self.locator = continuation(&batch, &self.locator)
+                .map_err(|e| PeerError::Misbehavior(self.fail(e)))?;
+        }
+        if let Some(&(_, _, height)) = batch.last() {
+            self.scheduler.set_recent_header_tip(Some(height));
+        }
+        self.admitted = batch
+            .iter()
+            .map(|&(_, hash, height)| ValidatedHeader { height, hash })
+            .collect();
+        Ok(batch)
+    }
+
+    pub(crate) fn wait_for_tip_update(
+        &mut self,
+        stop: &std::sync::atomic::AtomicBool,
+        poll_budget: Duration,
+    ) -> Result<TipEvent, PeerError> {
+        use std::sync::atomic::Ordering;
+        let end = Instant::now()
+            .checked_add(poll_budget)
+            .ok_or_else(|| PeerError::Transport("clock overflow".into()))?;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(TipEvent::Stop);
+            }
+            if Instant::now() >= end {
+                return Ok(TipEvent::PollTimeout);
+            }
+            let slice_deadline = end.min(Instant::now() + TICK_POLL_INTERVAL);
+            let Some(frame) = self.read_frame_until(slice_deadline, false)? else {
+                if Instant::now() >= end {
+                    return Ok(TipEvent::PollTimeout);
+                }
+                continue;
+            };
+            let now = self.elapsed_secs();
+            let sid = self.session_id;
+            match frame.command {
+                CMD_PING => {
+                    if let Some(a) =
+                        self.scheduler
+                            .on_ping_payload(self.id, sid, now, &frame.payload)
+                    {
+                        self.execute_action_err(a, end)?;
+                    }
+                }
+                CMD_PONG => {
+                    if let Some(a) =
+                        self.scheduler
+                            .on_pong_payload(self.id, sid, now, &frame.payload)
+                    {
+                        self.execute_action_err(a, end)?;
+                    }
+                }
+                CMD_VERSION => {
+                    if let Some(a) =
+                        self.scheduler
+                            .on_version_payload(self.id, sid, now, &frame.payload)
+                    {
+                        self.execute_action_err(a, end)?;
+                    }
+                }
+                CMD_VERACK => {
+                    if let Some(a) = self.scheduler.on_deferred_or_unknown(
+                        self.id,
+                        sid,
+                        now,
+                        InboundMessage::Verack {
+                            payload_len: frame.payload.len(),
+                        },
+                    ) {
+                        self.execute_action_err(a, end)?;
+                    }
+                }
+                CMD_ADDR | CMD_ADDRV2 if self.learn_addrs => {
+                    self.handle_addr_frame(&frame)?;
+                }
+                CMD_INV => {
+                    let items = packets::decode_inv(&frame.payload).map_err(|e| {
+                        PeerError::Misbehavior(self.fail(format!("invalid inventory: {e:?}")))
+                    })?;
+                    let has_block = items
+                        .iter()
+                        .any(|v| matches!(v.inv_type, MSG_BLOCK | MSG_WITNESS_BLOCK));
+                    if let InvReceipt::Disconnected { action } =
+                        self.scheduler.on_inv(self.id, sid, now, &items)
+                    {
+                        self.execute_action_err(action, end)?;
+                    }
+                    if has_block {
+                        return Ok(TipEvent::Inv);
+                    }
+                }
+                CMD_HEADERS => {
+                    let action = self.scheduler.on_headers_payload(
+                        self.id,
+                        sid,
+                        now,
+                        &frame.payload,
+                        |_| HeaderAdmission::Deferred,
+                    );
+                    if let Some(a) = action {
+                        self.execute_action_err(a, end)?;
+                    }
+                    return Ok(TipEvent::Headers);
+                }
+                other => {
+                    if let Some(a) = self.scheduler.on_deferred_or_unknown(
+                        self.id,
+                        sid,
+                        now,
+                        classify_non_session(other),
+                    ) {
+                        self.execute_action_err(a, end)?;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_addr_frame(&mut self, frame: &CompleteFrame<SessionId>) -> Result<(), PeerError> {
+        if self.addr_msgs_seen >= MAX_ADDR_MSGS_PER_SESSION
+            || self.addr_entries_total >= MAX_LEARNED_PER_SESSION
+        {
+            return Ok(());
+        }
+        self.addr_msgs_seen += 1;
+        let decoded = if frame.command == CMD_ADDR {
+            subcoin_p2p::addr::decode_addr(&frame.payload)
+        } else {
+            subcoin_p2p::addr::decode_addrv2(&frame.payload)
+        };
+        let entries = decoded.map_err(|e| {
+            PeerError::Misbehavior(self.fail(format!("invalid addr payload: {e:?}")))
+        })?;
+        let room = MAX_LEARNED_PER_SESSION.saturating_sub(self.addr_entries_total);
+        let take = entries.len().min(room);
+        self.learned_addrs.extend(entries.into_iter().take(take));
+        self.addr_entries_total += take;
+        Ok(())
+    }
+
+    fn execute_action_err(
+        &mut self,
+        action: OutboundAction,
+        deadline: Instant,
+    ) -> Result<(), PeerError> {
+        match action {
+            OutboundAction::Disconnect { reason, .. } => Err(classify_disconnect(
+                reason,
+                self.fail(format!("session disconnected: {reason:?}")),
+            )),
+            other => self
+                .execute_action(other, deadline)
+                .map_err(PeerError::Transport),
+        }
+    }
+
+    fn drive_tick_err(&mut self, deadline: Instant) -> Result<(), PeerError> {
+        self.drive_tick(deadline).map_err(PeerError::Transport)
+    }
+
+    fn read_frame_err(&mut self, deadline: Instant) -> Result<CompleteFrame<SessionId>, PeerError> {
+        self.read_frame_until(deadline, true)?
+            .ok_or_else(|| PeerError::Transport(self.fail("request timed out")))
+    }
+
+    fn next_ready_frame_err(
+        &mut self,
+        deadline: Instant,
+        accept_block: bool,
+    ) -> Result<CompleteFrame<SessionId>, PeerError> {
+        loop {
+            let frame = self.read_frame_err(deadline)?;
+            if self.learn_addrs && (frame.command == CMD_ADDR || frame.command == CMD_ADDRV2) {
+                self.handle_addr_frame(&frame)?;
+                continue;
+            }
+            if frame.command == CMD_HEADERS && !accept_block {
+                return Ok(frame);
+            }
+            if (frame.command == CMD_BLOCK || frame.command == CMD_NOTFOUND) && accept_block {
+                return Ok(frame);
+            }
+            // Delegate ping/pong/version/verack/inv/headers-announcements like next_ready_frame.
+            let now = self.elapsed_secs();
+            let sid = self.session_id;
+            let action = match frame.command {
+                CMD_PING => self
+                    .scheduler
+                    .on_ping_payload(self.id, sid, now, &frame.payload),
+                CMD_PONG => self
+                    .scheduler
+                    .on_pong_payload(self.id, sid, now, &frame.payload),
+                CMD_VERSION => self
+                    .scheduler
+                    .on_version_payload(self.id, sid, now, &frame.payload),
+                CMD_VERACK => self.scheduler.on_deferred_or_unknown(
+                    self.id,
+                    sid,
+                    now,
+                    InboundMessage::Verack {
+                        payload_len: frame.payload.len(),
+                    },
+                ),
+                CMD_INV => {
+                    let items = packets::decode_inv(&frame.payload).map_err(|e| {
+                        PeerError::Misbehavior(self.fail(format!("invalid inventory: {e:?}")))
+                    })?;
+                    match self.scheduler.on_inv(self.id, sid, now, &items) {
+                        InvReceipt::Disconnected { action } => Some(action),
+                        _ => None,
+                    }
+                }
+                CMD_HEADERS => {
+                    self.scheduler
+                        .on_headers_payload(self.id, sid, now, &frame.payload, |_| {
+                            HeaderAdmission::Deferred
+                        })
+                }
+                other => self.scheduler.on_deferred_or_unknown(
+                    self.id,
+                    sid,
+                    now,
+                    classify_non_session(other),
+                ),
+            };
+            if let Some(a) = action {
+                self.execute_action_err(a, deadline)?;
+            }
+        }
     }
 
     /// The validator must return one local (hash, height) per header, in wire order.
@@ -266,7 +727,8 @@ impl Peer {
         self.ensure_ready()?;
         self.admitted.drain(..=index);
         let (body, payload) = self
-            .fetch_batch(&[target])?
+            .fetch_batch(&[target])
+            .map_err(|e| e.to_string())?
             .pop()
             .ok_or("missing ordered body")?;
         self.active_body = Some(body);
@@ -277,7 +739,7 @@ impl Peer {
     /// bounded history staging. Publication can follow the handoff.
     pub fn finish_block(&mut self) -> Result<(), String> {
         let body = self.active_body.take().ok_or("no active block to finish")?;
-        self.release_ordered_body(body)
+        self.release_ordered_body(body).map_err(|e| e.to_string())
     }
 
     fn ensure_ready(&self) -> Result<(), String> {
@@ -311,6 +773,13 @@ impl Peer {
                 self.send_frame(CMD_VERSION, &payload, deadline)
             }
             OutboundAction::SendVerack { .. } => {
+                if self.learn_addrs {
+                    self.send_frame(
+                        CMD_SENDADDRV2,
+                        &subcoin_p2p::addr::encode_sendaddrv2(),
+                        deadline,
+                    )?;
+                }
                 self.send_frame(CMD_VERACK, &message::encode_verack(), deadline)
             }
             OutboundAction::SendSendHeaders { .. } => {
@@ -372,6 +841,10 @@ impl Peer {
     ) -> Result<CompleteFrame<SessionId>, String> {
         loop {
             let frame = self.read_frame(deadline)?;
+            if self.learn_addrs && (frame.command == CMD_ADDR || frame.command == CMD_ADDRV2) {
+                self.handle_addr_frame(&frame).map_err(|e| e.to_string())?;
+                continue;
+            }
             let now = self.elapsed_secs();
             let sid = self.session_id;
             let action = match frame.command {
@@ -423,21 +896,40 @@ impl Peer {
     }
 
     fn read_frame(&mut self, deadline: Instant) -> Result<CompleteFrame<SessionId>, String> {
+        self.read_frame_until(deadline, true)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| self.fail("request timed out"))
+    }
+
+    fn read_frame_until(
+        &mut self,
+        deadline: Instant,
+        fatal_on_timeout: bool,
+    ) -> Result<Option<CompleteFrame<SessionId>>, PeerError> {
         let mut buf = [0; READ_CHUNK_LEN];
         loop {
-            self.drive_tick(deadline)?;
-            let rem = remaining(deadline).map_err(|e| self.fail(e))?;
+            if !fatal_on_timeout && Instant::now() >= deadline {
+                return Ok(None);
+            }
+            self.drive_tick_err(deadline)?;
+            let rem = match remaining(deadline) {
+                Ok(r) => r,
+                Err(_) if !fatal_on_timeout => return Ok(None),
+                Err(e) => return Err(PeerError::Transport(self.fail(e))),
+            };
             self.stream
                 .set_read_timeout(Some(rem.min(TICK_POLL_INTERVAL)))
-                .map_err(|e| self.fail(format!("read timeout: {e}")))?;
+                .map_err(|e| PeerError::Transport(self.fail(format!("read timeout: {e}"))))?;
             // Stop at the next framing boundary, including the block prefix before allocation.
             let outside = self.scheduler.effective_reserved_bytes() as usize;
             let take = self.framer.read_allowance(outside, buf.len());
             if take == 0 {
-                return Err(self.fail("inbound read allowance exhausted"));
+                return Err(PeerError::Transport(
+                    self.fail("inbound read allowance exhausted"),
+                ));
             }
             let n = match self.stream.read(&mut buf[..take]) {
-                Ok(0) => return Err(self.fail("peer disconnected")),
+                Ok(0) => return Err(PeerError::Transport(self.fail("peer disconnected"))),
                 Ok(n) => n,
                 Err(e)
                     if matches!(
@@ -447,10 +939,8 @@ impl Peer {
                 {
                     continue;
                 }
-                Err(e) => return Err(self.fail(format!("read failed: {e}"))),
+                Err(e) => return Err(PeerError::Transport(self.fail(format!("read failed: {e}")))),
             };
-            remaining(deadline).map_err(|e| self.fail(e))?;
-            self.drive_tick(deadline)?;
             let now = self.elapsed_secs();
             let fed = self
                 .framer
@@ -469,12 +959,12 @@ impl Peer {
                     },
                     |chunk, last| self.discard_checksum.update(chunk, last),
                 )
-                .map_err(|err| self.handle_inbound_error(err, now))?;
+                .map_err(|err| self.handle_inbound_error_err(err, now))?;
             if fed.consumed != n {
-                return Err(self.fail("partial frame consumption"));
+                return Err(PeerError::Transport(self.fail("partial frame consumption")));
             }
             match fed.event {
-                FeedEvent::Frame(frame) => return Ok(frame),
+                FeedEvent::Frame(frame) => return Ok(Some(frame)),
                 FeedEvent::DiscardedBlock => {
                     if let Some(action) = self.scheduler.on_deferred_or_unknown(
                         self.id,
@@ -482,26 +972,33 @@ impl Peer {
                         now,
                         InboundMessage::Block,
                     ) {
-                        self.execute_action(action, deadline)?;
+                        self.execute_action_err(action, deadline)?;
                     }
                 }
                 FeedEvent::Backpressure(reason) => {
-                    return Err(self.fail(format!("inbound backpressure: {reason:?}")));
+                    return Err(PeerError::Transport(
+                        self.fail(format!("inbound backpressure: {reason:?}")),
+                    ));
                 }
                 FeedEvent::NeedMore => {}
             }
+            if !fatal_on_timeout && Instant::now() >= deadline {
+                return Ok(None);
+            }
+            remaining(deadline).map_err(|e| PeerError::Transport(self.fail(e)))?;
+            self.drive_tick_err(deadline)?;
         }
     }
 
-    fn handle_inbound_error(&mut self, err: InboundError, now: u64) -> String {
+    fn handle_inbound_error_err(&mut self, err: InboundError, now: u64) -> PeerError {
         match err {
             InboundError::BadChecksum => {
                 let _ = self
                     .scheduler
                     .on_bad_checksum(self.id, self.session_id, now);
-                self.fail("bad frame checksum")
+                PeerError::Misbehavior(self.fail("bad frame checksum"))
             }
-            other => self.fail(format!("inbound frame error: {other:?}")),
+            other => PeerError::Transport(self.fail(format!("inbound frame error: {other:?}"))),
         }
     }
 
@@ -585,6 +1082,23 @@ fn continuation(batch: &[Target], previous: &HeaderLocator) -> Result<HeaderLoca
     let mut hashes = page.hashes().to_vec();
     hashes.push(genesis);
     HeaderLocator::new(hashes).map_err(|e| format!("continuation: {e:?}"))
+}
+
+fn classify_disconnect(reason: DisconnectReason, msg: String) -> PeerError {
+    match reason {
+        DisconnectReason::Fatal(
+            FatalError::BadServices | FatalError::SelfNonce | FatalError::ProtoTooOld,
+        ) => PeerError::Refused(msg),
+        DisconnectReason::Fatal(
+            FatalError::BadChecksum
+            | FatalError::BadVersionFrame
+            | FatalError::BadVerack
+            | FatalError::OooVerack,
+        )
+        | DisconnectReason::InvalidHeaders
+        | DisconnectReason::OversizeHeaders => PeerError::Misbehavior(msg),
+        _ => PeerError::Transport(msg),
+    }
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, String> {
@@ -722,6 +1236,7 @@ mod tests {
 
     #[test]
     fn handshake_headers_block_ping_extensions_and_disconnect() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let crypto = ScriptVerifier::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -889,6 +1404,7 @@ mod tests {
 
     #[test]
     fn full_batch_defers_next_locator_until_after_body_release() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let crypto = ScriptVerifier::new();
         let want = packets::block_hash(&crypto, BLOCK).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1173,13 +1689,434 @@ mod tests {
 
     #[test]
     fn window_reassigns_notfound_and_delivers_only_admitted_suffix() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         window_page(4, false);
     }
 
     #[test]
     fn window_ignores_empty_short_and_divergent_peers_after_full_page() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         window_page(0, false);
         window_page(2, false);
         window_page(4, true);
+    }
+
+    fn addr_payload(entries: &[(u32, u64, [u8; 4])]) -> Vec<u8> {
+        let mut out = vec![entries.len() as u8];
+        for (time, services, ip) in entries {
+            out.extend_from_slice(&time.to_le_bytes());
+            out.extend_from_slice(&NetAddr::ipv4(*services, *ip, 8333).to_bytes());
+        }
+        out
+    }
+
+    fn learn_handshake(s: &mut TcpStream, crypto: &ScriptVerifier) {
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (c, p) = recv_frame(s, crypto);
+        assert_eq!(c, CMD_VERSION);
+        let cli = message::decode_version(&p).unwrap();
+        let lo = NetAddr::ipv4(NODE_NETWORK | NODE_WITNESS, [127, 0, 0, 1], 18444);
+        let ver = message::encode_version(
+            OutboundVersion {
+                version: PROTO_VERSION,
+                services: NODE_NETWORK | NODE_WITNESS,
+                timestamp: 1_700_000_000,
+                nonce: cli.peer.nonce.unwrap_or(0) ^ (1 << 63),
+                start_height: 10,
+                relay: false,
+            },
+            lo,
+            lo,
+            b"/Satoshi:31.0.0/",
+        )
+        .unwrap();
+        send_raw(s, CMD_VERSION, &ver, crypto);
+        send_raw(s, *b"wtxidrelay\0\0", &[], crypto);
+        send_raw(s, *b"sendaddrv2\0\0", &[], crypto);
+        // Client must send sendaddrv2 strictly before verack, then getheaders + getaddr after Ready.
+        assert_eq!(recv_frame(s, crypto).0, CMD_SENDADDRV2);
+        assert_eq!(recv_frame(s, crypto).0, CMD_VERACK);
+        send_raw(s, CMD_VERACK, &[], crypto);
+        assert_eq!(recv_frame(s, crypto).0, CMD_GETHEADERS);
+        assert_eq!(recv_frame(s, crypto).0, CMD_GETADDR);
+    }
+
+    static PEER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn learn_addrs_decodes_caps_and_rejects_malformed_addrv2() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let crypto = ScriptVerifier::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            let crypto = ScriptVerifier::new();
+            let (mut s, _) = listener.accept().unwrap();
+            learn_handshake(&mut s, &crypto);
+            send_raw(
+                &mut s,
+                CMD_ADDR,
+                &addr_payload(&[(100, 1 | 512, [8, 8, 8, 8])]),
+                &crypto,
+            );
+            let mut mixed = vec![3u8];
+            mixed.extend_from_slice(&300u32.to_le_bytes());
+            mixed.push(0xFD);
+            mixed.extend_from_slice(&513u16.to_le_bytes());
+            mixed.push(0x04);
+            mixed.push(32);
+            mixed.extend_from_slice(&[0xAB; 32]);
+            mixed.extend_from_slice(&8333u16.to_be_bytes());
+            mixed.extend_from_slice(&200u32.to_le_bytes());
+            mixed.push(0xFD);
+            mixed.extend_from_slice(&513u16.to_le_bytes());
+            mixed.push(0x01);
+            mixed.push(4);
+            mixed.extend_from_slice(&[9, 9, 9, 9]);
+            mixed.extend_from_slice(&8333u16.to_be_bytes());
+            mixed.extend_from_slice(&400u32.to_le_bytes());
+            mixed.push(0xFD);
+            mixed.extend_from_slice(&513u16.to_le_bytes());
+            mixed.push(0x02);
+            mixed.push(16);
+            let mut v6 = [0u8; 16];
+            v6[0] = 0x20;
+            v6[1] = 0x01;
+            v6[2] = 0x0d;
+            v6[3] = 0xb8;
+            v6[15] = 1;
+            mixed.extend_from_slice(&v6);
+            mixed.extend_from_slice(&8333u16.to_be_bytes());
+            send_raw(&mut s, CMD_ADDRV2, &mixed, &crypto);
+            let mut inv = vec![1u8];
+            inv.extend_from_slice(&MSG_WITNESS_BLOCK.to_le_bytes());
+            inv.extend_from_slice(&[7u8; 32]);
+            send_raw(&mut s, CMD_INV, &inv, &crypto);
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        });
+        let mut peer = Peer::connect_with_options(
+            addr,
+            0,
+            1_700_000_000,
+            locator([0; 32]),
+            Network::Regtest,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            peer.wait_for_tip_update(
+                &std::sync::atomic::AtomicBool::new(false),
+                Duration::from_secs(3)
+            )
+            .unwrap(),
+            TipEvent::Inv
+        );
+        let learned = peer.take_learned_addrs();
+        assert_eq!(learned.len(), 3, "TorV3 entry skipped, IPv4/IPv6 kept");
+        assert_eq!(learned[0].addr.ip().to_string(), "8.8.8.8");
+        assert_eq!(learned[1].addr.ip().to_string(), "9.9.9.9");
+        assert!(matches!(learned[2].addr.ip(), std::net::IpAddr::V6(_)));
+        let _ = done_tx.send(());
+        drop(peer);
+        srv.join().unwrap();
+
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let (done2_tx, done2_rx) = std::sync::mpsc::channel::<()>();
+        let t2 = thread::spawn(move || {
+            let crypto = ScriptVerifier::new();
+            let (mut s, _) = l2.accept().unwrap();
+            learn_handshake(&mut s, &crypto);
+            send_raw(&mut s, CMD_ADDRV2, &[0x01], &crypto);
+            let _ = done2_rx.recv_timeout(Duration::from_secs(3));
+        });
+        let mut peer2 = Peer::connect_with_options(
+            a2,
+            0,
+            1_700_000_000,
+            locator([0; 32]),
+            Network::Regtest,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            peer2.wait_for_tip_update(
+                &std::sync::atomic::AtomicBool::new(false),
+                Duration::from_secs(3)
+            ),
+            Err(PeerError::Misbehavior(_))
+        ));
+        let _ = done2_tx.send(());
+        drop(peer2);
+        t2.join().unwrap();
+        // 17 addr messages (2 entries each), draining mid-way: the 17th is
+        // ignored and the cumulative cap survives the drain.
+        let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a3 = l3.local_addr().unwrap();
+        let (first_tx, first_rx) = std::sync::mpsc::channel::<()>();
+        let (second_tx, second_rx) = std::sync::mpsc::channel::<()>();
+        let t3 = thread::spawn(move || {
+            let crypto = ScriptVerifier::new();
+            let (mut s, _) = l3.accept().unwrap();
+            learn_handshake(&mut s, &crypto);
+            let inv = |s: &mut TcpStream, crypto: &ScriptVerifier| {
+                let mut inv = vec![1u8];
+                inv.extend_from_slice(&MSG_WITNESS_BLOCK.to_le_bytes());
+                inv.extend_from_slice(&[7u8; 32]);
+                send_raw(s, CMD_INV, &inv, crypto);
+            };
+            for i in 0..8u8 {
+                send_raw(
+                    &mut s,
+                    CMD_ADDR,
+                    &addr_payload(&[
+                        (100 + i as u32, 1 | 512, [11, 0, i, 1]),
+                        (100 + i as u32, 1 | 512, [11, 0, i, 2]),
+                    ]),
+                    &crypto,
+                );
+            }
+            inv(&mut s, &crypto);
+            let _ = first_rx.recv_timeout(Duration::from_secs(3));
+            for i in 8..17u8 {
+                send_raw(
+                    &mut s,
+                    CMD_ADDR,
+                    &addr_payload(&[
+                        (100 + i as u32, 1 | 512, [11, 0, i, 1]),
+                        (100 + i as u32, 1 | 512, [11, 0, i, 2]),
+                    ]),
+                    &crypto,
+                );
+            }
+            inv(&mut s, &crypto);
+            let _ = second_rx.recv_timeout(Duration::from_secs(3));
+        });
+        let mut peer3 = Peer::connect_with_options(
+            a3,
+            0,
+            1_700_000_000,
+            locator([0; 32]),
+            Network::Regtest,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            peer3
+                .wait_for_tip_update(
+                    &std::sync::atomic::AtomicBool::new(false),
+                    Duration::from_secs(3)
+                )
+                .unwrap(),
+            TipEvent::Inv
+        );
+        assert_eq!(peer3.take_learned_addrs().len(), 16);
+        let _ = first_tx.send(());
+        assert_eq!(
+            peer3
+                .wait_for_tip_update(
+                    &std::sync::atomic::AtomicBool::new(false),
+                    Duration::from_secs(3)
+                )
+                .unwrap(),
+            TipEvent::Inv
+        );
+        let rest = peer3.take_learned_addrs();
+        assert_eq!(rest.len(), 16, "17th addr message ignored after drain");
+        assert!(!rest.iter().any(|e| e.addr.ip().to_string() == "11.0.16.1"));
+        let _ = second_tx.send(());
+        drop(peer3);
+        t3.join().unwrap();
+        let _ = crypto;
+    }
+
+    #[test]
+    fn learn_addrs_enforces_cumulative_entry_cap_across_drains() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mid_tx, mid_rx) = std::sync::mpsc::channel::<()>();
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            let crypto = ScriptVerifier::new();
+            let (mut s, _) = listener.accept().unwrap();
+            learn_handshake(&mut s, &crypto);
+            let make_batch = |base: u16, count: usize| {
+                let mut out = Vec::new();
+                if count < 0xfd {
+                    out.push(count as u8);
+                } else {
+                    out.push(0xfd);
+                    out.extend_from_slice(&(count as u16).to_le_bytes());
+                }
+                for i in 0..count {
+                    let n = base + i as u16;
+                    out.extend_from_slice(&100u32.to_le_bytes());
+                    let ip = [20 + (n / 256) as u8, (n % 256) as u8, 1, 1];
+                    out.extend_from_slice(&NetAddr::ipv4(1 | 512, ip, 8333).to_bytes());
+                }
+                out
+            };
+            let mut inv = vec![1u8];
+            inv.extend_from_slice(&MSG_WITNESS_BLOCK.to_le_bytes());
+            inv.extend_from_slice(&[9u8; 32]);
+            // 2 messages * 400 = 800 entries (well below 16-message cap).
+            send_raw(&mut s, CMD_ADDR, &make_batch(0, 400), &crypto);
+            send_raw(&mut s, CMD_ADDR, &make_batch(400, 400), &crypto);
+            send_raw(&mut s, CMD_INV, &inv, &crypto);
+            let _ = mid_rx.recv_timeout(Duration::from_secs(3));
+            // 2 more messages (400 + 50): cumulative 1000-entry cap admits only 200 more.
+            send_raw(&mut s, CMD_ADDR, &make_batch(800, 400), &crypto);
+            send_raw(&mut s, CMD_ADDR, &make_batch(1200, 50), &crypto);
+            send_raw(&mut s, CMD_INV, &inv, &crypto);
+            let _ = end_rx.recv_timeout(Duration::from_secs(3));
+        });
+        let mut peer = Peer::connect_with_options(
+            addr,
+            0,
+            1_700_000_000,
+            locator([0; 32]),
+            Network::Regtest,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            peer.wait_for_tip_update(
+                &std::sync::atomic::AtomicBool::new(false),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+            TipEvent::Inv
+        );
+        assert_eq!(peer.take_learned_addrs().len(), 800);
+        let _ = mid_tx.send(());
+        assert_eq!(
+            peer.wait_for_tip_update(
+                &std::sync::atomic::AtomicBool::new(false),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+            TipEvent::Inv
+        );
+        assert_eq!(
+            peer.take_learned_addrs().len(),
+            200,
+            "cumulative entry cap must hold at MAX_LEARNED_PER_SESSION across drains"
+        );
+        let _ = end_tx.send(());
+        drop(peer);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn wait_tip_poll_timeout_preserves_partial_frame_and_stop() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            let crypto = ScriptVerifier::new();
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, NODE_NETWORK | NODE_WITNESS, &crypto);
+            assert_eq!(recv_frame(&mut s, &crypto).0, CMD_GETHEADERS);
+            let mut inv = vec![1u8];
+            inv.extend_from_slice(&MSG_WITNESS_BLOCK.to_le_bytes());
+            inv.extend_from_slice(&[7u8; 32]);
+            let frame = wire::encode_frame(Network::Regtest, CMD_INV, &inv, &crypto).unwrap();
+            s.write_all(&frame[..10]).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            s.write_all(&frame[10..]).unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        });
+        let mut peer =
+            Peer::connect(addr, 0, 1_700_000_000, locator([0; 32]), Network::Regtest).unwrap();
+        assert_eq!(
+            peer.wait_for_tip_update(
+                &std::sync::atomic::AtomicBool::new(false),
+                Duration::from_millis(150)
+            )
+            .unwrap(),
+            TipEvent::PollTimeout
+        );
+        assert_eq!(
+            peer.wait_for_tip_update(
+                &std::sync::atomic::AtomicBool::new(false),
+                Duration::from_secs(3)
+            )
+            .unwrap(),
+            TipEvent::Inv
+        );
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            peer.wait_for_tip_update(&stop, Duration::from_secs(3))
+                .unwrap(),
+            TipEvent::Stop
+        );
+        let _ = done_tx.send(());
+        drop(peer);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn start_sweep_sends_sendheaders_once_when_not_ibd() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let parent: [u8; 32] = BLOCK[4..36].try_into().unwrap();
+        let srv = thread::spawn(move || {
+            let crypto = ScriptVerifier::new();
+            let (mut s, _) = listener.accept().unwrap();
+            server_handshake(&mut s, NODE_NETWORK | NODE_WITNESS, &crypto);
+            assert_eq!(recv_frame(&mut s, &crypto).0, CMD_GETHEADERS);
+            let mut hdrs = vec![1u8];
+            hdrs.extend_from_slice(&BLOCK[..80]);
+            hdrs.push(0);
+            send_raw(&mut s, CMD_HEADERS, &hdrs, &crypto);
+            assert_eq!(recv_frame(&mut s, &crypto).0, CMD_SENDHEADERS);
+            assert_eq!(recv_frame(&mut s, &crypto).0, CMD_GETHEADERS);
+            send_raw(&mut s, CMD_HEADERS, &hdrs, &crypto);
+            s.set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut hdr = [0u8; FRAME_HEADER_LEN];
+            if s.read_exact(&mut hdr).is_ok() {
+                assert_ne!(
+                    &hdr[4..16],
+                    &CMD_SENDHEADERS,
+                    "second sweep must not re-send sendheaders"
+                );
+            }
+        });
+        let mut peer = Peer::connect_with_options(
+            addr,
+            0,
+            1_700_000_000,
+            locator(parent),
+            Network::Regtest,
+            false,
+            false,
+        )
+        .unwrap();
+        let want = packets::block_hash(&ScriptVerifier::new(), BLOCK).unwrap();
+        let batch = peer
+            .start_sweep(locator(parent), parent, |headers| {
+                assert_eq!(headers.len(), 1);
+                Ok(vec![(want, 1)])
+            })
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        let batch2 = peer
+            .start_sweep(locator(parent), parent, |headers| {
+                assert_eq!(headers.len(), 1);
+                Ok(vec![(want, 1)])
+            })
+            .unwrap();
+        assert_eq!(batch2.len(), 1);
+        srv.join().unwrap();
     }
 }

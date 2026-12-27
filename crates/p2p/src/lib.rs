@@ -7,6 +7,7 @@
 //! assert!(is_valid_command(b"version\0\0\0\0\0"));
 //! ```
 
+pub mod addr;
 mod budget;
 pub mod inbound;
 pub mod message;

@@ -2,7 +2,10 @@
 
 use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -51,6 +54,15 @@ pub(crate) fn is_routable(ip: IpAddr) -> bool {
                 || (segments[0] & 0xffc0) == 0xfec0
                 || (segments[0] & 0xfe00) == 0xfc00
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                // Benchmarking, Teredo, 6to4, ORCHID/ORCHIDv2, NAT64, IPv4-compatible.
+                || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+                || (segments[0] == 0x2001 && segments[1] == 0)
+                || segments[0] == 0x2002
+                || (segments[0] == 0x2001 && (0x0010..=0x002f).contains(&segments[1]))
+                || (segments[0] == 0x0064
+                    && segments[1] == 0xff9b
+                    && (segments[2..6] == [0; 4] || segments[2] == 1))
+                || segments[0..6] == [0; 6]
                 || (segments[0] == 0x0100
                     && segments[1] == 0
                     && segments[2] == 0
@@ -60,19 +72,39 @@ pub(crate) fn is_routable(ip: IpAddr) -> bool {
     }
 }
 
-/// Round-robin interleave across seeds, IPv4 routable peers before IPv6,
-/// deduplicated by IP and capped at `max_peers.min(MAX_PEERS)`.
-pub(crate) fn select_peers_from_seeds(
+/// Eclipse netgroup: IPv4 /16 or IPv6 /32. Caps bound per-group peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum NetGroup {
+    V4([u8; 2]),
+    V6([u8; 4]),
+}
+
+pub(crate) fn netgroup(ip: IpAddr) -> NetGroup {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            NetGroup::V4([o[0], o[1]])
+        }
+        IpAddr::V6(v6) => {
+            let o = v6.octets();
+            NetGroup::V6([o[0], o[1], o[2], o[3]])
+        }
+    }
+}
+
+/// One round-robin pass (IPv4 then IPv6). `enforce_netgroup` keeps at most
+/// one peer per `NetGroup`; always deduplicates by IP.
+fn select_pass(
     per_seed: &[Vec<SocketAddr>],
-    max_peers: usize,
-) -> Vec<SocketAddr> {
-    let cap = max_peers.min(MAX_PEERS);
-    let mut peers: Vec<SocketAddr> = Vec::with_capacity(cap);
+    peers: &mut Vec<SocketAddr>,
+    cap: usize,
+    enforce_netgroup: bool,
+) {
     for want_v4 in [true, false] {
         let mut indices = vec![0usize; per_seed.len()];
         loop {
             if peers.len() == cap {
-                return peers;
+                return;
             }
             let mut progressed = false;
             for seed_idx in 0..per_seed.len() {
@@ -89,6 +121,10 @@ pub(crate) fn select_peers_from_seeds(
                     if addr.port() == 0
                         || !is_routable(addr.ip())
                         || peers.iter().any(|peer| peer.ip() == addr.ip())
+                        || (enforce_netgroup
+                            && peers
+                                .iter()
+                                .any(|peer| netgroup(peer.ip()) == netgroup(addr.ip())))
                     {
                         pos += 1;
                         continue;
@@ -104,18 +140,48 @@ pub(crate) fn select_peers_from_seeds(
             }
         }
     }
+}
+
+/// Pass 1 enforces one peer per netgroup; pass 2 fills by distinct IP only.
+pub(crate) fn select_peers_from_seeds(
+    per_seed: &[Vec<SocketAddr>],
+    max_peers: usize,
+) -> Vec<SocketAddr> {
+    let cap = max_peers.min(MAX_PEERS);
+    let mut peers: Vec<SocketAddr> = Vec::with_capacity(cap);
+    select_pass(per_seed, &mut peers, cap, true);
+    if peers.len() < cap {
+        select_pass(per_seed, &mut peers, cap, false);
+    }
     peers
 }
 
 /// Resolve the mainnet seeds, tolerating individual DNS failures; error only
 /// if no routable peer is resolved. Total DNS wall time is bounded by
 /// `DNS_TIMEOUT`: a stalled resolver cannot hang discovery indefinitely.
+static IN_FLIGHT_RESOLVERS: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_RESOLVERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(crate) fn resolve_mainnet_seeds(max_peers: usize) -> Result<Vec<SocketAddr>, String> {
+    if IN_FLIGHT_RESOLVERS
+        .compare_exchange(0, MAINNET_SEEDS.len(), Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("DNS seed resolution already in progress".into());
+    }
     let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
     for (seed_idx, seed) in MAINNET_SEEDS.iter().enumerate() {
         let tx = tx.clone();
         let seed = *seed;
         thread::spawn(move || {
+            let _guard = InFlightGuard;
             let addrs = (seed, MAINNET_PORT)
                 .to_socket_addrs()
                 .map(|iter| iter.collect())
@@ -194,6 +260,14 @@ mod tests {
             "::ffff:127.0.0.1",
             "fec0::1",
             "100::1",
+            "2001:2::1",
+            "2001::1",
+            "2002:0808:0808::1",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::1",
+            "::8.8.8.8",
+            "2001:10::1",
+            "2001:2f::1",
         ] {
             assert!(!is_routable(raw.parse::<IpAddr>().unwrap()), "{raw}");
         }
@@ -266,25 +340,44 @@ mod tests {
         .into_iter()
         .map(|seed| seed.into_iter().map(addr).collect())
         .collect();
+        // Pass 1 keeps one peer per netgroup (8.8.4.4 shares 8.8/16 with
+        // 8.8.8.8, so 9.9.9.9 wins); pass 2 then fills the last slot.
         let peers = select_peers_from_seeds(&seeds, 99);
         assert_eq!(peers.len(), 8);
         assert_eq!(
-            &peers[..3],
+            &peers[..4],
             &[
                 addr("8.8.8.8:8333"),
-                addr("8.8.4.4:8333"),
-                addr("1.0.0.1:8333")
+                addr("9.9.9.9:8333"),
+                addr("1.0.0.1:8333"),
+                addr("1.1.1.1:8333"),
             ]
-        );
-        assert!(
-            peers[..6].iter().all(|p| matches!(p.ip(), IpAddr::V4(_))),
-            "{peers:?}"
-        );
-        assert!(
-            peers[6..].iter().all(|p| matches!(p.ip(), IpAddr::V6(_))),
-            "{peers:?}"
         );
         assert!(peers.contains(&addr("[2606:4700:4700::1111]:8333")));
         assert!(peers.contains(&addr("[2001:4860:4860::8888]:8333")));
+        assert!(peers.contains(&addr("8.8.4.4:8333")));
+    }
+
+    #[test]
+    fn netgroup_uses_v4_16_and_v6_32() {
+        assert_eq!(netgroup("8.8.8.8".parse().unwrap()), NetGroup::V4([8, 8]));
+        assert_eq!(
+            netgroup("2606:4700:4700::1111".parse().unwrap()),
+            NetGroup::V6([0x26, 0x06, 0x47, 0x00])
+        );
+    }
+
+    #[test]
+    fn select_peers_prefers_distinct_v4_16_netgroups() {
+        let seeds = vec![vec![
+            addr("8.8.8.8:8333"),
+            addr("8.8.4.4:8333"),
+            addr("9.9.9.9:8333"),
+        ]];
+        // Cap 2: pass 1 takes the distinct /16s, not the second 8.8 address.
+        assert_eq!(
+            select_peers_from_seeds(&seeds, 2),
+            vec![addr("8.8.8.8:8333"), addr("9.9.9.9:8333")]
+        );
     }
 }

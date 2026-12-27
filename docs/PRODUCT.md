@@ -17,7 +17,7 @@ When engineering tradeoffs conflict, resolve them strictly in this order:
 - **Networks & Rules:** `mainnet-v31` and `regtest-v31` (plus the bounded `regtest-v31-plain` `UTXO-001` slice).
 - **Executables:**
   - [subcoin-replay](../bins/replay/README.md) — deterministic offline historical replay with synchronized UTXO checkpoints.
-  - [subcoind](../bins/subcoind/README.md) — full-node daemon with outbound-only Bitcoin v1 P2P to explicit peer addresses, fork/reorg handling, block pruning (`288`-block floor), and local NDJSON `LOCAL-RPC`.
+  - [subcoind](../bins/subcoind/README.md) — full-node daemon with outbound-only Bitcoin v1 P2P: `regtest` (loopback-only explicit peers) and `mainnet` (explicit `--connect` or default outbound public-mainnet discovery via Bitcoin Core `v31.0` DNS seeds, BIP 155 `addrv2`/`addr` peer learning, exponential transport backoff, and 24h protocol-misbehavior IP banning); fork/reorg handling, block pruning (`288`-block floor), and local NDJSON `LOCAL-RPC` (one-shot sync without `--rpc-bind`; continuous live operation with `--rpc-bind 127.0.0.1:<PORT>`, port `0` allowed).
 - **Verification Tooling:** `xtask`, `fault-driver`, `oracle`, `conformance-runner`, and `storage-pilot`.
 
 ## Permanent Non-Goals
@@ -28,7 +28,8 @@ These contradict Subcoin v2's mission and are intentionally excluded:
 
 ## Not Yet Implemented (Deferred Future Scope)
 These are outside the current implementation ([spec/mainnet.md](../spec/mainnet.md)), though they may be designed, threat-modeled in [docs/SECURITY.md](SECURITY.md), and added in future phases:
-- **Public-internet P2P networking** (inbound listeners, DNS seed discovery, peer bucketing, eclipse/DoS hardening, compact blocks).
+- **Inbound mainnet P2P listeners** (`--serve-peer` is regtest-only) and public-internet eclipse/DoS hardening; outbound mainnet discovery (DNS seeds, `addrv2`/`addr`, netgroup diversity, banning) is implemented.
+- **BIP 152 compact blocks** (deferred to M6 alongside mempool: 0% short-txid hit rate without a mempool).
 - **Mempool, transaction relay, fee estimation, and mining/block templates.**
 - **Bitcoin Core JSON-RPC compatibility layer** ([crates/rpc](../crates/rpc/README.md) currently serves narrow, snapshot-pinned NDJSON `LOCAL-RPC` over a local socket).
 - **Wallet / key management** (or external wallet interfaces).

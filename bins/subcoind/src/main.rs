@@ -6,6 +6,7 @@ mod history;
 mod local;
 mod nonces;
 mod peer;
+mod peers;
 mod service;
 mod watch;
 
@@ -116,8 +117,29 @@ fn run() -> Result<()> {
         subcoin_p2p::session::Network::Mainnet => subcoin_node::Network::Mainnet,
         subcoin_p2p::session::Network::Regtest => subcoin_node::Network::Regtest,
     };
+    let mut public_peers = if cfg.dns_seeds {
+        Some(service::PublicPeers::new(cfg.peers.clone())?)
+    } else {
+        None
+    };
     if cfg.dns_seeds && cfg.peers.is_empty() {
-        cfg.peers = discovery::resolve_mainnet_seeds(8)?;
+        if let Some(pp) = public_peers.as_mut() {
+            pp.mark_reseed_attempt();
+        }
+        match discovery::resolve_mainnet_seeds(8) {
+            Ok(addrs) => {
+                if let Some(pp) = public_peers.as_mut() {
+                    pp.ingest_seeds(&addrs)?;
+                }
+                cfg.peers = addrs;
+            }
+            Err(e) if cfg.rpc.is_some() => {
+                eprintln!(
+                    "subcoind: startup DNS seed discovery deferred ({e}); serving committed state"
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     let use_chain = |chain: &mut watch::Guarded| -> Result<()> {
         chain.call(Instant::now(), |chain| {
@@ -125,8 +147,8 @@ fn run() -> Result<()> {
             println!("opened height={} generation={generation}", tip.height);
             Ok(())
         })?;
-        if !cfg.peers.is_empty() {
-            service::sync(chain, &cfg)?
+        if !cfg.peers.is_empty() || cfg.dns_seeds {
+            service::sync(chain, &cfg, &mut public_peers)?
         }
         if cfg.ibd_cache {
             chain.call_with_deadline(
@@ -145,7 +167,7 @@ fn run() -> Result<()> {
             let listener = chain.call(Instant::now(), |_| {
                 TcpListener::bind(bind).map_err(|e| e.into())
             })?;
-            return service::serve(chain, &cfg, listener);
+            return service::serve(chain, &cfg, listener, public_peers);
         }
         Ok(())
     };

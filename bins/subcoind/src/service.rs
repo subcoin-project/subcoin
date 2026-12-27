@@ -34,6 +34,80 @@ fn validation_deadline(network: subcoin_p2p::session::Network) -> Duration {
 }
 
 const POLL: Duration = Duration::from_millis(10);
+const TIP_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const PEER_ROTATE_INTERVAL: Duration = Duration::from_secs(900);
+const SECONDARY_CHECK_INTERVAL: Duration = Duration::from_secs(300);
+
+fn mono_secs(epoch: Instant) -> u64 {
+    epoch.elapsed().as_secs()
+}
+
+fn record_peer_error(
+    pool: &mut crate::peers::PeerPool,
+    addr: SocketAddr,
+    mono: u64,
+    err: &peer::PeerError,
+) {
+    match err {
+        peer::PeerError::Transport(_) => pool.record_transport_failure(addr, mono),
+        peer::PeerError::Refused(_) => pool.record_refusal(addr, mono),
+        peer::PeerError::Misbehavior(_) => pool.record_misbehavior(addr, mono),
+    }
+}
+
+type HeaderTargets = std::result::Result<Vec<(subcoin_p2p::sync::BlockHash, u32)>, String>;
+
+/// Validate headers through `owner`, returning targets + known-prefix skip.
+/// `validation` captures `Admission::Refused` (Peer) vs host faults.
+fn validate_public_headers<'a>(
+    owner: &'a mut Owner<'_>,
+    generation: u64,
+    cfg: &'a Config,
+    validation: &'a mut Option<Failure>,
+    skip: &'a mut usize,
+) -> impl FnOnce(&[[u8; 80]]) -> HeaderTargets + 'a {
+    move |raw: &[[u8; 80]]| {
+        if let (Some(addr), Some(first)) = (cfg.history, raw.first())
+            && let Err(e) = ensure_history(owner, generation, addr, first, cfg)
+        {
+            *validation = Some(e);
+            return Err("history unavailable".into());
+        }
+        let raw = raw.to_vec();
+        match owner.call(Some(generation), move |chain| {
+            let tips = match chain.try_download_headers(&raw, now()?)? {
+                Admission::Accepted(tips) => tips,
+                Admission::Refused(reason) => return Ok(Admission::Refused(reason)),
+            };
+            let mut known = 0;
+            for tip in &tips {
+                if !chain.known(tip.hash)? {
+                    break;
+                }
+                known += 1;
+            }
+            Ok(Admission::Accepted((
+                tips.into_iter()
+                    .map(|t| (t.hash, t.height))
+                    .collect::<Vec<_>>(),
+                known,
+            )))
+        }) {
+            Ok(Admission::Accepted((targets, known))) => {
+                *skip = known;
+                Ok(targets)
+            }
+            Ok(Admission::Refused(e)) => {
+                *validation = Some(Failure::Peer(e));
+                Err("header validation failed".into())
+            }
+            Err(e) => {
+                *validation = Some(Failure::Host(e.to_string()));
+                Err("header validation failed".into())
+            }
+        }
+    }
+}
 
 // One outstanding computation per socket worker. The owner polls these while
 // the workers have independent snapshots, including when no requests arrive.
@@ -148,12 +222,67 @@ fn classify_startup_sync(
     }
 }
 
-pub(super) fn sync(chain: &mut Guarded, cfg: &Config) -> Result<()> {
+pub(crate) struct PublicPeers {
+    pool: crate::peers::PeerPool,
+    epoch: Instant,
+}
+
+impl PublicPeers {
+    pub(crate) fn new(initial_seeds: Vec<SocketAddr>) -> Result<Self> {
+        let epoch = Instant::now();
+        Ok(Self {
+            pool: crate::peers::PeerPool::new(initial_seeds, mono_secs(epoch), now()?),
+            epoch,
+        })
+    }
+
+    pub(crate) fn mark_reseed_attempt(&mut self) {
+        self.pool.mark_reseed_attempt(mono_secs(self.epoch));
+    }
+
+    pub(crate) fn ingest_seeds(&mut self, addrs: &[SocketAddr]) -> Result<()> {
+        self.pool.ingest_seeds(addrs, mono_secs(self.epoch), now()?);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn mono(&self) -> u64 {
+        mono_secs(self.epoch)
+    }
+}
+
+fn classify_outcome(
+    failure: Option<Failure>,
+    failed_source: Option<(SocketAddr, peer::PeerError)>,
+    incomplete: bool,
+) -> Option<Failure> {
+    if let Some(f) = failure {
+        return Some(f);
+    }
+    if let Some((_, err)) = failed_source {
+        return Some(Failure::Peer(err.to_string()));
+    }
+    if incomplete {
+        return Some(Failure::Host("incomplete download".into()));
+    }
+    None
+}
+
+pub(super) fn sync(
+    chain: &mut Guarded,
+    cfg: &Config,
+    public_peers: &mut Option<PublicPeers>,
+) -> Result<()> {
     let mut since_checkpoint = 0usize;
-    classify_startup_sync(
-        round(&mut Owner::Startup(chain), cfg, None, &mut since_checkpoint),
-        cfg.rpc.is_some(),
-    )
+    let result = if cfg.dns_seeds {
+        match public_peers.as_mut() {
+            Some(p) => sync_public(chain, cfg, &mut since_checkpoint, p),
+            None => Err(Failure::Peer("missing public peers".into())),
+        }
+    } else {
+        round(&mut Owner::Startup(chain), cfg, None, &mut since_checkpoint)
+    };
+    classify_startup_sync(result, cfg.rpc.is_some())
 }
 
 fn round(
@@ -400,6 +529,532 @@ fn session(
     }
 }
 
+fn sync_public(
+    chain: &mut Guarded,
+    cfg: &Config,
+    since_checkpoint: &mut usize,
+    public_peers: &mut PublicPeers,
+) -> std::result::Result<(), Failure> {
+    let epoch = public_peers.epoch;
+    let pool = &mut public_peers.pool;
+    if pool.needs_reseed(mono_secs(epoch), now()?, true) {
+        pool.mark_reseed_attempt(mono_secs(epoch));
+        if let Ok(addrs) = crate::discovery::resolve_mainnet_seeds(8) {
+            pool.ingest_seeds(&addrs, mono_secs(epoch), now()?);
+        }
+    }
+    let mut last = String::from("no mainnet candidates");
+    let mut reseeded = false;
+    for _pass in 0..2 {
+        let candidates =
+            pool.select_candidates(mono_secs(epoch), now()?, true, crate::peers::TARGET_ACTIVE);
+        if candidates.is_empty() {
+            if !reseeded && pool.needs_reseed(mono_secs(epoch), now()?, true) {
+                reseeded = true;
+                pool.mark_reseed_attempt(mono_secs(epoch));
+                if let Ok(addrs) = crate::discovery::resolve_mainnet_seeds(8) {
+                    pool.ingest_seeds(&addrs, mono_secs(epoch), now()?);
+                    continue;
+                }
+            }
+            return Err(Failure::Peer(last));
+        }
+        for addr in candidates {
+            let (tip, mut generation, locator) = Owner::Startup(chain).call(None, |c| {
+                let (tip, generation) = c.position()?;
+                Ok((tip, generation, peer::active_locator(c)?))
+            })?;
+            let mut peer = match peer::Peer::connect_with_options(
+                addr,
+                tip.height,
+                now()?,
+                locator.clone(),
+                cfg.network,
+                true,
+                true,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    record_peer_error(&mut *pool, addr, mono_secs(epoch), &e);
+                    continue;
+                }
+            };
+            let mut current = tip.hash;
+            let mut first_page = true;
+            let mut lead_failed = false;
+            let result = loop {
+                let mut validation: Option<Failure> = None;
+                let mut skip = 0usize;
+                let headers = if first_page {
+                    peer.start_sweep(
+                        locator.clone(),
+                        current,
+                        validate_public_headers(
+                            &mut Owner::Startup(chain),
+                            generation,
+                            cfg,
+                            &mut validation,
+                            &mut skip,
+                        ),
+                    )
+                } else {
+                    peer.next_headers_page(
+                        current,
+                        validate_public_headers(
+                            &mut Owner::Startup(chain),
+                            generation,
+                            cfg,
+                            &mut validation,
+                            &mut skip,
+                        ),
+                    )
+                };
+                first_page = false;
+                if let Some(v) = validation {
+                    if matches!(v, Failure::Peer(_)) {
+                        pool.record_refusal(addr, mono_secs(epoch));
+                    }
+                    break Err(v);
+                }
+                let headers = match headers {
+                    Ok(h) => h,
+                    Err(e) => {
+                        record_peer_error(&mut *pool, addr, mono_secs(epoch), &e);
+                        break Err(Failure::Peer(e.to_string()));
+                    }
+                };
+                let learned = peer.take_learned_addrs();
+                if !learned.is_empty() {
+                    pool.ingest_learned(addr.ip(), &learned, mono_secs(epoch), now()?);
+                }
+                let Some(&(_, last_h, _)) = headers.last() else {
+                    break Ok(());
+                };
+                if last_h == current {
+                    pool.record_refusal(addr, mono_secs(epoch));
+                    break Err(Failure::Peer("header response did not advance".into()));
+                }
+                current = last_h;
+                let pending = &headers[skip..];
+                if !pending.is_empty() {
+                    let helpers = pool.select_helpers(addr, mono_secs(epoch), now()?, true, 7);
+                    let mut expected = pending.iter();
+                    let mut failure: Option<Failure> = None;
+                    let mut failure_src: Option<SocketAddr> = None;
+                    let outcome = peer.download_attributed(
+                        &helpers,
+                        tip.height,
+                        now()?,
+                        pending,
+                        |src, hash, height, block| {
+                            let apply = || -> std::result::Result<(), Failure> {
+                                let Some(&(header, wanted, h)) = expected.next() else {
+                                    return Err(Failure::Host("unrequested completion".into()));
+                                };
+                                if hash != wanted || height != h || !block.starts_with(&header) {
+                                    return Err(Failure::Peer(
+                                        "unexpected block header or order".into(),
+                                    ));
+                                }
+                                let (next, active) = admit(
+                                    &mut Owner::Startup(chain),
+                                    None,
+                                    generation,
+                                    hash,
+                                    block,
+                                    validation_deadline(cfg.network),
+                                )?;
+                                generation = next;
+                                if active && cfg.ibd_cache {
+                                    *since_checkpoint += 1;
+                                    if *since_checkpoint >= CHECKPOINT_EVERY {
+                                        chain.call_with_deadline(
+                                            Instant::now(),
+                                            CHECKPOINT_DEADLINE,
+                                            Replay::checkpoint_coins,
+                                        )?;
+                                        *since_checkpoint = 0;
+                                    }
+                                }
+                                Ok(())
+                            };
+                            apply().map_err(|e| {
+                                failure_src = Some(src);
+                                failure = Some(e);
+                                "body admission stopped".to_string()
+                            })
+                        },
+                    );
+                    for s in &outcome.helper_successes {
+                        if !outcome.peer_failures.iter().any(|(a, _)| a == s) {
+                            pool.record_success(*s, mono_secs(epoch), now()?);
+                        }
+                    }
+                    for (f, err) in &outcome.peer_failures {
+                        if *f == addr {
+                            lead_failed = true;
+                        }
+                        record_peer_error(&mut *pool, *f, mono_secs(epoch), err);
+                    }
+                    if let Some((src, err)) = &outcome.failed_source {
+                        if *src == addr {
+                            lead_failed = true;
+                        }
+                        if !outcome.peer_failures.iter().any(|(a, _)| a == src) {
+                            record_peer_error(&mut *pool, *src, mono_secs(epoch), err);
+                        }
+                    }
+                    if let Some(Failure::Peer(e)) = &failure
+                        && *e == "unexpected block header or order"
+                    {
+                        pool.record_misbehavior(failure_src.unwrap_or(addr), mono_secs(epoch));
+                    } else if let Some(Failure::Peer(_)) = &failure {
+                        pool.record_refusal(failure_src.unwrap_or(addr), mono_secs(epoch));
+                    }
+                    if let Some(f) =
+                        classify_outcome(failure, outcome.failed_source, expected.next().is_some())
+                    {
+                        break Err(f);
+                    }
+                }
+                if headers.len() < subcoin_p2p::sync::MAX_HEADERS_RESULTS {
+                    break Ok(());
+                }
+            };
+            match result {
+                Ok(()) => {
+                    if !lead_failed {
+                        pool.record_success(addr, mono_secs(epoch), now()?);
+                    }
+                    return Ok(());
+                }
+                Err(Failure::Host(e)) => return Err(Failure::Host(e)),
+                Err(Failure::Peer(e)) => last = e,
+            }
+        }
+        if !reseeded && pool.needs_reseed(mono_secs(epoch), now()?, true) {
+            reseeded = true;
+            pool.mark_reseed_attempt(mono_secs(epoch));
+            if let Ok(addrs) = crate::discovery::resolve_mainnet_seeds(8) {
+                pool.ingest_seeds(&addrs, mono_secs(epoch), now()?);
+                continue;
+            }
+        }
+        break;
+    }
+    Err(Failure::Peer(last))
+}
+
+fn refresh_public(
+    cfg: &Config,
+    queue: &SyncSender<Job>,
+    stop: &AtomicBool,
+    live: &Live<'_>,
+    public_peers: PublicPeers,
+) -> Result<()> {
+    let epoch = public_peers.epoch;
+    let mut pool = public_peers.pool;
+    let mut active: Option<(SocketAddr, peer::Peer, Instant)> = None;
+    let mut last_secondary_check = Instant::now();
+    let mut rotate_prefer_untried = false;
+    let mut use_rotation_candidates = false;
+    'outer: loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if pool.needs_reseed(mono_secs(epoch), now()?, false) {
+            pool.mark_reseed_attempt(mono_secs(epoch));
+            if let Ok(addrs) = crate::discovery::resolve_mainnet_seeds(8) {
+                pool.ingest_seeds(&addrs, mono_secs(epoch), now()?);
+            }
+        }
+        if active.is_none() {
+            let candidates = if use_rotation_candidates {
+                use_rotation_candidates = false;
+                pool.select_rotation_candidates(
+                    rotate_prefer_untried,
+                    mono_secs(epoch),
+                    now()?,
+                    false,
+                    crate::peers::TARGET_ACTIVE,
+                )
+            } else {
+                pool.select_candidates(mono_secs(epoch), now()?, false, crate::peers::TARGET_ACTIVE)
+            };
+            let mut connected = None;
+            for addr in candidates {
+                let (tip, _gen, locator) = Owner::Running(queue)
+                    .call(None, |c| {
+                        let (tip, generation) = c.position()?;
+                        Ok((tip, generation, peer::active_locator(c)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                match peer::Peer::connect_with_options(
+                    addr,
+                    tip.height,
+                    now()?,
+                    locator,
+                    cfg.network,
+                    false,
+                    true,
+                ) {
+                    Ok(p) => {
+                        connected = Some((addr, p));
+                        break;
+                    }
+                    Err(e) => record_peer_error(&mut pool, addr, mono_secs(epoch), &e),
+                }
+            }
+            match connected {
+                Some((addr, p)) => active = Some((addr, p, Instant::now())),
+                None => {
+                    thread::park_timeout(REFRESH);
+                    continue;
+                }
+            }
+        }
+        let Some((lead, mut peer, connected_at)) = active.take() else {
+            continue;
+        };
+        let (tip, mut generation, locator) = Owner::Running(queue)
+            .call(None, |c| {
+                let (tip, generation) = c.position()?;
+                Ok((tip, generation, peer::active_locator(c)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut current = tip.hash;
+        let mut first_page = true;
+        let mut lead_failed = false;
+        loop {
+            let mut validation: Option<Failure> = None;
+            let mut skip = 0usize;
+            let headers = if first_page {
+                peer.start_sweep(
+                    locator.clone(),
+                    current,
+                    validate_public_headers(
+                        &mut Owner::Running(queue),
+                        generation,
+                        cfg,
+                        &mut validation,
+                        &mut skip,
+                    ),
+                )
+            } else {
+                peer.next_headers_page(
+                    current,
+                    validate_public_headers(
+                        &mut Owner::Running(queue),
+                        generation,
+                        cfg,
+                        &mut validation,
+                        &mut skip,
+                    ),
+                )
+            };
+            first_page = false;
+            if let Some(v) = validation {
+                match v {
+                    Failure::Host(e) => return Err(e.into()),
+                    Failure::Peer(e) => {
+                        record_peer_error(
+                            &mut pool,
+                            lead,
+                            mono_secs(epoch),
+                            &peer::PeerError::Transport(e),
+                        );
+                        active = None;
+                        continue 'outer;
+                    }
+                }
+            }
+            let headers = match headers {
+                Ok(h) => h,
+                Err(e) => {
+                    record_peer_error(&mut pool, lead, mono_secs(epoch), &e);
+                    active = None;
+                    continue 'outer;
+                }
+            };
+            let learned = peer.take_learned_addrs();
+            if !learned.is_empty() {
+                pool.ingest_learned(lead.ip(), &learned, mono_secs(epoch), now()?);
+            }
+            let Some(&(_, last, _)) = headers.last() else {
+                break;
+            };
+            if last == current {
+                break;
+            }
+            current = last;
+            let pending = &headers[skip..];
+            if !pending.is_empty() {
+                let helpers = pool.select_helpers(lead, mono_secs(epoch), now()?, false, 7);
+                let mut expected = pending.iter();
+                let mut failure: Option<Failure> = None;
+                let mut failure_src: Option<SocketAddr> = None;
+                let outcome = peer.download_attributed(
+                    &helpers,
+                    tip.height,
+                    now()?,
+                    pending,
+                    |src, hash, height, block| {
+                        let apply = || -> std::result::Result<(), Failure> {
+                            let Some(&(header, wanted, h)) = expected.next() else {
+                                return Err(Failure::Host("unrequested completion".into()));
+                            };
+                            if hash != wanted || height != h || !block.starts_with(&header) {
+                                return Err(Failure::Peer(
+                                    "unexpected block header or order".into(),
+                                ));
+                            }
+                            let (next, active_flag) = admit(
+                                &mut Owner::Running(queue),
+                                Some(live),
+                                generation,
+                                hash,
+                                block,
+                                validation_deadline(cfg.network),
+                            )?;
+                            generation = next;
+                            if active_flag && cfg.prune {
+                                prune_live(queue, generation, stop)?;
+                            }
+                            Ok(())
+                        };
+                        apply().map_err(|e| {
+                            failure_src = Some(src);
+                            failure = Some(e);
+                            "body admission stopped".to_string()
+                        })
+                    },
+                );
+                for s in &outcome.helper_successes {
+                    if !outcome.peer_failures.iter().any(|(a, _)| a == s) {
+                        pool.record_success(*s, mono_secs(epoch), now()?);
+                    }
+                }
+                for (f, err) in &outcome.peer_failures {
+                    if *f == lead {
+                        lead_failed = true;
+                    }
+                    record_peer_error(&mut pool, *f, mono_secs(epoch), err);
+                }
+                if let Some((src, err)) = &outcome.failed_source {
+                    if *src == lead {
+                        lead_failed = true;
+                    }
+                    if !outcome.peer_failures.iter().any(|(a, _)| a == src) {
+                        record_peer_error(&mut pool, *src, mono_secs(epoch), err);
+                    }
+                }
+                if let Some(Failure::Peer(e)) = &failure
+                    && *e == "unexpected block header or order"
+                {
+                    pool.record_misbehavior(failure_src.unwrap_or(lead), mono_secs(epoch));
+                } else if let Some(Failure::Peer(_)) = &failure {
+                    pool.record_refusal(failure_src.unwrap_or(lead), mono_secs(epoch));
+                }
+                if let Some(f) =
+                    classify_outcome(failure, outcome.failed_source, expected.next().is_some())
+                {
+                    match f {
+                        Failure::Host(e) => return Err(e.into()),
+                        Failure::Peer(_) => {
+                            active = None;
+                            continue 'outer;
+                        }
+                    }
+                }
+            }
+            if headers.len() < subcoin_p2p::sync::MAX_HEADERS_RESULTS {
+                break;
+            }
+        }
+        if lead_failed {
+            continue;
+        }
+        pool.record_success(lead, mono_secs(epoch), now()?);
+        if last_secondary_check.elapsed() >= SECONDARY_CHECK_INTERVAL {
+            last_secondary_check = Instant::now();
+            let lead_group = crate::discovery::netgroup(lead.ip());
+            if let Some(other) =
+                pool.select_exploration_candidate(lead_group, mono_secs(epoch), now()?, false)
+                && let Ok((tip2, gen2, locator)) = Owner::Running(queue).call(None, |c| {
+                    let (tip, generation) = c.position()?;
+                    Ok((tip, generation, peer::active_locator(c)?))
+                })
+            {
+                match peer::Peer::connect_with_options(
+                    other,
+                    tip2.height,
+                    now()?,
+                    locator.clone(),
+                    cfg.network,
+                    false,
+                    true,
+                ) {
+                    Ok(mut secondary) => {
+                        let mut v: Option<Failure> = None;
+                        let mut sk = 0usize;
+                        let sweep = secondary.start_sweep(
+                            locator.clone(),
+                            tip2.hash,
+                            validate_public_headers(
+                                &mut Owner::Running(queue),
+                                gen2,
+                                cfg,
+                                &mut v,
+                                &mut sk,
+                            ),
+                        );
+                        match v {
+                            Some(Failure::Host(e)) => return Err(e.into()),
+                            Some(Failure::Peer(_)) => {
+                                pool.record_refusal(other, mono_secs(epoch));
+                            }
+                            None => match sweep {
+                                Ok(_) => {
+                                    let l = secondary.take_learned_addrs();
+                                    if !l.is_empty() {
+                                        pool.ingest_learned(
+                                            other.ip(),
+                                            &l,
+                                            mono_secs(epoch),
+                                            now()?,
+                                        );
+                                    }
+                                    pool.record_success(other, mono_secs(epoch), now()?);
+                                }
+                                Err(e) => record_peer_error(&mut pool, other, mono_secs(epoch), &e),
+                            },
+                        }
+                    }
+                    Err(e) => record_peer_error(&mut pool, other, mono_secs(epoch), &e),
+                }
+            }
+        }
+        if connected_at.elapsed() >= PEER_ROTATE_INTERVAL {
+            rotate_prefer_untried = !rotate_prefer_untried;
+            use_rotation_candidates = true;
+            continue;
+        }
+        match peer.wait_for_tip_update(stop, TIP_POLL_INTERVAL) {
+            Ok(peer::TipEvent::Stop) => return Ok(()),
+            Ok(peer::TipEvent::Inv | peer::TipEvent::Headers | peer::TipEvent::PollTimeout) => {
+                let learned = peer.take_learned_addrs();
+                if !learned.is_empty() {
+                    pool.ingest_learned(lead.ip(), &learned, mono_secs(epoch), now()?);
+                }
+                active = Some((lead, peer, connected_at));
+            }
+            Err(e) => {
+                record_peer_error(&mut pool, lead, mono_secs(epoch), &e);
+            }
+        }
+    }
+}
+
 fn rpc(
     listener: &TcpListener,
     queue: &SyncSender<Job>,
@@ -448,6 +1103,7 @@ fn refresh(
     queue: &SyncSender<Job>,
     stop: &AtomicBool,
     activity: &Activity,
+    public_peers: Option<PublicPeers>,
 ) -> Result<()> {
     let live = Live {
         stop,
@@ -455,6 +1111,12 @@ fn refresh(
         deadline: validation_deadline(cfg.network),
         crypto: subcoin_crypto::ScriptVerifier::new(),
     };
+    if cfg.dns_seeds {
+        let Some(public_peers) = public_peers else {
+            return Err("missing public peers".into());
+        };
+        return refresh_public(cfg, queue, stop, &live, public_peers);
+    }
     let mut since_checkpoint = 0usize;
     loop {
         thread::park_timeout(REFRESH);
@@ -473,7 +1135,12 @@ fn refresh(
     }
 }
 
-pub(super) fn serve(chain: &mut Guarded, cfg: &Config, listener: TcpListener) -> Result<()> {
+pub(super) fn serve(
+    chain: &mut Guarded,
+    cfg: &Config,
+    listener: TcpListener,
+    public_peers: Option<PublicPeers>,
+) -> Result<()> {
     let bind = listener.local_addr().map_err(|e| e.to_string())?;
     if !bind.ip().is_loopback()
         || cfg.peers.contains(&bind)
@@ -486,20 +1153,29 @@ pub(super) fn serve(chain: &mut Guarded, cfg: &Config, listener: TcpListener) ->
     let listener = Arc::new(listener);
     let stop = Arc::new(AtomicBool::new(false));
     // Every worker waits for its own completion before it can submit again.
-    let capacity =
-        RPC_WORKERS + usize::from(!cfg.peers.is_empty()) + usize::from(cfg.serve_peer.is_some());
+    let capacity = RPC_WORKERS
+        + usize::from(!cfg.peers.is_empty() || cfg.dns_seeds)
+        + usize::from(cfg.serve_peer.is_some());
     let (queue, rx) = mpsc::sync_channel::<Job>(capacity);
     let mut workers = Vec::new();
     let activities: Vec<_> = (0..capacity)
         .map(|_| Arc::new(Activity::default()))
         .collect();
     let result: Result<()> = (|| {
+        let mut public_peers = public_peers;
         chain.call(Instant::now(), |_| {
             for (i, activity) in activities.iter().cloned().enumerate() {
                 let stop = stop.clone();
                 let queue = queue.clone();
                 let listener = listener.clone();
                 let cfg = cfg.clone();
+                let is_refresh =
+                    i >= RPC_WORKERS && !(cfg.serve_peer.is_some() && i + 1 == capacity);
+                let worker_peers = if is_refresh {
+                    public_peers.take()
+                } else {
+                    None
+                };
                 let worker = thread::Builder::new()
                     .spawn(move || {
                         if i < RPC_WORKERS {
@@ -509,7 +1185,7 @@ pub(super) fn serve(chain: &mut Guarded, cfg: &Config, listener: TcpListener) ->
                         {
                             inbound::run(addr, &queue, &stop, cfg.network)
                         } else {
-                            refresh(&cfg, &queue, &stop, &activity)
+                            refresh(&cfg, &queue, &stop, &activity, worker_peers)
                         }
                     })
                     .map_err(|e| format!("service startup: {e}"))?;
@@ -764,6 +1440,52 @@ mod tests {
 
         drop(chain);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn public_peers_preserves_ban_and_reseed_cooldown() {
+        let addr: SocketAddr = "8.8.8.8:8333".parse().unwrap();
+        let mut peers = PublicPeers::new(vec![addr]).unwrap();
+        peers.pool.record_misbehavior(addr, peers.mono());
+        assert!(peers.pool.is_banned(addr.ip(), peers.mono()));
+        assert!(
+            peers
+                .pool
+                .select_candidates(peers.mono(), now().unwrap(), false, 8)
+                .is_empty()
+        );
+        let mut empty = PublicPeers::new(vec![]).unwrap();
+        assert!(empty.pool.needs_reseed(empty.mono(), now().unwrap(), false));
+        empty.pool.mark_reseed_attempt(empty.mono());
+        assert!(!empty.pool.needs_reseed(
+            empty.mono() + crate::peers::DNS_RESEED_COOLDOWN_SECS - 1,
+            now().unwrap(),
+            false
+        ));
+    }
+
+    #[test]
+    fn classify_outcome_failed_source_is_peer_not_host() {
+        let addr: SocketAddr = "8.8.8.8:8333".parse().unwrap();
+        let failed = Some((addr, peer::PeerError::Transport("reader failed".into())));
+        assert!(matches!(
+            classify_outcome(None, failed.clone(), true),
+            Some(Failure::Peer(_))
+        ));
+        assert!(matches!(
+            classify_outcome(None, None, true),
+            Some(Failure::Host(_))
+        ));
+        assert!(classify_outcome(None, None, false).is_none());
+        assert!(matches!(
+            classify_outcome(Some(Failure::Host("x".into())), failed, true),
+            Some(Failure::Host(_))
+        ));
+    }
+
+    #[test]
+    fn mono_secs_is_zero_at_epoch() {
+        assert_eq!(mono_secs(Instant::now()), 0);
     }
 
     #[test]

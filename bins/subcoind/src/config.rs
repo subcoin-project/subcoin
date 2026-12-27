@@ -21,6 +21,9 @@ Options:
   --history-peer <ADDR>       Loopback history peer for pruned recovery
   --serve-peer <ADDR>         Loopback peer for serving retained blocks (requires --rpc-bind)
   --rpc-bind <ADDR>           Loopback NDJSON LOCAL-RPC bind address (port 0 allowed)
+                              Passing --rpc-bind keeps subcoind running continuously after
+                              startup sync (serving RPC and refreshing peers); without it,
+                              subcoind exits after startup sync.
   --prune-retain <288>        Enable pruning with 288-block retention floor
   --no-dns-seeds              Disable mainnet DNS seed discovery (mainnet only)
   --ibd-cache                 Buffered IBD: checkpoint dirty UTXOs periodically
