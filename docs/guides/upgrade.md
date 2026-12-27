@@ -2,14 +2,14 @@
 
 ## Scope
 - Platform: Studio macOS `aarch64-apple-darwin`.
-- Storage: SQLite 3.54.0, WAL, `FULL` synchronous, macOS `fullfsync` and `checkpoint_fullfsync`.
+- Storage: SQLite 3.54.0, WAL, `FULL` synchronous, macOS `fullfsync` and `checkpoint_fullfsync`; schema v6 (`SCHEMA_VERSION = 6`) with append-only `blk*.dat`/`rev*.dat` segments in `segments/`.
 - Lock: exclusive `owner.lock`.
 - Outcome retention: 4096 operations.
-- Prune floor: 288 blocks.
+- Prune floor: 288 blocks (standalone pruning; `--history-peer` only for heavier forks below the floor).
 - Reference: Core v31.0, commit `6574cb40869b96b9ffc79c19dc8f4e467d60f321`.
 
 ## Invalidation pins
-1. Pin schema version.
+1. Pin schema version: v6 (`SCHEMA_VERSION = 6`).
 2. Pin RulesId.
 3. Pin network.
 4. Pin SQLite version: 3.54.0.
@@ -69,6 +69,11 @@
 8. GO does not cover unpinned tools, OS, crates, schema, RulesId, or network.
 9. Any listed invalidation drift cancels GO.
 10. Re-verify before any reuse.
+
+## Reindex
+1. Fast trusted-local reopen uses journal + segment reconcile + bounded 11-header tail check + linear `rev*.dat` redo catch-up.
+2. Use `--reindex` for full `PRAGMA integrity_check` + active-history revalidation from genesis.
+3. Do not treat hash-pin updates as re-verification.
 
 ## Do not do
 - Do not upgrade by renaming a store.

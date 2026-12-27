@@ -84,10 +84,11 @@ fn cut(seq:u64,kind:&str,point:&str){
     if hit(seq,kind,point){std::process::exit(86)}
 }
 ''')
-inject("storage/src/commit.rs", "    require(inserted == 1)?;\n\n    let updated = db.execute(",
+inject("storage/src/commit.rs", "    require(inserted == 1)?;\n\n    let updated = db\n        .prepare_cached(\"UPDATE meta SET seq = ?1 WHERE id = 1\")?",
        '''    require(inserted == 1)?;
     crate::cut(req.sequence,"Reserve","row");
-    let updated = db.execute(''')
+    let updated = db
+        .prepare_cached("UPDATE meta SET seq = ?1 WHERE id = 1")?''')
 inject("storage/src/commit.rs", "    let (new_generation, new_tip) = apply_payload()?;", '''
     let (new_generation, new_tip) = apply_payload()?;
     crate::cut(req.sequence,&format!("{outcome_kind:?}"),"payload");''')
@@ -108,7 +109,8 @@ inject("storage/src/lib.rs", "            let result = schema::meta(&tx).and_the
                     BEGIN SELECT RAISE(ABORT, 'test-abort'); END;"))?;
             }
             let result = schema::meta(&tx).and_then(|m| {''')
-inject("storage/src/lib.rs", "                    tx.commit().map_err(|_| StoreError::Uncertain)?;", '''
+inject("storage/src/lib.rs", "                Ok((result, dead_segs, prepared, branch_next_gen)) => {\n                    tx.commit().map_err(|_| StoreError::Uncertain)?;", '''
+                Ok((result, dead_segs, prepared, branch_next_gen)) => {
                     cut(seq,&kind,"before");
                     if hit(seq,&kind,"commit"){
                         tx.execute_batch("CREATE TEMP TABLE fk_p(k INTEGER PRIMARY KEY);
@@ -131,15 +133,16 @@ inject("storage/src/lib.rs", "                    tx.commit().map_err(|_| StoreE
                     }
                     cut(seq,&kind,"after");
                     if hit(seq,&kind,"lost"){return Err(StoreError::Uncertain)}''')
-inject("storage/src/lib.rs", "                    tx.rollback().map_err(|_| StoreError::Uncertain)?;",
-       '''                    if let StoreError::Sql(rusqlite::Error::SqliteFailure(code,_))=&error{
+inject("storage/src/lib.rs", "                Err(error) => {\n                    tx.rollback().map_err(|_| StoreError::Uncertain)?;",
+       '''                Err(error) => {
+                    if let StoreError::Sql(rusqlite::Error::SqliteFailure(code,_))=&error{
                         eprintln!("statement-error={}",code.extended_code);
                     }
                     tx.rollback().map_err(|_| StoreError::Uncertain)?;''')
 inject("storage/src/handles.rs", "        Ok(SnapshotHandle { pin, plan })",
        '        crate::stall_mark("pinned"); Ok(SnapshotHandle { pin, plan })')
-inject("storage/src/handles.rs", "        let _ = self.release();",
-       '        if !self._lease.is_validation() {crate::stall_mark("cleanup");} let _ = self.release();')
+inject("storage/src/handles.rs", "        let ok = self.release().is_ok();",
+       '        if !self._lease.is_validation() {crate::stall_mark("cleanup");} let ok = self.release().is_ok();')
 with (src/"crates/storage/src/barrier.rs").open("a") as f:
     f.write("impl Lease {pub(crate) fn is_validation(&self)->bool{self.validation}}\n")
 inject("node/src/regtest_fixture/observe.rs","BufWriter::new(file)", "BufWriter::with_capacity(8192,StallSink(file))")
