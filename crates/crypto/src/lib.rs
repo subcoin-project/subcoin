@@ -155,7 +155,7 @@ impl ScriptCrypto for ScriptVerifier {
         count: usize,
         check: &(dyn Fn(usize) -> Result<(), Error> + Sync),
     ) -> Result<(), Error> {
-        const MIN_PARALLEL_JOBS: usize = 8;
+        const MIN_PARALLEL_JOBS: usize = 2;
         let max_workers = script_worker_limit();
         if count < MIN_PARALLEL_JOBS || max_workers <= 1 {
             for i in 0..count {
@@ -391,6 +391,38 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err, Error::Invalid("ERR_2"));
+    }
+
+    #[test]
+    fn verify_batch_parallel_for_two_jobs_and_returns_lowest_error() {
+        let v = ScriptVerifier::new();
+        // Both jobs must run concurrently, not sequentially.
+        let active = AtomicUsize::new(0);
+        let max_seen = AtomicUsize::new(0);
+        v.verify_batch(2, &|_| {
+            let cur = active.fetch_add(1, Ordering::Relaxed) + 1;
+            max_seen.fetch_max(cur, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            active.fetch_sub(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(max_seen.load(Ordering::Relaxed), 2);
+
+        // Index 0 fails slowly, index 1 immediately; must return index 0's error.
+        let err = v
+            .verify_batch(2, &|i| {
+                if i == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    return Err(Error::Invalid("ERR_0"));
+                }
+                if i == 1 {
+                    return Err(Error::Invalid("ERR_1"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err, Error::Invalid("ERR_0"));
     }
 
     #[test]

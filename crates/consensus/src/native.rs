@@ -273,18 +273,37 @@ pub fn validate_checked<C: ScriptCrypto + Sync, V: UtxoView>(
         script_jobs.push((tx, spent_coins));
     }
 
-    // Verify collected transaction scripts (potentially in parallel via `crypto.verify_batch`)
-    // before reporting any later sequential error, preserving exact sequential error precedence.
-    crypto
-        .verify_batch(script_jobs.len(), &|tx_idx| {
-            let (tx, spent_coins) = &script_jobs[tx_idx];
-            let cache = SigCache::new(crypto, tx, spent_coins, script_flags)?;
-            for idx in 0..tx.inputs.len() {
-                spend::verify_input(&cache, idx)?;
+    // Pre-build caches in tx order; on the first `SigCache::new` error stop and
+    // verify only earlier txs, so their script errors beat `cache_err` and
+    // `deferred_err` exactly as sequential verification would.
+    let mut caches = Vec::with_capacity(script_jobs.len());
+    let mut cache_err: Option<Error> = None;
+    for (tx, spent_coins) in &script_jobs {
+        match SigCache::new(crypto, tx, spent_coins, script_flags) {
+            Ok(cache) => caches.push(cache),
+            Err(e) => {
+                cache_err = Some(e);
+                break;
             }
-            Ok(())
+        }
+    }
+    // Flatten inputs in strict (tx_idx, input_idx) order so the earliest
+    // script error in sequential order wins under parallel verification.
+    let mut flat: Vec<(usize, usize)> = Vec::new();
+    for (tx_idx, cache) in caches.iter().enumerate() {
+        for input_idx in 0..cache.tx().inputs.len() {
+            flat.push((tx_idx, input_idx));
+        }
+    }
+    crypto
+        .verify_batch(flat.len(), &|job_idx| {
+            let (tx_idx, input_idx) = flat[job_idx];
+            spend::verify_input(&caches[tx_idx], input_idx)
         })
         .map_err(map_context_error)?;
+    if let Some(e) = cache_err {
+        return Err(map_context_error(e));
+    }
     if let Some(err) = deferred_err {
         return Err(err);
     }
@@ -525,6 +544,8 @@ mod tests {
     use super::*;
     use crate::{Crypto, OP_TRUE};
     use alloc::vec;
+    extern crate std;
+    use std::sync::Mutex;
 
     struct TestCrypto;
 
@@ -1132,5 +1153,158 @@ mod tests {
             ),
             Ok(true),
         );
+    }
+
+    /// Records each `verify_batch` count, then runs jobs sequentially in order.
+    struct RecordingCrypto {
+        counts: Mutex<Vec<usize>>,
+    }
+
+    impl RecordingCrypto {
+        fn new() -> Self {
+            Self {
+                counts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Crypto for RecordingCrypto {
+        fn sha256d(&self, msg: &[u8]) -> Hash {
+            mix(&mix(msg))
+        }
+    }
+
+    impl ScriptCrypto for RecordingCrypto {
+        fn sha256(&self, data: &[u8]) -> Hash {
+            mix(data)
+        }
+        fn sha1(&self, data: &[u8]) -> [u8; 20] {
+            mix(data)[..20].try_into().unwrap_or([0; 20])
+        }
+        fn ripemd160(&self, data: &[u8]) -> [u8; 20] {
+            mix(data)[..20].try_into().unwrap_or([0; 20])
+        }
+        fn verify_ecdsa(&self, _: Hash, _: &[u8; 64], _: &[u8]) -> bool {
+            false
+        }
+        fn verify_schnorr(&self, _: Hash, _: &[u8; 64], _: &Hash) -> bool {
+            false
+        }
+        fn check_tweak(&self, _: &Hash, _: Hash, _: &Hash, _: bool) -> bool {
+            false
+        }
+        fn verify_batch(
+            &self,
+            count: usize,
+            check: &(dyn Fn(usize) -> Result<(), Error> + Sync),
+        ) -> Result<(), Error> {
+            self.counts.lock().unwrap().push(count);
+            for i in 0..count {
+                check(i)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn outpoint(tag: u8) -> OutPoint {
+        OutPoint {
+            txid: [tag; 32],
+            vout: 0,
+        }
+    }
+
+    fn view_with(coins: &[(u8, Vec<u8>)]) -> MockView {
+        let mut view = MockView::default();
+        for (tag, script) in coins {
+            view.coins.insert(
+                outpoint(*tag),
+                Coin {
+                    sats: 1_000,
+                    height: 10,
+                    coinbase: false,
+                    script: script.clone(),
+                },
+            );
+        }
+        view
+    }
+
+    fn spend_tx(keys: &[OutPoint]) -> Vec<u8> {
+        let ins: Vec<(OutPoint, &[u8], u32)> =
+            keys.iter().map(|k| (*k, &[][..], u32::MAX)).collect();
+        encode_tx(2, &ins, &[(1, &[OP_TRUE])])
+    }
+
+    #[test]
+    fn flattened_batch_covers_all_inputs_and_returns_lowest_input_error() {
+        let ctx = regtest_ctx(19);
+        // Inputs 1 and 3 fail with distinct errors; ascending flatten order
+        // must surface input 1's `EVAL_FALSE`, not input 3's stack error.
+        let view = view_with(&[
+            (0x01, vec![OP_TRUE]),
+            (0x02, vec![0x00]),
+            (0x03, vec![OP_TRUE]),
+            (0x04, vec![0x7c]),
+        ]);
+        let keys: Vec<OutPoint> = [0x01, 0x02, 0x03, 0x04].map(outpoint).to_vec();
+        let crypto = RecordingCrypto::new();
+        let raw = build_block(
+            &ctx,
+            &[
+                coinbase_tx(20, &[(5_000_000_000, &[OP_TRUE])]),
+                spend_tx(&keys),
+            ],
+        );
+        assert_eq!(
+            validate(&crypto, &raw, &ctx, &view),
+            Err(PrecheckError::Invalid("EVAL_FALSE"))
+        );
+        assert_eq!(*crypto.counts.lock().unwrap(), vec![4]);
+    }
+
+    #[test]
+    fn flattened_batch_spans_multiple_transactions() {
+        let ctx = regtest_ctx(19);
+        let view = view_with(&[
+            (0x01, vec![OP_TRUE]),
+            (0x02, vec![OP_TRUE]),
+            (0x03, vec![0x00]),
+        ]);
+        let crypto = RecordingCrypto::new();
+        let raw = build_block(
+            &ctx,
+            &[
+                coinbase_tx(20, &[(5_000_000_000, &[OP_TRUE])]),
+                spend_tx(&[outpoint(0x01)]),
+                spend_tx(&[outpoint(0x02), outpoint(0x03)]),
+            ],
+        );
+        assert_eq!(
+            validate(&crypto, &raw, &ctx, &view),
+            Err(PrecheckError::Invalid("EVAL_FALSE"))
+        );
+        assert_eq!(*crypto.counts.lock().unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn earlier_script_error_beats_later_deferred_error() {
+        let ctx = regtest_ctx(19);
+        // First tx has a bad script; second tx spends a missing coin, so its
+        // `deferred_err` must lose to the earlier script error.
+        let view = view_with(&[(0x01, vec![0x00])]);
+        let crypto = RecordingCrypto::new();
+        let raw = build_block(
+            &ctx,
+            &[
+                coinbase_tx(20, &[(5_000_000_000, &[OP_TRUE])]),
+                spend_tx(&[outpoint(0x01)]),
+                spend_tx(&[outpoint(0x99)]),
+            ],
+        );
+        assert_eq!(
+            validate(&crypto, &raw, &ctx, &view),
+            Err(PrecheckError::Invalid("EVAL_FALSE"))
+        );
+        assert_eq!(*crypto.counts.lock().unwrap(), vec![1]);
     }
 }
