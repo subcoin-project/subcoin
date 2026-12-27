@@ -7,20 +7,20 @@ use crate::btc::{flags::Network, genesis_hash};
 use crate::{Meta, Result, codec, require, sc};
 
 const BUSY_TIMEOUT_MS: u32 = 5_000;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const RULES: &str = "regtest-v31-plain";
 const FLOOR: i64 = 0;
 const MAINNET: &str = "mainnet-v31";
 const REGTEST: &str = "regtest-v31";
 
-const TABLES: [(&str, &str); 7] = [
+const TABLES: [(&str, &str); 8] = [
     (
         "active",
         "CREATE TABLE active (height INTEGER PRIMARY KEY NOT NULL CHECK (height BETWEEN 0 AND 2147483647), mtp INTEGER NOT NULL DEFAULT 0 CHECK (mtp BETWEEN 0 AND 4294967295), hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32)) STRICT",
     ),
     (
         "blocks",
-        "CREATE TABLE blocks (hash BLOB PRIMARY KEY NOT NULL CHECK (length(hash) = 32), admission INTEGER NOT NULL UNIQUE CHECK (admission >= 1), parent BLOB NOT NULL CHECK (length(parent) = 32), tip BLOB NOT NULL CHECK (length(tip) = 68), body BLOB NOT NULL, undo BLOB NOT NULL, overwrite INTEGER NOT NULL DEFAULT 0 CHECK (overwrite IN (0,1)), rebuilt INTEGER NOT NULL DEFAULT 0 CHECK(rebuilt IN (0,1)), pruned INTEGER NOT NULL DEFAULT 0 CHECK ((pruned = 0 AND length(body) BETWEEN 81 AND 4000000 AND length(undo) BETWEEN 4 AND 300000000) OR (pruned = 1 AND length(body) = 80 AND length(undo) = 0))) STRICT",
+        "CREATE TABLE blocks (hash BLOB PRIMARY KEY NOT NULL CHECK (length(hash) = 32), admission INTEGER NOT NULL UNIQUE CHECK (admission >= 1), height INTEGER NOT NULL DEFAULT 0 CHECK (height BETWEEN 0 AND 2147483647), parent BLOB NOT NULL CHECK (length(parent) = 32), tip BLOB NOT NULL CHECK (length(tip) = 68), header BLOB NOT NULL DEFAULT X'' CHECK (length(header) IN (0, 80)), lineage_ctx BLOB NOT NULL DEFAULT X'' CHECK (length(lineage_ctx) IN (0, 85)), body BLOB NOT NULL DEFAULT X'', undo BLOB NOT NULL DEFAULT X'', body_seg INTEGER NOT NULL DEFAULT 0 CHECK (body_seg >= 0), body_off INTEGER NOT NULL DEFAULT 0 CHECK (body_off >= 0), body_len INTEGER NOT NULL DEFAULT 0 CHECK (body_len BETWEEN 0 AND 4000000), body_sha BLOB NOT NULL DEFAULT X'' CHECK (length(body_sha) IN (0, 32)), undo_seg INTEGER NOT NULL DEFAULT 0 CHECK (undo_seg >= 0), undo_off INTEGER NOT NULL DEFAULT 0 CHECK (undo_off >= 0), undo_len INTEGER NOT NULL DEFAULT 0 CHECK (undo_len BETWEEN 0 AND 300000000), undo_sha BLOB NOT NULL DEFAULT X'' CHECK (length(undo_sha) IN (0, 32)), overwrite INTEGER NOT NULL DEFAULT 0 CHECK (overwrite IN (0,1)), rebuilt INTEGER NOT NULL DEFAULT 0 CHECK(rebuilt IN (0,1)), pruned INTEGER NOT NULL DEFAULT 0 CHECK ((pruned = 0 AND ((body_seg >= 1 AND body_len BETWEEN 81 AND 4000000 AND length(body_sha) = 32 AND undo_seg >= 1 AND undo_len BETWEEN 4 AND 300000000 AND length(undo_sha) = 32 AND length(body) = 0 AND length(undo) = 0 AND length(header) = 80 AND length(lineage_ctx) = 85) OR (body_seg = 0 AND undo_seg = 0 AND body_len = 0 AND undo_len = 0 AND length(body_sha) = 0 AND length(undo_sha) = 0 AND length(header) = 0 AND length(lineage_ctx) = 0 AND length(body) BETWEEN 81 AND 4000000 AND length(undo) BETWEEN 4 AND 300000000))) OR (pruned = 1 AND body_seg = 0 AND body_off = 0 AND body_len = 0 AND length(body_sha) = 0 AND undo_seg = 0 AND undo_off = 0 AND undo_len = 0 AND length(undo_sha) = 0 AND length(body) = 0 AND length(undo) = 0 AND length(header) = 80 AND length(lineage_ctx) = 85))) STRICT",
     ),
     (
         "coins",
@@ -28,7 +28,7 @@ const TABLES: [(&str, &str); 7] = [
     ),
     (
         "meta",
-        "CREATE TABLE meta (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), version INTEGER NOT NULL CHECK (version = 5), rules TEXT NOT NULL CHECK (rules IN ('regtest-v31-plain','mainnet-v31','regtest-v31')), genesis BLOB NOT NULL CHECK (length(genesis) = 32), boot BLOB NOT NULL CHECK (length(boot) = 8), generation BLOB NOT NULL CHECK (length(generation) = 8), tip BLOB NOT NULL CHECK (length(tip) = 68), seq BLOB NOT NULL CHECK (length(seq) = 8), retired BLOB NOT NULL CHECK (length(retired) = 8), floor INTEGER NOT NULL CHECK (floor BETWEEN 0 AND 2147483647), namespace BLOB NOT NULL CHECK (length(namespace) = 8), coins_synced INTEGER NOT NULL DEFAULT 1 CHECK (coins_synced IN (0, 1))) STRICT",
+        "CREATE TABLE meta (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), version INTEGER NOT NULL CHECK (version = 6), rules TEXT NOT NULL CHECK (rules IN ('regtest-v31-plain','mainnet-v31','regtest-v31')), genesis BLOB NOT NULL CHECK (length(genesis) = 32), boot BLOB NOT NULL CHECK (length(boot) = 8), generation BLOB NOT NULL CHECK (length(generation) = 8), tip BLOB NOT NULL CHECK (length(tip) = 68), seq BLOB NOT NULL CHECK (length(seq) = 8), retired BLOB NOT NULL CHECK (length(retired) = 8), floor INTEGER NOT NULL CHECK (floor BETWEEN 0 AND 2147483647), namespace BLOB NOT NULL CHECK (length(namespace) = 8), coins_synced INTEGER NOT NULL DEFAULT 1 CHECK (coins_synced IN (0, 1)), coins_height INTEGER NOT NULL DEFAULT 0 CHECK (coins_height BETWEEN 0 AND 2147483647), coins_hash BLOB NOT NULL CHECK (length(coins_hash) = 32), next_body_seg INTEGER NOT NULL DEFAULT 1 CHECK (next_body_seg >= 1), next_undo_seg INTEGER NOT NULL DEFAULT 1 CHECK (next_undo_seg >= 1)) STRICT",
     ),
     (
         "outcomes",
@@ -39,16 +39,27 @@ const TABLES: [(&str, &str); 7] = [
         "CREATE TABLE pending (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1), request BLOB NOT NULL CHECK (length(request) = 117)) STRICT",
     ),
     (
+        "segments",
+        "CREATE TABLE segments (kind INTEGER NOT NULL CHECK (kind IN (0, 1)), id INTEGER NOT NULL CHECK (id >= 1), live_refs INTEGER NOT NULL CHECK (live_refs >= 0), committed_end INTEGER NOT NULL CHECK (committed_end >= 0), sealed INTEGER NOT NULL DEFAULT 0 CHECK (sealed IN (0, 1)), PRIMARY KEY (kind, id)) STRICT",
+    ),
+    (
         "staging",
-        "CREATE TABLE staging (job BLOB NOT NULL CHECK (length(job) = 8), cursor INTEGER NOT NULL CHECK (cursor BETWEEN 0 AND 254), base BLOB NOT NULL CHECK (length(base) = 68), generation BLOB NOT NULL CHECK (length(generation) = 8), target BLOB NOT NULL CHECK (length(target) = 32), hash BLOB NOT NULL CHECK (length(hash) = 32), delta BLOB NOT NULL CHECK (length(delta) BETWEEN 52 AND 460), PRIMARY KEY (job, cursor)) STRICT",
+        "CREATE TABLE staging (job BLOB NOT NULL CHECK (length(job) = 8), cursor INTEGER NOT NULL CHECK (cursor >= 0), base BLOB NOT NULL CHECK (length(base) = 68), generation BLOB NOT NULL CHECK (length(generation) = 8), target BLOB NOT NULL CHECK (length(target) = 32), hash BLOB NOT NULL CHECK (length(hash) = 32), delta BLOB NOT NULL CHECK (length(delta) BETWEEN 52 AND 460), PRIMARY KEY (job, cursor)) STRICT",
     ),
 ];
 
-const AUTOINDEXES: [(&str, &str); 5] = [
+const EXPLICIT_INDEXES: [(&str, &str, &str); 1] = [(
+    "blocks_height_idx",
+    "blocks",
+    "CREATE INDEX blocks_height_idx ON blocks(height)",
+)];
+
+const AUTOINDEXES: [(&str, &str); 6] = [
     ("sqlite_autoindex_active_1", "active"),
     ("sqlite_autoindex_blocks_1", "blocks"),
     ("sqlite_autoindex_blocks_2", "blocks"),
     ("sqlite_autoindex_outcomes_1", "outcomes"),
+    ("sqlite_autoindex_segments_1", "segments"),
     ("sqlite_autoindex_staging_1", "staging"),
 ];
 
@@ -120,9 +131,9 @@ pub(crate) fn connect(path: &Path, fresh: bool, read_only: bool) -> Result<Conne
     Ok(db)
 }
 
-const DEFAULT_MMAP_BYTES: u64 = 34_359_738_368;
-const DEFAULT_CACHE_KIB: u64 = 8_388_608;
-const DEFAULT_READER_CACHE_KIB: u64 = 262_144;
+const DEFAULT_MMAP_BYTES: u64 = 1_073_741_824;
+const DEFAULT_CACHE_KIB: u64 = 131_072;
+const DEFAULT_READER_CACHE_KIB: u64 = 16_384;
 const DEFAULT_WAL_MIB: u64 = 512;
 const MAX_MMAP_BYTES: u64 = 137_438_953_472;
 const MAX_CACHE_KIB: u64 = 67_108_864;
@@ -192,14 +203,17 @@ pub(crate) fn initialize(
     for (_, ddl) in TABLES {
         db.execute(ddl, [])?;
     }
+    for (_, _, ddl) in EXPLICIT_INDEXES {
+        db.execute(ddl, [])?;
+    }
 
     let zero = 0u64.to_be_bytes();
     let one = 1u64.to_be_bytes();
     let tip = codec::tip(&genesis);
 
     db.execute(
-        "INSERT INTO meta (id, version, rules, genesis, boot, generation, tip, seq, retired, floor, namespace) \
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO meta (id, version, rules, genesis, boot, generation, tip, seq, retired, floor, namespace, coins_synced, coins_height, coins_hash, next_body_seg, next_undo_seg) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?3, 1, 1)",
         params![
             SCHEMA_VERSION,
             rules,
@@ -229,10 +243,11 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
     require(dbs.len() == 1 && dbs[0] == "main")?;
 
     let mut stmt = db.prepare(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT 14",
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT 20",
     )?;
     let mut rows = stmt.query([])?;
     let mut seen_tables = Vec::with_capacity(TABLES.len());
+    let mut seen_explicit = Vec::with_capacity(EXPLICIT_INDEXES.len());
     let mut seen_indexes = Vec::with_capacity(AUTOINDEXES.len());
 
     while let Some(row) = rows.next()? {
@@ -249,8 +264,11 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
                 seen_tables.push((name, ddl));
             }
             "index" => {
-                require(sql.is_none())?;
-                seen_indexes.push((name, tbl_name));
+                if let Some(ddl) = sql {
+                    seen_explicit.push((name, tbl_name, ddl));
+                } else {
+                    seen_indexes.push((name, tbl_name));
+                }
             }
             _ => return Err(sc::Fault::Corrupt.into()),
         }
@@ -259,6 +277,11 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
     require(seen_tables.len() == TABLES.len())?;
     for ((name, ddl), (expected_name, expected_ddl)) in seen_tables.iter().zip(TABLES) {
         require(name == expected_name && ddl == expected_ddl)?;
+    }
+
+    require(seen_explicit.len() == EXPLICIT_INDEXES.len())?;
+    for ((name, tbl, ddl), (en, et, ed)) in seen_explicit.iter().zip(EXPLICIT_INDEXES) {
+        require(name == en && tbl == et && ddl == ed)?;
     }
 
     require(seen_indexes.len() == AUTOINDEXES.len())?;
@@ -271,7 +294,7 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
 
 pub(crate) fn meta(db: &Connection) -> Result<Meta> {
     let mut stmt = db.prepare_cached(
-        "SELECT id, version, rules, genesis, boot, generation, tip, seq, retired, floor, namespace, coins_synced \
+        "SELECT id, version, rules, genesis, boot, generation, tip, seq, retired, floor, namespace, coins_synced, coins_height, coins_hash \
          FROM meta",
     )?;
     let mut rows = stmt.query([])?;
@@ -291,13 +314,17 @@ pub(crate) fn meta(db: &Connection) -> Result<Meta> {
     let floor: i64 = row.get(9)?;
     let namespace: Vec<u8> = row.get(10)?;
     let coins_synced: i64 = row.get(11)?;
+    let coins_height_raw: i64 = row.get(12)?;
+    let coins_hash_raw: Vec<u8> = row.get(13)?;
 
     require(rows.next()?.is_none())?;
     drop(rows);
     drop(stmt);
 
     require(id == 1)?;
-    require(version == SCHEMA_VERSION)?;
+    if version != SCHEMA_VERSION {
+        return Err(sc::Fault::Unsupported.into());
+    }
     require(coins_synced == 0 || coins_synced == 1)?;
     let coins_synced = coins_synced == 1;
     let network = match rules.as_str() {
@@ -317,10 +344,19 @@ pub(crate) fn meta(db: &Connection) -> Result<Meta> {
     let boot = codec::num(&boot)?;
     let generation = codec::num(&generation)?;
     let tip = codec::parse_tip(&tip)?;
-    require((0..=i64::from(tip.height.saturating_sub(sc::retention::RETAIN))).contains(&floor))?;
+    // Floor must stay strictly below active tip once pruned (allows shorter-heavier reorgs where floor > tip - RETAIN).
+    require(floor == 0 || (1..=i64::from(tip.height.saturating_sub(1))).contains(&floor))?;
     let seq = codec::num(&seq)?;
     let retired = codec::num(&retired)?;
     let namespace = codec::num(&namespace)?;
+    let coins_height = u32::try_from(coins_height_raw).map_err(|_| sc::Fault::Corrupt)?;
+    let coins_hash: crate::btc::Hash = coins_hash_raw.try_into().map_err(|_| sc::Fault::Corrupt)?;
+    if network.is_some() {
+        require(coins_height <= tip.height)?;
+        if coins_synced {
+            require(coins_height == tip.height && coins_hash == tip.hash)?;
+        }
+    }
 
     require(generation >= 1)?;
     if network.is_some() {
@@ -373,6 +409,8 @@ pub(crate) fn meta(db: &Connection) -> Result<Meta> {
         retired,
         namespace,
         coins_synced,
+        coins_height,
+        coins_hash,
     })
 }
 

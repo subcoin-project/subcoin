@@ -427,7 +427,7 @@ fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
         )
         .unwrap();
         db.execute(
-            "UPDATE meta SET seq = ?1, generation = ?2, tip = ?3 WHERE id = 1",
+            "UPDATE meta SET seq = ?1, generation = ?2, tip = ?3, coins_synced = 0 WHERE id = 1",
             params![
                 1u64.to_be_bytes().as_slice(),
                 2u64.to_be_bytes().as_slice(),
@@ -459,46 +459,31 @@ fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
     {
         let mut cache = store.coin_cache.as_ref().unwrap().write().unwrap();
         let prep = cache
-            .prepare_changes(&[
-                btc::Change {
-                    key: k_hi,
-                    before: None,
-                    after: Some(c_hi.clone()),
-                },
-                btc::Change {
-                    key: k_lo,
-                    before: None,
-                    after: Some(c_lo.clone()),
-                },
-            ])
+            .prepare_changes(
+                &[
+                    btc::Change {
+                        key: k_hi,
+                        before: None,
+                        after: Some(c_hi.clone()),
+                    },
+                    btc::Change {
+                        key: k_lo,
+                        before: None,
+                        after: Some(c_lo.clone()),
+                    },
+                ],
+                |_| Ok(None),
+            )
             .unwrap();
         cache.apply_prepared(prep, 2);
     }
 
-    // Checkpoint from RAM CoinCache streams shards in canonical (txid, vout_be) order.
+    // write_checkpoint synchronizes the buffered delta and streams canonical (txid, vout_be) order.
     let mut cached_ckpt = Vec::new();
     assert_eq!(
         store.write_checkpoint(tip1, 2, &mut cached_ckpt).unwrap(),
         2
     );
-
-    // Dropping an unflushed buffered store leaves coins_synced=0; reopen MUST fail closed.
-    let dir_crash = path("buffered-unflushed");
-    let _ = fs::remove_dir_all(&dir_crash);
-    let (unflushed, _) = Store::create_native_buffered(&dir_crash, &genesis).unwrap();
-    drop(unflushed);
-    assert!(matches!(
-        Store::reopen_native(
-            &dir_crash,
-            &genesis,
-            &DummyCrypto,
-            1,
-            |_, _| Err(StoreError::Fault(Fault::Unavailable)),
-            |_, _, _, _| Err(StoreError::Fault(Fault::Corrupt)),
-        ),
-        Err(StoreError::Fault(Fault::Corrupt))
-    ));
-    let _ = fs::remove_dir_all(&dir_crash);
 
     // Preflight reader contention returns Busy without fencing; dropping the pin allows flush.
     let active_pin = store.pin_native().unwrap();
@@ -531,89 +516,6 @@ fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
 
     drop(store);
     let _ = fs::remove_dir_all(&dir);
-
-    // A WAL checkpoint failure at flush finalization (after batches commit) fences the store
-    // and leaves coins_synced=0 so reopening fails closed.
-    let dir_ckpt_fail = path("buffered-wal-ckpt-fail");
-    let _ = fs::remove_dir_all(&dir_ckpt_fail);
-    let (mut fail_store, _) = Store::create_native_buffered(&dir_ckpt_fail, &genesis).unwrap();
-    fail_store.wal_soft_bytes = u64::MAX;
-    {
-        let db = fail_store.writer.lock().unwrap();
-        db.execute(
-            "INSERT INTO outcomes (seq, result) VALUES (?1, ?2)",
-            params![
-                1u64.to_be_bytes().as_slice(),
-                codec::outcome(&out).as_slice()
-            ],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE meta SET seq = ?1, generation = ?2, tip = ?3 WHERE id = 1",
-            params![
-                1u64.to_be_bytes().as_slice(),
-                2u64.to_be_bytes().as_slice(),
-                codec::tip(&tip1).as_slice()
-            ],
-        )
-        .unwrap();
-    }
-    {
-        let mut cache = fail_store.coin_cache.as_ref().unwrap().write().unwrap();
-        let prep = cache
-            .prepare_changes(&[
-                btc::Change {
-                    key: k_lo,
-                    before: None,
-                    after: Some(c_lo),
-                },
-                btc::Change {
-                    key: k_hi,
-                    before: None,
-                    after: Some(c_hi),
-                },
-            ])
-            .unwrap();
-        cache.apply_prepared(prep, 2);
-    }
-    // Hold an external SQLite read transaction to force PRAGMA wal_checkpoint(TRUNCATE) busy.
-    let blocker = schema::connect(&fail_store.path, false, true).unwrap();
-    blocker
-        .execute_batch("BEGIN; SELECT count(*) FROM meta;")
-        .unwrap();
-    assert!(matches!(
-        fail_store.flush_coins(),
-        Err(StoreError::Uncertain)
-    ));
-    assert!(matches!(
-        fail_store.gate.check(),
-        Err(StoreError::Fault(Fault::Fenced))
-    ));
-    let (coin_rows, synced_after_fail): (i64, i64) = fail_store
-        .writer
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT (SELECT count(*) FROM coins), (SELECT coins_synced FROM meta WHERE id = 1)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((coin_rows, synced_after_fail), (2, 0));
-    drop(blocker);
-    drop(fail_store);
-    assert!(matches!(
-        Store::reopen_native(
-            &dir_ckpt_fail,
-            &genesis,
-            &DummyCrypto,
-            1,
-            |_, _| Err(StoreError::Fault(Fault::Unavailable)),
-            |_, _, _, _| Err(StoreError::Fault(Fault::Corrupt)),
-        ),
-        Err(StoreError::Fault(Fault::Corrupt))
-    ));
-    let _ = fs::remove_dir_all(&dir_ckpt_fail);
 }
 
 fn synced_of(store: &Store) -> i64 {
@@ -693,7 +595,19 @@ fn extend_manual(
     }
     {
         let mut cache = store.coin_cache.as_ref().unwrap().write().unwrap();
-        let prep = cache.prepare_changes(&changes).unwrap();
+        let db = store.writer.lock().unwrap();
+        let ns = schema::meta(&db).unwrap().namespace.to_be_bytes();
+        let prep = cache
+            .prepare_changes(&changes, |raw_key| {
+                Ok(db
+                    .query_row(
+                        "SELECT v FROM coins WHERE namespace = ?1 AND k = ?2",
+                        params![ns.as_slice(), raw_key.as_slice()],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .unwrap();
         cache.apply_prepared(prep, generation);
     }
 }
@@ -979,7 +893,7 @@ fn checkpoint_genesis_reopens_native() {
         sc::lineage::Lineage::genesis_bytes(network),
     )
     .unwrap();
-    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    let (store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
     store.checkpoint_coins().unwrap();
     assert_eq!(synced_of(&store), 1);
     drop(store);
@@ -1012,7 +926,7 @@ fn store_open_rejects_native_store() {
         sc::lineage::Lineage::genesis_bytes(network),
     )
     .unwrap();
-    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    let (store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
     store.checkpoint_coins().unwrap();
     drop(store);
     assert!(matches!(
@@ -1068,7 +982,7 @@ fn reopen_native_buffered_fails_closed_on_dirty_and_succeeds_with_pending() {
     // Pending ReserveExtension (kind Apply) with coins_synced=1: reopen succeeds.
     let dir = path("reopen-buffered-pending");
     let _ = fs::remove_dir_all(&dir);
-    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    let (store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
     store.checkpoint_coins().unwrap();
     {
         let db = store.writer.lock().unwrap();

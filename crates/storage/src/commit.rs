@@ -1,15 +1,17 @@
 use rusqlite::{Connection, params};
 
+use crate::segments::{SegmentKind, SegmentStore};
 use crate::{Meta, Result, apply, codec, require, sc};
 
 const MAX_OUTCOMES: u64 = 4096;
 
 pub(crate) fn execute(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     write: &sc::Write,
     skip_coins: bool,
-) -> Result<sc::ResultKind> {
+) -> Result<(sc::ResultKind, Vec<(SegmentKind, u64)>)> {
     require(m.boot != 0)?;
     require(m.generation != 0)?;
     require(m.retired <= m.seq)?;
@@ -19,53 +21,47 @@ pub(crate) fn execute(
         return Err(sc::Fault::Fenced.into());
     }
 
+    let mut dead_segments = Vec::new();
     let req = ticket.request;
-    match write {
+    let res = match write {
         sc::Write::ReserveExtension(p) => {
             require(m.network == Some(*p.payload()))?;
-            if skip_coins && !matches!(req.kind, sc::Kind::Apply | sc::Kind::Prune) {
-                return Err(sc::Fault::Unsupported.into());
-            }
             require(matches!(
                 req.kind,
                 sc::Kind::Apply | sc::Kind::Catalog | sc::Kind::Stage | sc::Kind::Prune
             ))?;
-            reserve(db, m, req)
+            reserve(db, m, req)?
         }
         sc::Write::Prune(p) => {
             require(m.network.is_some())?;
             check_kind(req.kind, sc::Kind::Prune)?;
             check_current(req, m)?;
             terminal(db, m, req, sc::Kind::Prune, || {
-                crate::prune::apply(db, m, req, *p.payload())?;
+                dead_segments = crate::prune::apply(db, m, req, *p.payload())?;
                 Ok((m.generation, m.tip))
-            })
+            })?
         }
         sc::Write::AdvanceBranch(p) => {
-            if skip_coins {
-                return Err(sc::Fault::Unsupported.into());
-            }
-            require(m.network == Some(p.payload().network))?;
+            require(m.network == Some(p.payload().network) && m.coins_synced)?;
             check_kind(req.kind, sc::Kind::Stage)?;
             check_current(req, m)?;
             terminal(db, m, req, sc::Kind::Stage, || {
-                crate::native_stage::stage(db, m, req, p.payload())?;
+                crate::native_stage::stage(db, segs, m, req, p.payload())?;
                 Ok((m.generation, m.tip))
-            })
+            })?
         }
         sc::Write::Extend(p) => {
             if p.payload().branch.is_some() {
-                if skip_coins {
-                    return Err(sc::Fault::Unsupported.into());
-                }
                 require(
                     m.network == Some(p.payload().network)
+                        && m.coins_synced
                         && matches!(req.kind, sc::Kind::Apply | sc::Kind::Catalog),
                 )?;
                 check_current(req, m)?;
-                return terminal(db, m, req, req.kind, || {
+                let out = terminal(db, m, req, req.kind, || {
                     let (generation, tip) = crate::native_publish::apply_admission(
                         db,
+                        segs,
                         m,
                         p.payload(),
                         req.kind,
@@ -78,22 +74,23 @@ pub(crate) fn execute(
                     };
                     require(tip == expected && Some(generation) == m.generation.checked_add(1))?;
                     Ok((generation, tip))
-                });
+                })?;
+                return Ok((out, dead_segments));
             }
             check_kind(req.kind, sc::Kind::Apply)?;
             check_current(req, m)?;
             terminal(db, m, req, sc::Kind::Apply, || {
                 if skip_coins {
-                    crate::append::publish_metadata(db, m, p.payload())
+                    crate::append::publish_metadata(db, segs, m, p.payload())
                 } else {
-                    crate::append::publish(db, m, p.payload())
+                    crate::append::publish(db, segs, m, p.payload())
                 }
-            })
+            })?
         }
         _ if m.network.is_some() && !matches!(write, sc::Write::Cancel(_)) => {
-            Err(sc::Fault::Unsupported.into())
+            return Err(sc::Fault::Unsupported.into());
         }
-        sc::Write::Reserve(_) => reserve(db, m, req),
+        sc::Write::Reserve(_) => reserve(db, m, req)?,
         sc::Write::Apply(permit) => {
             check_kind(req.kind, sc::Kind::Apply)?;
             check_current(req, m)?;
@@ -105,7 +102,7 @@ pub(crate) fn execute(
                     new_generation == expected_gen && new_tip == expected_tip && new_tip != m.tip,
                 )?;
                 Ok((new_generation, new_tip))
-            })
+            })?
         }
         sc::Write::Catalog(_) => {
             check_kind(req.kind, sc::Kind::Catalog)?;
@@ -115,7 +112,7 @@ pub(crate) fn execute(
                 let (new_generation, new_tip) = apply::publish(db, m, write)?;
                 require(new_generation == expected_gen && new_tip == m.tip)?;
                 Ok((new_generation, new_tip))
-            })
+            })?
         }
         sc::Write::Stage(_) => {
             check_kind(req.kind, sc::Kind::Stage)?;
@@ -124,7 +121,7 @@ pub(crate) fn execute(
                 let (new_generation, new_tip) = apply::publish(db, m, write)?;
                 require(new_generation == m.generation && new_tip == m.tip)?;
                 Ok((new_generation, new_tip))
-            })
+            })?
         }
         sc::Write::Cancel(permit) => {
             check_reservable_kind(req.kind)?;
@@ -144,9 +141,10 @@ pub(crate) fn execute(
                     db.execute("DELETE FROM staging", [])?;
                 }
                 Ok((m.generation, m.tip))
-            })
+            })?
         }
-    }
+    };
+    Ok((res, dead_segments))
 }
 
 fn reserve(db: &Connection, m: Meta, req: sc::Request) -> Result<sc::ResultKind> {

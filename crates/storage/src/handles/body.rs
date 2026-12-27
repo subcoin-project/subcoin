@@ -2,16 +2,13 @@
 use super::{
     Connection, Meta, Pin, Result, Store, StoreError, btc, read, require, sc, schema, utxo,
 };
-use crate::{codec, prune};
+use crate::{codec, prune, segments};
 use btc::flags::Network;
-use sc::{
-    Fault, peer_read,
-    retention::{RETAIN, oldest_required},
-};
+use sc::{Fault, peer_read, retention::oldest_required};
 
 fn checked_floor(db: &Connection, m: Meta) -> Result<u32> {
     let floor = prune::floor(db)?;
-    require(floor <= m.tip.height.saturating_sub(RETAIN))?;
+    require(floor == 0 || floor < m.tip.height)?;
     require(read::header(db, m, m.tip.height)? == Some(m.tip.hash))?;
     Ok(floor)
 }
@@ -19,19 +16,21 @@ fn checked_floor(db: &Connection, m: Meta) -> Result<u32> {
 fn read_retained_body(pin: &Pin, height: u32, hash: btc::Hash, audit: bool) -> Result<Vec<u8>> {
     pin.check()?;
     let mut stmt = pin.db().prepare_cached(
-        "SELECT b.tip,b.parent,b.body,CASE WHEN ?3 THEN b.undo END
+        "SELECT b.tip, b.parent
          FROM active a JOIN blocks b ON b.hash=a.hash
          JOIN active p ON p.height=a.height-1 AND p.hash=b.parent
          WHERE a.height=?1 AND a.hash=?2 AND b.pruned=0
            AND length(b.tip)=68 AND length(b.parent)=32
-           AND length(b.body) BETWEEN 81 AND 4000000
-           AND length(b.undo) BETWEEN 4 AND 300000000",
+           AND b.body_len BETWEEN 81 AND 4000000
+           AND b.undo_len BETWEEN 4 AND 300000000",
     )?;
-    let mut rows = stmt.query(rusqlite::params![height, hash.as_slice(), audit])?;
+    let mut rows = stmt.query(rusqlite::params![height, hash.as_slice()])?;
     let row = rows.next()?.ok_or(Fault::Corrupt)?;
     let tip = codec::parse_tip(&row.get::<_, [u8; 68]>(0)?)?;
     let parent: btc::Hash = row.get(1)?;
-    let body: Vec<u8> = row.get(2)?;
+    drop(rows);
+    drop(stmt);
+    let body = segments::read_block_body(pin.db(), pin.segs(), &hash)?;
     require(
         tip.height == height && tip.hash == hash && body.get(4..36) == Some(parent.as_slice()),
     )?;
@@ -39,8 +38,8 @@ fn read_retained_body(pin: &Pin, height: u32, hash: btc::Hash, audit: bool) -> R
         require(tip == pin.meta.tip)?;
     }
     if audit {
-        // Connect and cold recovery compare the actual changes. Recheck decodability before advertising.
-        utxo::parse_changes(row.get_ref(3)?.as_blob().map_err(|_| Fault::Corrupt)?)?;
+        let undo = segments::read_block_undo(pin.db(), pin.segs(), &hash)?;
+        utxo::parse_changes(&undo)?;
     }
     Ok(body)
 }
@@ -65,19 +64,23 @@ impl Store {
                 return Err(Fault::Stale.into());
             }
             let floor = checked_floor(&db, m)?;
+            let start = oldest_required(tip.height)
+                .max(floor.saturating_add(1))
+                .max(1);
+            let expected = if tip.height >= start {
+                tip.height - start + 1
+            } else {
+                0
+            };
             let (count, height): (u32, Option<u32>) = db.query_row(
                 "SELECT count(*),max(CASE WHEN a.hash=?3 THEN a.height END)
                  FROM active a JOIN blocks b ON b.hash=a.hash
                  JOIN active p ON p.height=a.height-1 AND p.hash=b.parent
                  WHERE a.height BETWEEN ?1 AND ?2 AND b.pruned=0",
-                rusqlite::params![
-                    oldest_required(tip.height).max(1),
-                    tip.height,
-                    hash.as_slice()
-                ],
+                rusqlite::params![start, tip.height, hash.as_slice()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            require(count == tip.height.min(RETAIN))?;
+            require(count == expected)?;
             Ok((floor, height))
         })
     }
@@ -109,14 +112,18 @@ impl Store {
         tip: sc::Tip,
         generation: u64,
     ) -> Result<u32> {
-        self.peer_pin(tip, generation, |pin, _| {
+        self.peer_pin(tip, generation, |pin, floor| {
+            let start = oldest_required(tip.height)
+                .max(floor.saturating_add(1))
+                .max(1);
             let mut hash = tip.hash;
-            // Genesis has no stored undo. Walk at most 288 linked bodies, one at a time.
-            for height in (oldest_required(tip.height).max(1)..=tip.height).rev() {
+            let mut count = 0u32;
+            for height in (start..=tip.height).rev() {
                 let raw = read_retained_body(pin, height, hash, true)?;
                 hash = peer_read::check_body(crypto, &raw, hash)?.prev_block();
+                count += 1;
             }
-            Ok(tip.height.min(RETAIN))
+            Ok(count)
         })
     }
 

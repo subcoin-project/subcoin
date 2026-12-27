@@ -6,7 +6,44 @@ use alloc::vec::Vec;
 use subcoin_consensus::{Crypto, Hash, flags::Network};
 
 use crate::batch_bounds;
-pub const MAX_STEPS: usize = batch_bounds::MAX_STEPS as usize;
+
+/// Maximum route steps across chained Verus-verified `batch_bounds` windows.
+pub const MAX_STEPS: usize = 1_000_000;
+
+fn total_batches(disconnect: u64, connect: u64) -> Option<u32> {
+    let steps = disconnect.checked_add(connect)?;
+    if steps == 0 || steps > MAX_STEPS as u64 {
+        return None;
+    }
+    let count = ((steps - 1) / batch_bounds::BATCH_SIZE) + 1;
+    u32::try_from(count).ok()
+}
+
+fn windowed_bounds(disconnect: u64, connect: u64, cursor: u64) -> Option<batch_bounds::Bounds> {
+    let total = u64::from(total_batches(disconnect, connect)?);
+    if cursor >= total {
+        return None;
+    }
+    let window_idx = cursor / batch_bounds::MAX_BATCHES;
+    let local_cursor = cursor % batch_bounds::MAX_BATCHES;
+    let win_start = window_idx.checked_mul(batch_bounds::MAX_STEPS)?;
+    let d_off = win_start.min(disconnect);
+    let win_d = disconnect
+        .saturating_sub(d_off)
+        .min(batch_bounds::MAX_STEPS);
+    let c_off = win_start.saturating_sub(disconnect);
+    let win_c = connect
+        .saturating_sub(c_off)
+        .min(batch_bounds::MAX_STEPS - win_d);
+    let local = batch_bounds::bounds(win_d, win_c, local_cursor)?;
+    Some(batch_bounds::Bounds {
+        disconnect_start: d_off.checked_add(local.disconnect_start)?,
+        disconnect_end: d_off.checked_add(local.disconnect_end)?,
+        connect_start: c_off.checked_add(local.connect_start)?,
+        connect_end: c_off.checked_add(local.connect_end)?,
+        final_chunk: cursor + 1 == total,
+    })
+}
 
 #[derive(Debug)]
 pub struct Batch {
@@ -33,14 +70,9 @@ impl Seal {
         if job <= 1 {
             return Err(Fault::Unsupported);
         }
-        let batches =
-            batch_bounds::batches(path.disconnect.len() as u64, path.connect.len() as u64)
-                .ok_or(Fault::Unsupported)?;
-        let seal = Self {
-            job,
-            plan,
-            batches: batches as u32,
-        };
+        let batches = total_batches(path.disconnect.len() as u64, path.connect.len() as u64)
+            .ok_or(Fault::Unsupported)?;
+        let seal = Self { job, plan, batches };
         seal.final_sequence()?;
         Ok(seal)
     }
@@ -79,7 +111,7 @@ impl Seal {
     pub(crate) fn batch(&self, request: Request, block: &Append) -> Result<Batch, Fault> {
         let cursor = self.cursor(request.sequence)?;
         let path = block.branch.as_ref().ok_or(Fault::Corrupt)?;
-        let window = batch_bounds::bounds(
+        let window = windowed_bounds(
             path.disconnect.len() as u64,
             path.connect.len() as u64,
             u64::from(cursor),

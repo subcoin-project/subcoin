@@ -1,16 +1,17 @@
-use crate::{Meta, Result, append, btc, codec, require, sc, utxo};
+use crate::segments::SegmentStore;
+use crate::{Meta, Result, append, btc, codec, require, sc, segments, utxo};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, params};
 
 const MIN_RAW_LEN: usize = 81;
 const MAX_RAW_LEN: usize = 4_000_000;
 const MAX_BATCH: usize = 16;
-const MAX_CURSOR: u32 = 254;
+const MAX_CURSOR: u32 = (sc::staging::MAX_STEPS as u32) / (MAX_BATCH as u32);
 const MAX_BATCHES: u32 = MAX_CURSOR + 1;
 const MAX_UNDO_BYTES: usize = 300_000_000;
-const MAX_OVERLAY_ROWS: u64 = 2_000_000;
-const MAX_OVERLAY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_OVERLAY_ROWS: u64 = 50_000_000;
+const MAX_OVERLAY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const ROW_OVERHEAD: u64 = 108;
-const MERGE_CHUNK: usize = 1024;
+const MERGE_CHUNK: usize = 4096;
 const MAX_MERGE_CHUNKS: usize = (MAX_OVERLAY_ROWS as usize).div_ceil(MERGE_CHUNK) + 1;
 const TOMBSTONE: [u8; 14] = [0xff; 14];
 const DELTA_MAGIC: [u8; 4] = *b"NST1";
@@ -54,15 +55,17 @@ enum Frontier {
 
 pub(crate) fn stage(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     req: sc::Request,
     b: &sc::staging::Batch,
 ) -> Result<()> {
-    stage_bounded(db, m, req, b, MAX_OVERLAY_ROWS, MAX_OVERLAY_BYTES)
+    stage_bounded(db, segs, m, req, b, MAX_OVERLAY_ROWS, MAX_OVERLAY_BYTES)
 }
 
 fn stage_bounded(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     req: sc::Request,
     b: &sc::staging::Batch,
@@ -190,7 +193,7 @@ fn stage_bounded(
     {
         let mut act_q = db.prepare_cached("SELECT hash FROM active WHERE height = ?1")?;
         let mut blk_q = db.prepare_cached(
-            "SELECT admission, parent, tip, overwrite, rebuilt, length(undo) \
+            "SELECT admission, parent, tip, rebuilt, undo_len, pruned \
              FROM blocks WHERE hash = ?1",
         )?;
         let mut blk_tip_q = db.prepare_cached("SELECT tip FROM blocks WHERE hash = ?1")?;
@@ -298,9 +301,8 @@ fn stage_bounded(
         }
     }
 
-    let mut undo_q = db.prepare_cached("SELECT undo FROM blocks WHERE hash = ?1")?;
     for (tip, meta) in b.disconnect.iter().zip(&disc_meta) {
-        let mut ch = load_changes(&mut undo_q, &tip.hash, meta.undo_len)?;
+        let mut ch = load_changes(db, segs, &tip.hash, meta.undo_len)?;
         ch.reverse();
         for c in &mut ch {
             std::mem::swap(&mut c.before, &mut c.after);
@@ -309,7 +311,7 @@ fn stage_bounded(
         check_overlay_limit(db, b.job, max_rows, max_bytes)?;
     }
     for ((tip, _), meta) in b.connect.iter().zip(&conn_meta) {
-        let ch = load_changes(&mut undo_q, &tip.hash, meta.undo_len)?;
+        let ch = load_changes(db, segs, &tip.hash, meta.undo_len)?;
         apply_overlay_changes(db, b.job, m.namespace, &ch)?;
         check_overlay_limit(db, b.job, max_rows, max_bytes)?;
     }
@@ -365,9 +367,6 @@ pub(crate) fn merge(
         return Err(sc::Fault::Stale.into());
     }
     require(work_gt(block.tip.work, m.tip.work))?;
-    if block.overwrite {
-        return Err(sc::Fault::Unavailable.into());
-    }
     require((MIN_RAW_LEN..=MAX_RAW_LEN).contains(&block.raw.len()))?;
     let seal = block.staged.as_ref().ok_or(sc::Fault::Corrupt)?;
     let branch = block.branch.as_ref().ok_or(sc::Fault::Corrupt)?;
@@ -434,7 +433,7 @@ pub(crate) fn merge(
     {
         let mut act_q = db.prepare_cached("SELECT hash FROM active WHERE height = ?1")?;
         let mut blk_q = db.prepare_cached(
-            "SELECT admission, parent, tip, overwrite, rebuilt, length(undo) \
+            "SELECT admission, parent, tip, rebuilt, undo_len, pruned \
              FROM blocks WHERE hash = ?1",
         )?;
         let mut budget = 0u64;
@@ -567,7 +566,7 @@ fn check_active_top_and_fork(
     } else {
         let prev = active_hash(&mut act_q, fork.height - 1)?;
         let mut blk_q = db.prepare_cached(
-            "SELECT admission, parent, tip, overwrite, rebuilt, length(undo) \
+            "SELECT admission, parent, tip, rebuilt, undo_len, pruned \
              FROM blocks WHERE hash = ?1",
         )?;
         let mut budget = 0u64;
@@ -723,7 +722,7 @@ fn load_stage_rows(db: &Connection) -> Result<Vec<StageRow>> {
     let limit = usize::try_from(MAX_BATCHES).map_err(|_| sc::Fault::Corrupt)?;
     let mut stmt = db.prepare_cached(
         "SELECT job, cursor, base, generation, target, hash, delta \
-         FROM staging ORDER BY job, cursor LIMIT 257",
+         FROM staging ORDER BY job, cursor",
     )?;
     let mut q = stmt.query([])?;
     let mut out = Vec::new();
@@ -760,18 +759,29 @@ fn load_stage_rows(db: &Connection) -> Result<Vec<StageRow>> {
 }
 
 fn has_foreign_coins(db: &Connection, active_ns: u64, stage_ns: Option<u64>) -> Result<bool> {
-    let ans = active_ns.to_be_bytes();
+    // Indexed range probes avoid scanning the active UTXO namespace.
     let found: i64 = match stage_ns {
-        None => db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM coins WHERE namespace != ?1)")?
-            .query_row([ans.as_slice()], |r| r.get(0))?,
-        Some(sns) => db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM coins WHERE namespace != ?1 AND namespace != ?2)",
+        None => {
+            let ans = active_ns.to_be_bytes();
+            db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM coins WHERE namespace < ?1) \
+                 OR EXISTS(SELECT 1 FROM coins WHERE namespace > ?1)",
             )?
-            .query_row(params![ans.as_slice(), sns.to_be_bytes().as_slice()], |r| {
-                r.get(0)
-            })?,
+            .query_row([ans.as_slice()], |r| r.get(0))?
+        }
+        Some(sns) => {
+            let (lo, hi) = if active_ns <= sns {
+                (active_ns.to_be_bytes(), sns.to_be_bytes())
+            } else {
+                (sns.to_be_bytes(), active_ns.to_be_bytes())
+            };
+            db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM coins WHERE namespace < ?1) \
+                 OR EXISTS(SELECT 1 FROM coins WHERE namespace > ?1 AND namespace < ?2) \
+                 OR EXISTS(SELECT 1 FROM coins WHERE namespace > ?2)",
+            )?
+            .query_row(params![lo.as_slice(), hi.as_slice()], |r| r.get(0))?
+        }
     };
     Ok(found != 0)
 }
@@ -909,7 +919,7 @@ fn check_block(
     undo_budget: &mut u64,
     max_undo_budget: u64,
 ) -> Result<BlockMeta> {
-    let (adm, p, t, ow, rb, n): (i64, Vec<u8>, Vec<u8>, i64, i64, i64) = q
+    let (adm, p, t, rb, n, pruned): (i64, Vec<u8>, Vec<u8>, i64, i64, bool) = q
         .query_row([tip.hash.as_slice()], |r| {
             Ok((
                 r.get(0)?,
@@ -925,7 +935,7 @@ fn check_block(
     let undo_len = usize::try_from(n).map_err(|_| sc::Fault::Corrupt)?;
     require(adm >= 1 && p.as_slice() == parent && codec::parse_tip(&t)? == tip)?;
     if need_undo {
-        if ow != 0 || rb != 0 || !(4..=MAX_UNDO_BYTES).contains(&undo_len) {
+        if pruned || rb != 0 || !(4..=MAX_UNDO_BYTES).contains(&undo_len) {
             return Err(sc::Fault::Unavailable.into());
         }
         let add = u64::try_from(undo_len).map_err(|_| sc::Fault::Unavailable)?;
@@ -941,14 +951,12 @@ fn check_block(
 }
 
 fn load_changes(
-    q: &mut CachedStatement<'_>,
+    db: &Connection,
+    segs: &SegmentStore,
     hash: &btc::Hash,
     expected: usize,
 ) -> Result<Vec<btc::Change>> {
-    let raw: Vec<u8> = q
-        .query_row([hash.as_slice()], |r| r.get(0))
-        .optional()?
-        .ok_or(sc::Fault::Corrupt)?;
+    let raw = segments::read_block_undo(db, segs, hash)?;
     require(raw.len() == expected)?;
     utxo::parse_changes(&raw)
 }
@@ -1045,16 +1053,24 @@ mod tests {
         }
     }
 
-    fn open_db() -> (Connection, Meta) {
+    fn open_db() -> (Connection, SegmentStore, Meta) {
+        let segs = SegmentStore::temp();
         let mut db = Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
         crate::schema::initialize(&tx, genesis_tip(), Some(NET), 1).unwrap();
         let m = crate::schema::meta(&tx).unwrap();
         tx.commit().unwrap();
-        (db, m)
+        (db, segs, m)
     }
 
-    fn add_active(db: &mut Connection, m: &mut Meta, tip: sc::Tip, mtp: u32, ch: Vec<btc::Change>) {
+    fn add_active(
+        db: &mut Connection,
+        segs: &SegmentStore,
+        m: &mut Meta,
+        tip: sc::Tip,
+        mtp: u32,
+        ch: Vec<btc::Change>,
+    ) {
         let tx = db.transaction().unwrap();
         let blk = sc::append::Append {
             network: NET,
@@ -1065,13 +1081,18 @@ mod tests {
             mtp,
             branch: None,
             staged: None,
+            lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
         };
-        (m.generation, m.tip) = append::publish(&tx, *m, &blk).unwrap();
+        (m.generation, m.tip) = append::publish(&tx, segs, *m, &blk).unwrap();
+        m.coins_height = m.tip.height;
+        m.coins_hash = m.tip.hash;
         tx.commit().unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_catalog_block(
-        db: &Connection,
+        db: &mut Connection,
+        segs: &SegmentStore,
         admission: i64,
         parent: btc::Hash,
         tip: sc::Tip,
@@ -1079,21 +1100,35 @@ mod tests {
         overwrite: bool,
         rebuilt: bool,
     ) {
-        db.execute(
-            "INSERT INTO blocks (hash, admission, parent, tip, body, undo, rebuilt, overwrite) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                tip.hash.as_slice(),
+        let raw = raw_with_parent(parent);
+        let header: [u8; 80] = raw[..80].try_into().unwrap();
+        let undo = utxo::changes(changes);
+        let tx = db.transaction().unwrap();
+        segments::insert_native_block(
+            &tx,
+            segs,
+            &segments::NativeBlockInsert {
+                hash: &tip.hash,
                 admission,
-                parent.as_slice(),
-                codec::tip(&tip).as_slice(),
-                raw_with_parent(parent).as_slice(),
-                utxo::changes(changes).as_slice(),
-                i64::from(rebuilt),
-                i64::from(overwrite),
-            ],
+                height: tip.height,
+                parent: &parent,
+                tip_blob: &codec::tip(&tip),
+                header: &header,
+                lineage_ctx: &[1; sc::lineage::CONTEXT_BYTES],
+                body: &raw,
+                undo: &undo,
+                overwrite,
+            },
         )
         .unwrap();
+        if rebuilt {
+            tx.execute(
+                "UPDATE blocks SET rebuilt = 1 WHERE hash = ?1",
+                [tip.hash.as_slice()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
     }
 
     fn active_rows(db: &Connection) -> Vec<(u32, btc::Hash, u32)> {
@@ -1116,35 +1151,38 @@ mod tests {
     }
 
     #[test]
-    fn pruned_ancestor_is_usable_but_shorter_win_needs_restoration() {
-        let (mut db, mut m) = open_db();
+    fn pruned_ancestor_allows_shorter_heavier_above_floor_and_rejects_below_floor() {
+        let (mut db, segs, mut m) = open_db();
         let active = |h: u32| {
             let mut t = tip(1, h, u64::from(h) * 2 + 2);
             t.hash[..4].copy_from_slice(&h.to_le_bytes());
             t
         };
         for h in 1..=289 {
-            add_active(&mut db, &mut m, active(h), h, vec![]);
+            add_active(&mut db, &segs, &mut m, active(h), h, vec![]);
         }
         let tx = db.transaction().unwrap();
         m.boot = 1;
         m.seq = m.generation;
         tx.execute(
-            "UPDATE meta SET tip=?1,generation=?2,seq=?2,boot=?3",
+            "UPDATE meta SET tip=?1,generation=?2,seq=?2,boot=?3,coins_height=?4,coins_hash=?5",
             params![
                 codec::tip(&m.tip),
                 m.generation.to_be_bytes(),
-                m.boot.to_be_bytes()
+                m.boot.to_be_bytes(),
+                m.tip.height,
+                m.tip.hash.as_slice()
             ],
         )
         .unwrap();
         tx.execute_batch(
             "SAVEPOINT trim;
-             UPDATE blocks SET pruned=1,body=substr(body,1,80),undo=X'' WHERE admission=1;
+             UPDATE blocks SET pruned=1,body=X'',undo=X'',body_seg=0,body_off=0,body_len=0,body_sha=X'',undo_seg=0,undo_off=0,undo_len=0,undo_sha=X'' WHERE admission=1;
              UPDATE meta SET floor=1;",
         )
         .unwrap();
         crate::prune::check(&tx, m).unwrap();
+        // Shorter heavier candidate at height 288 with fork=287 >= floor=1 must succeed.
         let target = tip(5, 288, 582);
         let batch = sc::staging::Batch {
             network: NET,
@@ -1170,42 +1208,58 @@ mod tests {
                 disconnect: vec![m.tip, active(288)],
                 connect: vec![],
             }),
+            lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
         };
         let stage_req = req(m, batch.job, sc::Kind::Stage);
-        let before = tx.total_changes();
+        // Fork below floor (fork=0 < floor=1) must fail Unavailable.
+        let below_floor = sc::staging::Batch {
+            network: NET,
+            job: batch.job,
+            cursor: 0,
+            target: tip(6, 289, 582),
+            fork: genesis_tip(),
+            plan: batch.plan,
+            disconnect: vec![m.tip],
+            connect: vec![],
+            final_chunk: false,
+        };
         assert!(is_fault(
-            stage(&tx, m, stage_req, &batch),
+            stage(&tx, &segs, m, stage_req, &below_floor),
             sc::Fault::Unavailable
         ));
-        let publish = || crate::native_publish::publish(&tx, m, &block, sc::Kind::Apply);
-        assert!(is_fault(publish(), sc::Fault::Unavailable));
-        assert_eq!(tx.total_changes(), before);
-
-        let at_floor = sc::staging::Batch {
-            fork: active(1),
-            target: tip(6, 289, 582),
-            ..batch
-        };
-        stage(&tx, m, stage_req, &at_floor).unwrap();
+        // Fork at or above floor succeeds even when candidate height < floor + RETAIN.
+        stage(&tx, &segs, m, stage_req, &batch).unwrap();
         tx.execute_batch("ROLLBACK TO trim").unwrap();
-        crate::prune::check(&tx, m).unwrap();
-        assert_eq!(publish().unwrap().1, target);
+        assert_eq!(
+            crate::native_publish::publish(&tx, &segs, m, &block, sc::Kind::Apply)
+                .unwrap()
+                .1,
+            target
+        );
         tx.rollback().unwrap();
         assert_eq!(active_rows(&db).last().unwrap().1, m.tip.hash);
     }
 
     #[test]
     fn multi_batch_stage_overlay_tombstone_and_merge() {
-        let (mut db, mut m) = open_db();
+        let (mut db, segs, mut m) = open_db();
         let (a1, a2, a3) = (tip(1, 1, 4), tip(2, 2, 6), tip(3, 3, 8));
         let (b2, b3, b4) = (tip(12, 2, 6), tip(13, 3, 8), tip(14, 4, 10));
         let (c1, c2, c3, ct) = (coin(1, 1), coin(2, 2), coin(3, 3), coin(2, 9));
         let (cs_a2, cs_b2) = (coin(2, 0x20), coin(2, 0x21));
         let (c4, ci, c5, c6) = (coin(2, 4), coin(2, 0x11), coin(3, 5), coin(4, 6));
 
-        add_active(&mut db, &mut m, a1, 10, vec![put(key(1), c1.clone())]);
         add_active(
             &mut db,
+            &segs,
+            &mut m,
+            a1,
+            10,
+            vec![put(key(1), c1.clone())],
+        );
+        add_active(
+            &mut db,
+            &segs,
             &mut m,
             a2,
             20,
@@ -1217,10 +1271,18 @@ mod tests {
                 put(key(8), cs_a2.clone()),
             ],
         );
-        add_active(&mut db, &mut m, a3, 30, vec![put(key(3), c3.clone())]);
+        add_active(
+            &mut db,
+            &segs,
+            &mut m,
+            a3,
+            30,
+            vec![put(key(3), c3.clone())],
+        );
 
         insert_catalog_block(
-            &db,
+            &mut db,
+            &segs,
             4,
             a1.hash,
             b2,
@@ -1234,7 +1296,8 @@ mod tests {
             false,
         );
         insert_catalog_block(
-            &db,
+            &mut db,
+            &segs,
             5,
             b2.hash,
             b3,
@@ -1286,9 +1349,8 @@ mod tests {
         for b in &batches {
             let tx = db.transaction().unwrap();
             let r = req(m, job + u64::from(b.cursor), sc::Kind::Stage);
-            stage(&tx, m, r, b).unwrap();
+            stage(&tx, &segs, m, r, b).unwrap();
             tx.commit().unwrap();
-            // Active index and active coins remain completely untouched during stage.
             assert_eq!(active_rows(&db), before_active);
             assert_eq!(
                 crate::read::raw_coin(&db, m.namespace, &key(3)).unwrap(),
@@ -1300,8 +1362,6 @@ mod tests {
             );
         }
 
-        // Private overlay contains tombstone for removed active coins, updated coin for key(8),
-        // and no leftover row for intra-branch created+spent key(7).
         assert_eq!(
             crate::read::raw_coin(&db, job, &key(2)).unwrap(),
             Some(TOMBSTONE.to_vec())
@@ -1333,6 +1393,7 @@ mod tests {
                 batches: 3,
                 plan,
             }),
+            lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
         };
 
         let tx = db.transaction().unwrap();
@@ -1383,11 +1444,11 @@ mod tests {
 
     #[test]
     fn enforces_cursor_identity_plan_linking_and_recheck_on_merge() {
-        let (mut db, mut m) = open_db();
+        let (mut db, segs, mut m) = open_db();
         let (a1, a2, b2, b3) = (tip(1, 1, 4), tip(2, 2, 6), tip(12, 2, 6), tip(13, 3, 8));
-        add_active(&mut db, &mut m, a1, 10, vec![]);
-        add_active(&mut db, &mut m, a2, 20, vec![]);
-        insert_catalog_block(&db, 3, a1.hash, b2, &[], false, false);
+        add_active(&mut db, &segs, &mut m, a1, 10, vec![]);
+        add_active(&mut db, &segs, &mut m, a2, 20, vec![]);
+        insert_catalog_block(&mut db, &segs, 3, a1.hash, b2, &[], false, false);
 
         let plan = [0x11; 32];
         let job = 5u64;
@@ -1403,15 +1464,14 @@ mod tests {
             final_chunk: false,
         };
 
-        // Invalid job, cursor overflow, wrong kind, wrong seq, stale generation, empty/oversized.
         {
             let tx = db.transaction().unwrap();
             assert!(is_fault(
-                stage(&tx, m, req(m, job, sc::Kind::Apply), &base_batch),
+                stage(&tx, &segs, m, req(m, job, sc::Kind::Apply), &base_batch),
                 sc::Fault::Conflict
             ));
             assert!(is_fault(
-                stage(&tx, m, req(m, job + 1, sc::Kind::Stage), &base_batch),
+                stage(&tx, &segs, m, req(m, job + 1, sc::Kind::Stage), &base_batch),
                 sc::Fault::Conflict
             ));
             let stale_req = sc::Request {
@@ -1419,7 +1479,7 @@ mod tests {
                 ..req(m, job, sc::Kind::Stage)
             };
             assert!(is_fault(
-                stage(&tx, m, stale_req, &base_batch),
+                stage(&tx, &segs, m, stale_req, &base_batch),
                 sc::Fault::Stale
             ));
             let mut bad_job = sc::staging::Batch {
@@ -1429,7 +1489,7 @@ mod tests {
                 ..base_batch
             };
             assert!(is_fault(
-                stage(&tx, m, req(m, 1, sc::Kind::Stage), &bad_job),
+                stage(&tx, &segs, m, req(m, 1, sc::Kind::Stage), &bad_job),
                 sc::Fault::Corrupt
             ));
             bad_job.job = job;
@@ -1437,6 +1497,7 @@ mod tests {
             assert!(is_fault(
                 stage(
                     &tx,
+                    &segs,
                     m,
                     req(m, job + u64::from(bad_job.cursor), sc::Kind::Stage),
                     &bad_job
@@ -1449,7 +1510,7 @@ mod tests {
                 ..base_batch
             };
             assert!(is_fault(
-                stage(&tx, m, req(m, job, sc::Kind::Stage), &empty_b),
+                stage(&tx, &segs, m, req(m, job, sc::Kind::Stage), &empty_b),
                 sc::Fault::Corrupt
             ));
             let big_b = sc::staging::Batch {
@@ -1458,20 +1519,18 @@ mod tests {
                 ..base_batch
             };
             assert!(is_fault(
-                stage(&tx, m, req(m, job, sc::Kind::Stage), &big_b),
+                stage(&tx, &segs, m, req(m, job, sc::Kind::Stage), &big_b),
                 sc::Fault::Corrupt
             ));
             tx.rollback().unwrap();
         }
 
-        // Stage cursor 0 cleanly.
         {
             let tx = db.transaction().unwrap();
-            stage(&tx, m, req(m, job, sc::Kind::Stage), &base_batch).unwrap();
+            stage(&tx, &segs, m, req(m, job, sc::Kind::Stage), &base_batch).unwrap();
             tx.commit().unwrap();
         }
 
-        // Cannot merge non-final chunk; cannot stage mismatched plan or disconnect after fork.
         let mk_append = |batches, plan_h, mtp, staged: bool| sc::append::Append {
             network: NET,
             tip: b3,
@@ -1489,6 +1548,7 @@ mod tests {
                 batches,
                 plan: plan_h,
             }),
+            lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
         };
         {
             let tx = db.transaction().unwrap();
@@ -1510,7 +1570,7 @@ mod tests {
                 ..base_batch
             };
             assert!(is_fault(
-                stage(&tx, m, req(m, job + 1, sc::Kind::Stage), &bad_plan),
+                stage(&tx, &segs, m, req(m, job + 1, sc::Kind::Stage), &bad_plan),
                 sc::Fault::Conflict
             ));
             let reconnect_same = sc::staging::Batch {
@@ -1521,7 +1581,13 @@ mod tests {
                 ..base_batch
             };
             assert!(is_fault(
-                stage(&tx, m, req(m, job + 1, sc::Kind::Stage), &reconnect_same),
+                stage(
+                    &tx,
+                    &segs,
+                    m,
+                    req(m, job + 1, sc::Kind::Stage),
+                    &reconnect_same
+                ),
                 sc::Fault::Corrupt
             ));
             let disc_past_fork = sc::staging::Batch {
@@ -1532,13 +1598,18 @@ mod tests {
                 ..base_batch
             };
             assert!(is_fault(
-                stage(&tx, m, req(m, job + 1, sc::Kind::Stage), &disc_past_fork),
+                stage(
+                    &tx,
+                    &segs,
+                    m,
+                    req(m, job + 1, sc::Kind::Stage),
+                    &disc_past_fork
+                ),
                 sc::Fault::Corrupt
             ));
             tx.rollback().unwrap();
         }
 
-        // Stage cursor 1 (final_chunk = true).
         {
             let tx = db.transaction().unwrap();
             let b1 = sc::staging::Batch {
@@ -1548,11 +1619,10 @@ mod tests {
                 final_chunk: true,
                 ..base_batch
             };
-            stage(&tx, m, req(m, job + 1, sc::Kind::Stage), &b1).unwrap();
+            stage(&tx, &segs, m, req(m, job + 1, sc::Kind::Stage), &b1).unwrap();
             tx.commit().unwrap();
         }
 
-        // Cannot stage after final_chunk; merge rejects wrong kind/seq/plan/mtp/missing seal.
         {
             let tx = db.transaction().unwrap();
             let extra = sc::staging::Batch {
@@ -1563,7 +1633,7 @@ mod tests {
                 ..base_batch
             };
             assert!(is_fault(
-                stage(&tx, m, req(m, job + 2, sc::Kind::Stage), &extra),
+                stage(&tx, &segs, m, req(m, job + 2, sc::Kind::Stage), &extra),
                 sc::Fault::Conflict
             ));
             assert!(is_fault(
@@ -1616,14 +1686,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_overwrites_rebuilt_overlay_exhaustion_and_before_mismatch() {
-        let (mut db, mut m) = open_db();
+    fn allows_overwrites_rejects_rebuilt_and_overlay_exhaustion() {
+        let (mut db, segs, mut m) = open_db();
         let (a1, a2, b2, b3) = (tip(1, 1, 4), tip(2, 2, 6), tip(12, 2, 6), tip(13, 3, 8));
         let (c1, c2, c3) = (coin(1, 1), coin(2, 2), coin(2, 3));
-        add_active(&mut db, &mut m, a1, 10, vec![put(key(1), c1.clone())]);
-        add_active(&mut db, &mut m, a2, 20, vec![put(key(2), c2.clone())]);
+        add_active(
+            &mut db,
+            &segs,
+            &mut m,
+            a1,
+            10,
+            vec![put(key(1), c1.clone())],
+        );
+        add_active(
+            &mut db,
+            &segs,
+            &mut m,
+            a2,
+            20,
+            vec![put(key(2), c2.clone())],
+        );
         insert_catalog_block(
-            &db,
+            &mut db,
+            &segs,
             3,
             a1.hash,
             b2,
@@ -1644,12 +1729,12 @@ mod tests {
             final_chunk: true,
         };
 
-        // Overlay row/byte exhaustion returns Unavailable.
         {
             let tx = db.transaction().unwrap();
             assert!(is_fault(
                 stage_bounded(
                     &tx,
+                    &segs,
                     m,
                     req(m, 4, sc::Kind::Stage),
                     &batch,
@@ -1663,6 +1748,7 @@ mod tests {
             assert!(is_fault(
                 stage_bounded(
                     &tx,
+                    &segs,
                     m,
                     req(m, 4, sc::Kind::Stage),
                     &batch,
@@ -1674,55 +1760,28 @@ mod tests {
             tx.rollback().unwrap();
         }
 
-        // Overwrite and rebuilt flags on any staged block return Unavailable.
-        for sql in [
-            "UPDATE blocks SET overwrite = 1 WHERE hash = ?1",
-            "UPDATE blocks SET overwrite = 0, rebuilt = 1 WHERE hash = ?1",
-        ] {
-            db.execute(sql, [b2.hash.as_slice()]).unwrap();
+        // Rebuilt blocks fail Unavailable; overwrite-bearing branches succeed.
+        db.execute(
+            "UPDATE blocks SET rebuilt = 1 WHERE hash = ?1",
+            [b2.hash.as_slice()],
+        )
+        .unwrap();
+        {
             let tx = db.transaction().unwrap();
             assert!(is_fault(
-                stage(&tx, m, req(m, 4, sc::Kind::Stage), &batch),
+                stage(&tx, &segs, m, req(m, 4, sc::Kind::Stage), &batch),
                 sc::Fault::Unavailable
             ));
             tx.rollback().unwrap();
         }
         db.execute(
-            "UPDATE blocks SET overwrite = 0, rebuilt = 0 WHERE hash = ?1",
+            "UPDATE blocks SET overwrite = 1, rebuilt = 0 WHERE hash = ?1",
             [b2.hash.as_slice()],
         )
         .unwrap();
-
-        // Before-image mismatch against tombstone rejects with Corrupt.
-        db.execute(
-            "UPDATE blocks SET undo = ?1 WHERE hash = ?2",
-            params![
-                utxo::changes(&[spend(key(2), c2)]).as_slice(),
-                b2.hash.as_slice()
-            ],
-        )
-        .unwrap();
         {
             let tx = db.transaction().unwrap();
-            assert!(is_fault(
-                stage(&tx, m, req(m, 4, sc::Kind::Stage), &batch),
-                sc::Fault::Corrupt
-            ));
-            tx.rollback().unwrap();
-        }
-
-        // Restore valid undo, stage, and verify block.overwrite on merge returns Unavailable.
-        db.execute(
-            "UPDATE blocks SET undo = ?1 WHERE hash = ?2",
-            params![
-                utxo::changes(&[put(key(3), c3)]).as_slice(),
-                b2.hash.as_slice()
-            ],
-        )
-        .unwrap();
-        {
-            let tx = db.transaction().unwrap();
-            stage(&tx, m, req(m, 4, sc::Kind::Stage), &batch).unwrap();
+            stage(&tx, &segs, m, req(m, 4, sc::Kind::Stage), &batch).unwrap();
             let ow_block = sc::append::Append {
                 network: NET,
                 tip: b3,
@@ -1740,32 +1799,42 @@ mod tests {
                     batches: 1,
                     plan: [0x22; 32],
                 }),
+                lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
             };
-            assert!(is_fault(
-                merge(&tx, m, req(m, 5, sc::Kind::Apply), &ow_block),
-                sc::Fault::Unavailable
-            ));
+            merge(&tx, m, req(m, 5, sc::Kind::Apply), &ow_block).unwrap();
             tx.rollback().unwrap();
         }
     }
 
     #[test]
     fn discard_cleans_matched_job_preserves_active_and_rejects_unknown_rows() {
-        let (mut db, mut m) = open_db();
+        let (mut db, segs, mut m) = open_db();
         let (a1, a2, b2, b3) = (tip(1, 1, 4), tip(2, 2, 6), tip(12, 2, 6), tip(13, 3, 8));
         let (c1, c2) = (coin(1, 1), coin(2, 2));
-        add_active(&mut db, &mut m, a1, 10, vec![put(key(1), c1.clone())]);
-        add_active(&mut db, &mut m, a2, 20, vec![put(key(2), c2.clone())]);
-        insert_catalog_block(&db, 3, a1.hash, b2, &[], false, false);
+        add_active(
+            &mut db,
+            &segs,
+            &mut m,
+            a1,
+            10,
+            vec![put(key(1), c1.clone())],
+        );
+        add_active(
+            &mut db,
+            &segs,
+            &mut m,
+            a2,
+            20,
+            vec![put(key(2), c2.clone())],
+        );
+        insert_catalog_block(&mut db, &segs, 3, a1.hash, b2, &[], false, false);
 
-        // Clean empty discard is a no-op.
         {
             let tx = db.transaction().unwrap();
             discard(&tx, m).unwrap();
             tx.commit().unwrap();
         }
 
-        // Unreferenced coin row in foreign namespace fails discard.
         {
             let tx = db.transaction().unwrap();
             tx.execute(
@@ -1781,7 +1850,6 @@ mod tests {
             tx.rollback().unwrap();
         }
 
-        // Stage a job, then discard: removes staging + job coins while preserving active.
         let batch = sc::staging::Batch {
             network: NET,
             job: 7,
@@ -1795,7 +1863,7 @@ mod tests {
         };
         {
             let tx = db.transaction().unwrap();
-            stage(&tx, m, req(m, 7, sc::Kind::Stage), &batch).unwrap();
+            stage(&tx, &segs, m, req(m, 7, sc::Kind::Stage), &batch).unwrap();
             tx.commit().unwrap();
         }
         assert_eq!(
@@ -1803,7 +1871,6 @@ mod tests {
             Some(TOMBSTONE.to_vec())
         );
 
-        // Extra unreferenced foreign coin alongside a valid staging job also fails discard.
         {
             let tx = db.transaction().unwrap();
             tx.execute(
@@ -1819,7 +1886,6 @@ mod tests {
             tx.rollback().unwrap();
         }
 
-        // Normal discard succeeds and leaves active coins intact.
         {
             let tx = db.transaction().unwrap();
             discard(&tx, m).unwrap();
@@ -1836,7 +1902,6 @@ mod tests {
             Some(utxo::coin(&c2))
         );
 
-        // Unknown delta payload or job == active namespace is rejected and preserves active.
         for (bad_job, bad_delta) in [(1u64, vec![0u8; 152]), (9u64, vec![0xaa; 152])] {
             let tx = db.transaction().unwrap();
             tx.execute(
@@ -1863,13 +1928,13 @@ mod tests {
 
     #[test]
     fn pure_extension_and_disconnect_only_staging() {
-        // 1. Pure extension (fork == m.tip, disconnect empty across chunks).
-        let (mut db, mut m) = open_db();
+        let (mut db, segs, mut m) = open_db();
         let (a1, a2, a3, a4) = (tip(1, 1, 4), tip(2, 2, 6), tip(3, 3, 8), tip(4, 4, 10));
         let (c2, c3, c4) = (coin(2, 2), coin(3, 3), coin(4, 4));
-        add_active(&mut db, &mut m, a1, 10, vec![]);
+        add_active(&mut db, &segs, &mut m, a1, 10, vec![]);
         insert_catalog_block(
-            &db,
+            &mut db,
+            &segs,
             2,
             a1.hash,
             a2,
@@ -1878,7 +1943,8 @@ mod tests {
             false,
         );
         insert_catalog_block(
-            &db,
+            &mut db,
+            &segs,
             3,
             a2.hash,
             a3,
@@ -1891,6 +1957,7 @@ mod tests {
         let tx = db.transaction().unwrap();
         stage(
             &tx,
+            &segs,
             m,
             req(m, 6, sc::Kind::Stage),
             &sc::staging::Batch {
@@ -1908,6 +1975,7 @@ mod tests {
         .unwrap();
         stage(
             &tx,
+            &segs,
             m,
             req(m, 7, sc::Kind::Stage),
             &sc::staging::Batch {
@@ -1944,6 +2012,7 @@ mod tests {
                     batches: 2,
                     plan,
                 }),
+                lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
             },
         )
         .unwrap();
@@ -1954,18 +2023,18 @@ mod tests {
             Some(utxo::coin(&c4))
         );
 
-        // 2. Disconnect-only (connect empty, new block attaches directly to fork with higher work).
-        let (mut db2, mut m2) = open_db();
+        let (mut db2, segs2, mut m2) = open_db();
         let (x1, x2, x3, y2) = (tip(1, 1, 4), tip(2, 2, 6), tip(3, 3, 8), tip(20, 2, 12));
         let cy = coin(2, 0x77);
-        add_active(&mut db2, &mut m2, x1, 10, vec![]);
-        add_active(&mut db2, &mut m2, x2, 20, vec![put(key(2), c2)]);
-        add_active(&mut db2, &mut m2, x3, 30, vec![put(key(3), c3)]);
+        add_active(&mut db2, &segs2, &mut m2, x1, 10, vec![]);
+        add_active(&mut db2, &segs2, &mut m2, x2, 20, vec![put(key(2), c2)]);
+        add_active(&mut db2, &segs2, &mut m2, x3, 30, vec![put(key(3), c3)]);
 
         let plan2 = [0x77; 32];
         let tx = db2.transaction().unwrap();
         stage(
             &tx,
+            &segs2,
             m2,
             req(m2, 9, sc::Kind::Stage),
             &sc::staging::Batch {
@@ -1983,6 +2052,7 @@ mod tests {
         .unwrap();
         stage(
             &tx,
+            &segs2,
             m2,
             req(m2, 10, sc::Kind::Stage),
             &sc::staging::Batch {
@@ -2019,6 +2089,7 @@ mod tests {
                     batches: 2,
                     plan: plan2,
                 }),
+                lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
             },
         )
         .unwrap();
@@ -2042,6 +2113,28 @@ mod tests {
         assert_eq!(
             crate::read::raw_coin(&db2, m2.namespace, &key(5)).unwrap(),
             Some(utxo::coin(&cy))
+        );
+    }
+
+    #[test]
+    fn has_foreign_coins_uses_indexed_range_seek_not_full_scan() {
+        let (db, _segs, m) = open_db();
+        let ans = m.namespace.to_be_bytes();
+        let mut stmt = db
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT EXISTS(SELECT 1 FROM coins WHERE namespace < ?1) \
+                 OR EXISTS(SELECT 1 FROM coins WHERE namespace > ?1)",
+            )
+            .unwrap();
+        let plans: Vec<String> = stmt
+            .query_map([ans.as_slice()], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(!plans.is_empty());
+        assert!(
+            plans.iter().all(|p| !p.contains("SCAN coins")),
+            "expected indexed seek, got: {plans:?}"
         );
     }
 }

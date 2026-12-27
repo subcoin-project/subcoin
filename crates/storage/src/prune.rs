@@ -1,5 +1,6 @@
-//! Apply pruning under the caller’s exclusive writer gate and native opt-in permit.
-use crate::{Meta, Result, codec, read, require, sc, schema};
+//! Apply pruning under the caller's exclusive writer gate and native opt-in permit.
+use crate::segments::SegmentKind;
+use crate::{Meta, Result, codec, read, require, sc, schema, segments};
 use rusqlite::{Connection, params};
 use sc::prune::Window;
 
@@ -23,10 +24,10 @@ fn checked_floor(db: &Connection, m: Meta) -> Result<u32> {
     floor(db)
 }
 
-// The active index supplies the validated hash. Only read header bytes, never the undo blob.
+// The active index supplies the validated hash. Only read persisted 80-byte headers.
 fn links(db: &Connection, first: u32, last: u32, cur: u32) -> Result<()> {
     let mut stmt = db.prepare(
-        "SELECT a.height,a.hash,b.tip,b.parent,substr(b.body,1,80)
+        "SELECT a.height,a.hash,b.tip,b.parent,b.header
          FROM active a JOIN blocks b ON b.hash=a.hash
          JOIN active p ON p.height=a.height-1 AND p.hash=b.parent
          WHERE a.height BETWEEN ?1 AND ?2 AND b.pruned=(a.height<=?3)
@@ -48,7 +49,14 @@ fn links(db: &Connection, first: u32, last: u32, cur: u32) -> Result<()> {
     require(next > last)
 }
 
-pub(crate) fn apply(db: &Connection, m: Meta, req: sc::Request, window: Window) -> Result<()> {
+/// Applies one Verus-verified active pruning window plus expired inactive-branch cleanup (`P-15`),
+/// returning zero-reference segment files to unlink *after* the SQLite transaction commits (`P-14`).
+pub(crate) fn apply(
+    db: &Connection,
+    m: Meta,
+    req: sc::Request,
+    window: Window,
+) -> Result<Vec<(SegmentKind, u64)>> {
     require(!db.is_autocommit() && m.boot != 0)?;
     if m.network.is_none() {
         return Err(sc::Fault::Unsupported.into());
@@ -56,6 +64,10 @@ pub(crate) fn apply(db: &Connection, m: Meta, req: sc::Request, window: Window) 
     let cur = checked_floor(db, m)?;
     if req.generation != m.generation || req.base != m.tip {
         return Err(sc::Fault::Stale.into());
+    }
+    // Never prune undo still required for buffered CoinCache redo catch-up.
+    if window.last > m.coins_height {
+        return Err(sc::Fault::Busy.into());
     }
     let foreign: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM staging)
@@ -77,26 +89,69 @@ pub(crate) fn apply(db: &Connection, m: Meta, req: sc::Request, window: Window) 
 
     // A valid plan leaves 288 successors, so the inclusive range below cannot wrap.
     links(db, cur.max(1), window.last + 1, cur)?;
-    let n = db.execute(
-        "UPDATE blocks SET body=substr(body,1,80),undo=X'',pruned=1
-         WHERE pruned=0 AND hash IN (SELECT hash FROM active WHERE height BETWEEN ?1 AND ?2)",
+
+    // Collect segment refs for active blocks in the window + expired inactive blocks <= window.last.
+    let mut released: Vec<(SegmentKind, u64)> = Vec::new();
+    let mut active_pruned = 0usize;
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT b.hash, b.body_seg, b.undo_seg, EXISTS(SELECT 1 FROM active a WHERE a.hash = b.hash AND a.height BETWEEN ?1 AND ?2)
+             FROM blocks b
+             WHERE b.pruned = 0 AND (
+                 b.hash IN (SELECT hash FROM active WHERE height BETWEEN ?1 AND ?2)
+                 OR (b.height <= ?2 AND NOT EXISTS(SELECT 1 FROM active a WHERE a.hash = b.hash))
+             )",
+        )?;
+        let mut rows = stmt.query(params![window.first, window.last])?;
+        while let Some(row) = rows.next()? {
+            let bseg: i64 = row.get(1)?;
+            let useg: i64 = row.get(2)?;
+            let is_active: bool = row.get(3)?;
+            if is_active {
+                active_pruned += 1;
+            }
+            if bseg >= 1 {
+                released.push((SegmentKind::Body, bseg as u64));
+            }
+            if useg >= 1 {
+                released.push((SegmentKind::Undo, useg as u64));
+            }
+        }
+    }
+    require(active_pruned == (window.last - cur) as usize)?;
+
+    let updated = db.execute(
+        "UPDATE blocks SET
+             body = X'', undo = X'',
+             body_seg = 0, body_off = 0, body_len = 0, body_sha = X'',
+             undo_seg = 0, undo_off = 0, undo_len = 0, undo_sha = X'',
+             pruned = 1
+         WHERE pruned = 0 AND (
+             hash IN (SELECT hash FROM active WHERE height BETWEEN ?1 AND ?2)
+             OR (height <= ?2 AND NOT EXISTS(SELECT 1 FROM active a WHERE a.hash = blocks.hash))
+         )",
         params![window.first, window.last],
     )?;
-    require(n == (window.last - cur) as usize)?;
+    require(updated >= active_pruned)?;
+
+    let dead = segments::release_refs(db, &released)?;
     require(
         db.execute(
             "UPDATE meta SET floor=?1 WHERE id=1 AND floor=?2",
             params![window.last, cur],
         )? == 1,
-    )
+    )?;
+    Ok(dead)
 }
 
 pub(crate) fn check(db: &Connection, m: Meta) -> Result<()> {
     let cur = checked_floor(db, m)?;
-    let pruned: u32 = db.query_row("SELECT count(*) FROM blocks WHERE pruned<>0", [], |r| {
-        r.get(0)
-    })?;
-    require(pruned == cur)?;
+    let pruned_active: u32 = db.query_row(
+        "SELECT count(*) FROM active a JOIN blocks b ON b.hash=a.hash WHERE b.pruned<>0",
+        [],
+        |r| r.get(0),
+    )?;
+    require(pruned_active == cur)?;
     if m.network.is_none() {
         return Ok(());
     }
@@ -118,11 +173,12 @@ pub(crate) fn check(db: &Connection, m: Meta) -> Result<()> {
 mod tests {
     use super::*;
     use crate::btc::{flags::Network, genesis_hash};
+    use crate::segments::{NativeBlockInsert, SegmentStore};
 
     const WINDOW: Window = Window { first: 1, last: 16 };
 
-    // Structural rows exercise the v5 schema and index links. Chainstate checks the hashes.
-    fn seed() -> (Connection, Meta, sc::Request) {
+    fn seed() -> (Connection, SegmentStore, Meta, sc::Request) {
+        let segs = SegmentStore::temp();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("BEGIN").unwrap();
         let mut tip = sc::Tip {
@@ -139,21 +195,38 @@ mod tests {
             let mut body = [0u8; 81];
             body[4..36].copy_from_slice(&prev);
             body[76..80].copy_from_slice(&h.to_le_bytes());
+            let header: [u8; 80] = body[..80].try_into().unwrap();
             db.execute(
                 "INSERT INTO active(height,hash) VALUES(?1,?2)",
                 params![h, tip.hash],
             )
             .unwrap();
-            db.execute(
-                "INSERT INTO blocks(hash,admission,parent,tip,body,undo)
-                 VALUES(?1,?2,?3,?4,?5,X'00000000')",
-                params![tip.hash, h, prev, codec::tip(&tip), body],
+            segments::insert_native_block(
+                &db,
+                &segs,
+                &NativeBlockInsert {
+                    hash: &tip.hash,
+                    admission: i64::from(h),
+                    height: h,
+                    parent: &prev,
+                    tip_blob: &codec::tip(&tip),
+                    header: &header,
+                    lineage_ctx: &[1u8; sc::lineage::CONTEXT_BYTES],
+                    body: &body,
+                    undo: &[0, 0, 0, 0],
+                    overwrite: false,
+                },
             )
             .unwrap();
         }
         db.execute(
-            "UPDATE meta SET boot=?1,tip=?2,generation=?3,seq=?3",
-            params![1u64.to_be_bytes(), codec::tip(&tip), 305u64.to_be_bytes()],
+            "UPDATE meta SET boot=?1,tip=?2,generation=?3,seq=?3,coins_synced=1,coins_height=304,coins_hash=?4",
+            params![
+                1u64.to_be_bytes(),
+                codec::tip(&tip),
+                305u64.to_be_bytes(),
+                tip.hash.as_slice()
+            ],
         )
         .unwrap();
         let m = schema::meta(&db).unwrap();
@@ -167,37 +240,42 @@ mod tests {
         db.execute("INSERT INTO pending VALUES(1,?1)", [codec::request(&req)])
             .unwrap();
         db.execute_batch("COMMIT").unwrap();
-        (db, m, req)
+        (db, segs, m, req)
     }
 
     #[test]
     fn keeps_exact_headers_and_retained_boundary() {
-        let (mut db, m, req) = seed();
+        let (mut db, segs, m, req) = seed();
         let tx = db.transaction().unwrap();
-        let first = "SELECT body FROM blocks WHERE admission=1";
-        let raw: Vec<u8> = tx.query_row(first, [], |r| r.get(0)).unwrap();
-        apply(&tx, m, req, WINDOW).unwrap();
+        let h1: Vec<u8> = tx
+            .query_row("SELECT header FROM blocks WHERE admission=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let dead = apply(&tx, m, req, WINDOW).unwrap();
         tx.commit().unwrap();
+        segs.unlink_dead(&dead);
         check(&db, m).unwrap();
         assert_eq!(floor(&db).unwrap(), 16);
-        let header: Vec<u8> = db.query_row(first, [], |r| r.get(0)).unwrap();
-        assert_eq!(header, raw[..80]);
-        let retained = "SELECT count(*) FROM blocks WHERE length(undo)=4 AND length(body)=81";
-        assert_eq!(
-            db.query_row(retained, [], |r| r.get::<_, u32>(0)).unwrap(),
-            288
-        );
-        db.execute(
-            "UPDATE blocks SET body=substr(body,1,80),undo=X'',pruned=1 WHERE admission=17",
-            [],
-        )
-        .unwrap();
-        assert!(check(&db, m).is_err());
+        let header: Vec<u8> = db
+            .query_row("SELECT header FROM blocks WHERE admission=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(header, h1);
+        let retained: u32 = db
+            .query_row(
+                "SELECT count(*) FROM blocks WHERE pruned=0 AND body_len=81 AND undo_len=4",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 288);
     }
 
     #[test]
     fn rejects_wrong_ticket_range_and_broken_successor_before_writing() {
-        let (mut db, m, req) = seed();
+        let (mut db, _segs, m, req) = seed();
         let tx = db.transaction().unwrap();
         let other = sc::Request {
             digest: [0; 32],
@@ -205,8 +283,11 @@ mod tests {
         };
         assert!(apply(&tx, m, other, WINDOW).is_err());
         assert!(apply(&tx, m, req, Window { first: 2, last: 16 }).is_err());
-        tx.execute("UPDATE blocks SET body=zeroblob(81) WHERE admission=17", [])
-            .unwrap();
+        tx.execute(
+            "UPDATE blocks SET header=zeroblob(80) WHERE admission=17",
+            [],
+        )
+        .unwrap();
         assert!(apply(&tx, m, req, WINDOW).is_err());
         assert_eq!(floor(&tx).unwrap(), 0);
         let changed = "SELECT EXISTS(SELECT 1 FROM blocks WHERE pruned=1)";

@@ -1,4 +1,4 @@
-//! One local WAL database per private chainstate directory.
+//! One local WAL database + crash-safe flat-file segments per private chainstate directory.
 #![forbid(unsafe_code)]
 
 mod append;
@@ -20,13 +20,15 @@ mod recover;
 mod rehydrate;
 mod restore;
 mod schema;
+mod segments;
 mod stream;
 mod utxo;
 
 use barrier::Gate;
 pub use handles::{BranchReads, NativePin, SnapshotHandle, ValidationHandle};
 pub use history::{HistoricalReads, Recovered};
-use rusqlite::{Connection, TransactionBehavior, params};
+pub use rehydrate::MissingHistoryRange;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -88,10 +90,10 @@ struct Meta {
     retired: u64,
     namespace: u64,
     coins_synced: bool,
+    coins_height: u32,
+    coins_hash: btc::Hash,
 }
 
-// Truncate WAL in reader-free gaps at configured soft limit (default 512 MiB, max 2 GiB);
-// engage non-blocking reader backpressure at 4 GiB; refuse new write reservations at 16 GiB.
 const WAL_HARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const WAL_CEILING_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub(crate) const MAX_POOLED_READERS: usize = 4;
@@ -108,43 +110,63 @@ pub struct Store {
     writer: Mutex<Connection>,
     // Pooled verified query_only=ON connections; must drop before gate/owner.lock.
     readers: Arc<Mutex<Vec<Connection>>>,
-    // Opt-in in-memory UTXO cache for fresh linear archive replay; fail-closed via meta.coins_synced=0.
+    segments: Arc<segments::SegmentStore>,
+    // Bounded write-back UTXO cache backed by durable SQLite `coins` + `rev*.dat` redo.
     coin_cache: Option<Arc<RwLock<cache::CoinCache>>>,
     interrupt: rusqlite::InterruptHandle,
     gate: Arc<Gate>,
 }
 
+/// Creates a new `0700` datadir, or claims a verified pre-created empty `0700` directory (`P-30`/`P-31`).
+fn prepare_fresh_datadir(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            require(meta.is_dir())?;
+            segments::verify_private_dir(dir)?;
+            let mut entries = fs::read_dir(dir)?;
+            if entries.next().is_some() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("datadir {} is not empty", dir.display()),
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => segments::create_private_dir(dir),
+        Err(e) => Err(StoreError::Io(e)),
+    }
+}
+
 impl Store {
-    /// Only a new directory can be initialized. A failed creation must be inspected.
+    /// Only a new or verified-empty private directory can be initialized.
     pub fn create(dir: &Path) -> Result<(Self, u64, sc::Image)> {
-        fs::create_dir(dir)?;
-        Self::start(dir, true, false, None, recover::image)
+        prepare_fresh_datadir(dir)?;
+        Self::start(dir, true, false, None, |db, _, m| recover::image(db, m))
     }
 
     /// Keep the store private until chainstate has revalidated the image
     /// and resolved any pending operation under the new boot number.
     pub fn open(dir: &Path) -> Result<(Self, u64, sc::Image)> {
-        Self::start(dir, false, false, None, recover::image)
+        Self::start(dir, false, false, None, |db, _, m| recover::image(db, m))
     }
 
     pub fn create_native(dir: &Path, genesis: &sc::lineage::Lineage) -> Result<(Self, u64)> {
         require(genesis.tip().height == 0)?;
-        fs::create_dir(dir)?;
-        let (store, boot, ()) = Self::start(dir, true, false, Some(genesis), |_, m| {
+        prepare_fresh_datadir(dir)?;
+        let (store, boot, ()) = Self::start(dir, true, false, Some(genesis), |_, _, m| {
             require(m.tip == genesis.tip())
         })?;
         Ok((store, boot))
     }
 
-    /// Fresh linear archive replay store that buffers UTXO mutations in RAM until `flush_coins()`.
-    /// Marks `meta.coins_synced = 0` so reopening an unflushed store fails closed.
+    /// Fresh native store with a crash-safe bounded write-back UTXO cache (`P-03`, `P-11`).
     pub fn create_native_buffered(
         dir: &Path,
         genesis: &sc::lineage::Lineage,
     ) -> Result<(Self, u64)> {
         require(genesis.tip().height == 0)?;
-        fs::create_dir(dir)?;
-        let (store, boot, ()) = Self::start(dir, true, true, Some(genesis), |_, m| {
+        prepare_fresh_datadir(dir)?;
+        let (store, boot, ()) = Self::start(dir, true, true, Some(genesis), |_, _, m| {
             require(m.tip == genesis.tip())
         })?;
         Ok((store, boot))
@@ -155,35 +177,33 @@ impl Store {
         fresh: bool,
         buffered: bool,
         genesis: Option<&sc::lineage::Lineage>,
-        load: impl FnOnce(&Connection, Meta) -> Result<T>,
+        load: impl FnOnce(&Connection, &segments::SegmentStore, Meta) -> Result<T>,
     ) -> Result<(Self, u64, T)> {
         let context = genesis.map(|g| g.context(0));
         let network = context.as_ref().map(|c| c.network);
-        require(dir.symlink_metadata()?.is_dir())?;
+        segments::verify_private_dir(dir)?;
         let root = dir.canonicalize()?;
         let owner = root.join("owner.lock");
         let path = root.join("state.sqlite");
         let wal_path = root.join("state.sqlite-wal");
+        let shm_path = root.join("state.sqlite-shm");
         if !fresh {
             require(owner.symlink_metadata()?.is_file() && path.symlink_metadata()?.is_file())?;
         }
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create_new(fresh)
-            .open(owner)?;
+        let lock = segments::open_private_file(&owner, fresh)?;
         lock.try_lock().map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => StoreError::Fault(sc::Fault::Busy),
             std::fs::TryLockError::Error(e) => StoreError::Io(e),
         })?;
         let gate = Arc::new(Gate::new(lock));
+        let segs = Arc::new(segments::SegmentStore::open(&root, fresh)?);
         let mut db = schema::connect(&path, fresh, false)?;
+        segments::tighten_file_mode(&path)?;
+        segments::tighten_file_mode(&wal_path)?;
+        segments::tighten_file_mode(&shm_path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let (true, Some(g), Some(ctx)) = (fresh, genesis, context) {
             schema::initialize(&tx, g.tip(), network, ctx.parent_mtp)?;
-            if buffered {
-                require(tx.execute("UPDATE meta SET coins_synced = 0 WHERE id = 1", [])? == 1)?;
-            }
         } else if fresh {
             schema::create(
                 &tx,
@@ -195,16 +215,14 @@ impl Store {
             )?;
         }
         schema::verify(&tx)?;
-        let check: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-        require(check == "ok")?;
         let m = schema::meta(&tx)?;
         require((m.boot == 0) == fresh)?;
         require(m.network == network)?;
-        require(m.coins_synced == !(fresh && buffered))?;
         if !fresh && m.network.is_some() {
             native_stage::discard(&tx, m)?;
+            segs.reconcile(&tx)?;
         }
-        let image = load(&tx, m)?;
+        let image = load(&tx, &segs, m)?;
         let boot = m.boot.checked_add(1).ok_or(sc::Fault::Overflow)?;
         require(tx.execute("UPDATE meta SET boot=?1 WHERE id=1", [boot.to_be_bytes()])? == 1)?;
         // An abandoned private delta can never be resumed from its digest alone.
@@ -231,6 +249,7 @@ impl Store {
                 interrupt: db.get_interrupt_handle(),
                 writer: Mutex::new(db),
                 readers: Arc::new(Mutex::new(Vec::with_capacity(MAX_POOLED_READERS))),
+                segments: segs,
                 coin_cache,
                 gate,
             },
@@ -255,6 +274,27 @@ impl Store {
             write,
             sc::Write::Reserve(_) | sc::Write::ReserveExtension(_)
         );
+
+        // Pre-flush buffered CoinCache ONLY on new reservations (when `pending` is None)
+        // for operations that require SQLite `coins` to be synchronized (Prune/Stage/Catalog).
+        let needs_pre_flush = matches!(
+            &write,
+            sc::Write::Reserve(p) if matches!(
+                p.ticket().request.kind,
+                sc::Kind::Prune | sc::Kind::Stage | sc::Kind::Catalog
+            )
+        ) || matches!(
+            &write,
+            sc::Write::ReserveExtension(p) if matches!(
+                p.ticket().request.kind,
+                sc::Kind::Prune | sc::Kind::Stage | sc::Kind::Catalog
+            )
+        );
+        if needs_pre_flush && self.coin_cache.is_some() && !self.coins_synced()? {
+            self.checkpoint_coins()?;
+        }
+
+        let mut should_auto_checkpoint = false;
         let commit = || {
             let mut db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
             if self.gate.has_wal_pressure() || self.wal_len() >= self.wal_ceiling_bytes {
@@ -265,53 +305,67 @@ impl Store {
             }
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let skip_coins = self.coin_cache.is_some();
-            let cache_guard = if let (Some(cache), sc::Write::Extend(p)) =
-                (&self.coin_cache, &write)
-                && p.payload().branch.is_none()
-            {
-                Some(cache.write().map_err(|_| StoreError::Uncertain)?)
+            let cache_guard = if let Some(cache) = &self.coin_cache {
+                match &write {
+                    sc::Write::Extend(_) => Some(cache.write().map_err(|_| StoreError::Uncertain)?),
+                    _ => None,
+                }
             } else {
                 None
             };
             let result = schema::meta(&tx).and_then(|m| {
-                let synced_ok = if skip_coins {
-                    let dirty_clean = match (&cache_guard, &self.coin_cache) {
-                        (Some(guard), _) => guard.dirty_len() == 0,
-                        (None, Some(cache)) => {
-                            cache.read().map(|g| g.dirty_len() == 0).unwrap_or(false)
-                        }
-                        (None, None) => true,
-                    };
-                    !m.coins_synced || dirty_clean
-                } else {
-                    m.coins_synced
-                };
-                require(m.boot == self.boot && m.network == self.network && synced_ok)?;
-                let res = commit::execute(&tx, m, &write, skip_coins)?;
-                let prepared =
-                    if let (Some(guard), sc::Write::Extend(p)) = (cache_guard.as_ref(), &write) {
-                        require(guard.generation() == m.generation)?;
-                        let next_gen = match &res {
-                            sc::ResultKind::Terminal(o) => o.generation,
-                            _ => return Err(sc::Fault::Corrupt.into()),
-                        };
-                        Some((guard.prepare_changes(&p.payload().changes)?, next_gen))
-                    } else {
-                        None
-                    };
-                // A buffered Extend dirties the cache; fail closed in the same tx.
-                if let Some((prep, _)) = &prepared
-                    && !prep.is_empty()
-                {
-                    require(tx.execute("UPDATE meta SET coins_synced = 0 WHERE id = 1", [])? == 1)?;
+                require(m.boot == self.boot && m.network == self.network)?;
+                if !skip_coins {
+                    require(m.coins_synced)?;
                 }
-                Ok((res, prepared))
+                let (res, dead_segs) = commit::execute(&tx, &self.segments, m, &write, skip_coins)?;
+                let is_direct_extend =
+                    matches!(&write, sc::Write::Extend(p) if p.payload().branch.is_none());
+                let is_branch_extend =
+                    matches!(&write, sc::Write::Extend(p) if p.payload().branch.is_some());
+                let prepared = if is_direct_extend
+                    && let (Some(guard), sc::Write::Extend(p)) = (cache_guard.as_ref(), &write)
+                {
+                    require(guard.generation() == m.generation)?;
+                    let next_gen = match &res {
+                        sc::ResultKind::Terminal(o) => o.generation,
+                        _ => return Err(sc::Fault::Corrupt.into()),
+                    };
+                    let ns = m.namespace.to_be_bytes();
+                    let prep = guard.prepare_changes(&p.payload().changes, |raw_key| {
+                        let v: Option<Vec<u8>> = tx
+                            .prepare_cached("SELECT v FROM coins WHERE namespace = ?1 AND k = ?2")?
+                            .query_row(params![ns.as_slice(), raw_key.as_slice()], |r| r.get(0))
+                            .optional()?;
+                        Ok(v)
+                    })?;
+                    Some((prep, next_gen, p.payload().tip.height, m.coins_height))
+                } else {
+                    None
+                };
+                let branch_next_gen = if is_branch_extend && cache_guard.is_some() {
+                    match &res {
+                        sc::ResultKind::Terminal(o) => Some(o.generation),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Ok((res, dead_segs, prepared, branch_next_gen))
             });
             match result {
-                Ok((result, prepared)) => {
+                Ok((result, dead_segs, prepared, branch_next_gen)) => {
                     tx.commit().map_err(|_| StoreError::Uncertain)?;
-                    if let (Some(mut guard), Some((prepared, next_gen))) = (cache_guard, prepared) {
-                        guard.apply_prepared(prepared, next_gen);
+                    // Post-commit best-effort segment unlink (idempotent via reconcile on reopen).
+                    self.segments.unlink_dead(&dead_segs);
+                    if let Some(mut guard) = cache_guard {
+                        if let Some((prepared, next_gen, tip_h, ckpt_h)) = prepared {
+                            guard.apply_prepared(prepared, next_gen);
+                            should_auto_checkpoint = guard.needs_flush(tip_h, ckpt_h);
+                        } else if let Some(next_gen) = branch_next_gen {
+                            // Invalidate cached entries after write-through branch publication.
+                            guard.invalidate_all(next_gen);
+                        }
                     }
                     self.maintain_wal(&db);
                     Ok(sc::Receipt { ticket, result })
@@ -326,11 +380,16 @@ impl Store {
                 }
             }
         };
-        if matches!(write, sc::Write::Prune(_)) {
+        let receipt = if matches!(write, sc::Write::Prune(_)) {
             self.gate.pruning(commit)
         } else {
             self.gate.writer(commit)
+        }?;
+        if should_auto_checkpoint {
+            // Best-effort automatic flush when dirty cache hits watermark; never fails already-committed block.
+            let _ = self.checkpoint_coins();
         }
+        Ok(receipt)
     }
 
     /// Final flush: checkpoint dirty deltas, then drop the warm cache (write-through mode).
@@ -340,14 +399,15 @@ impl Store {
         Ok(())
     }
 
-    pub fn checkpoint_coins(&mut self) -> Result<()> {
+    /// Atomically flushes all dirty `CoinCache` deltas into SQLite `coins` and advances
+    /// `(meta.coins_height, meta.coins_hash, meta.coins_synced = 1)` in one SQLite tx.
+    /// Takes `&self` and coordinates reader exclusion via `Gate::pruning`.
+    pub fn checkpoint_coins(&self) -> Result<()> {
         let Some(cache_arc) = self.coin_cache.as_ref() else {
             return self.gate.check();
         };
         let cache_arc = Arc::clone(cache_arc);
-        let mut started = false;
         let result = self.gate.pruning(|| {
-            const BATCH_ROWS: usize = 65_536;
             let mut db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
             let mut cache = cache_arc.write().map_err(|_| StoreError::Uncertain)?;
             let m = schema::meta(&db)?;
@@ -360,90 +420,54 @@ impl Store {
             if cache.dirty_len() == 0 && m.coins_synced {
                 return Ok(());
             }
-            if m.coins_synced {
-                started = true;
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                require(tx.execute("UPDATE meta SET coins_synced = 0 WHERE id = 1", [])? == 1)?;
-                tx.commit().map_err(|_| StoreError::Uncertain)?;
-            }
+            let dirty = cache.collect_dirty_sorted();
             let ns = m.namespace.to_be_bytes();
-            for shard in 0..cache::SHARDS {
-                let shard_entries = cache.take_dirty_shard(shard);
-                if shard_entries.is_empty() {
-                    continue;
-                }
-                started = true;
-                for chunk in shard_entries.chunks(BATCH_ROWS) {
-                    if self.wal_len() >= self.wal_soft_bytes {
-                        self.truncate_wal_strict(&db)?;
-                    }
-                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    {
-                        let mut ins = tx.prepare_cached(
-                            "INSERT OR REPLACE INTO coins (namespace, k, v) VALUES (?1, ?2, ?3)",
-                        )?;
-                        let mut del =
-                            tx.prepare_cached("DELETE FROM coins WHERE namespace = ?1 AND k = ?2")?;
-                        for (k, v) in chunk {
-                            match v {
-                                Some(v) => require(
-                                    ins.execute(params![
-                                        ns.as_slice(),
-                                        k.as_slice(),
-                                        v.as_slice()
-                                    ])? == 1,
-                                )?,
-                                None => require(
-                                    del.execute(params![ns.as_slice(), k.as_slice()])? <= 1,
-                                )?,
-                            }
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let res = (|| -> Result<()> {
+                {
+                    let mut ins = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO coins (namespace, k, v) VALUES (?1, ?2, ?3)",
+                    )?;
+                    let mut del =
+                        tx.prepare_cached("DELETE FROM coins WHERE namespace = ?1 AND k = ?2")?;
+                    for (k, v) in &dirty {
+                        match v {
+                            Some(v) => require(
+                                ins.execute(params![ns.as_slice(), k.as_slice(), v.as_slice()])?
+                                    == 1,
+                            )?,
+                            None => require(
+                                del.execute(params![ns.as_slice(), k.as_slice()])? <= 1,
+                            )?,
                         }
                     }
+                }
+                require(
+                    tx.execute(
+                        "UPDATE meta SET coins_synced = 1, coins_height = ?1, coins_hash = ?2 WHERE id = 1",
+                        params![i64::from(m.tip.height), m.tip.hash.as_slice()],
+                    )? == 1,
+                )?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
                     tx.commit().map_err(|_| StoreError::Uncertain)?;
-                    if self.wal_len() >= self.wal_soft_bytes {
-                        self.truncate_wal_strict(&db)?;
-                    }
+                    // Clear dirty state ONLY after SQLite commit is durable.
+                    cache.clear_dirty_after_commit();
+                    self.maintain_wal(&db);
+                    Ok(())
+                }
+                Err(err) => {
+                    tx.rollback().map_err(|_| StoreError::Uncertain)?;
+                    Err(err)
                 }
             }
-            started = true;
-            self.truncate_wal_strict(&db)?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let post = schema::meta(&tx)?;
-            require(
-                post.boot == self.boot
-                    && post.network == self.network
-                    && post.generation == m.generation
-                    && post.tip == m.tip
-                    && !post.coins_synced,
-            )?;
-            require(tx.execute("UPDATE meta SET coins_synced = 1 WHERE id = 1", [])? == 1)?;
-            tx.commit().map_err(|_| StoreError::Uncertain)?;
-            self.truncate_wal_strict(&db)?;
-            self.gate.set_wal_pressure(false);
-            Ok(())
         });
-        match result {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                if started || matches!(err, StoreError::Uncertain) {
-                    self.gate.fence();
-                }
-                Err(err)
-            }
+        if matches!(result, Err(StoreError::Uncertain)) {
+            self.gate.fence();
         }
-    }
-
-    fn truncate_wal_strict(&self, db: &Connection) -> Result<()> {
-        let (busy, log, ckpt): (i64, i64, i64) = db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(|_| StoreError::Uncertain)?;
-        if busy != 0 || log < 0 || ckpt != log || self.wal_len() >= self.wal_ceiling_bytes {
-            return Err(StoreError::Uncertain);
-        }
-        self.gate.set_wal_pressure(false);
-        Ok(())
+        result
     }
 
     /// Check reader exclusion before reserving. Persist checks it again.
@@ -477,8 +501,43 @@ impl Store {
         })
     }
 
-    /// Non-blocking check before reserving a new write: attempts WAL truncation if readers are
-    /// idle and reports whether the WAL is still at or above the hard write ceiling.
+    pub fn coins_height(&self) -> Result<u32> {
+        self.gate.writer(|| {
+            let db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
+            let m = schema::meta(&db)?;
+            require(m.boot == self.boot && m.network == self.network)?;
+            Ok(m.coins_height)
+        })
+    }
+
+    pub fn current_floor(&self) -> Result<u32> {
+        self.gate.writer(|| {
+            let db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
+            let m = schema::meta(&db)?;
+            require(m.boot == self.boot && m.network == self.network)?;
+            prune::floor(&db)
+        })
+    }
+
+    pub fn wal_bytes(&self) -> u64 {
+        self.wal_len()
+    }
+
+    pub fn dbcache_bytes(&self) -> u64 {
+        self.coin_cache
+            .as_ref()
+            .and_then(|c| c.read().ok().map(|g| g.live_bytes() as u64))
+            .unwrap_or(0)
+    }
+
+    pub fn set_dbcache_bytes(&self, budget_bytes: usize) {
+        if let Some(cache) = self.coin_cache.as_ref()
+            && let Ok(mut guard) = cache.write()
+        {
+            guard.set_budget_bytes(budget_bytes);
+        }
+    }
+
     pub fn wal_at_ceiling(&self) -> Result<bool> {
         if self.wal_len() < self.wal_ceiling_bytes {
             return Ok(false);
@@ -494,8 +553,6 @@ impl Store {
         fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0)
     }
 
-    // Must run under gate.writer() with writer locked so no new reader pin can race active_readers().
-    // Never blocks on active readers so owner-thread calls stay within subcoind's watchdog budget.
     fn maintain_wal(&self, db: &Connection) {
         let wal_len = self.wal_len();
         if wal_len < self.wal_soft_bytes {
@@ -522,7 +579,6 @@ impl Store {
         }
     }
 
-    // Non-blocking recovery under the standard gate -> writer lock order once readers have drained.
     pub(crate) fn clear_wal_pressure(&self) -> Result<()> {
         if !self.gate.has_wal_pressure() || self.gate.active_readers() > 0 {
             return Ok(());

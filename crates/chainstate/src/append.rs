@@ -69,6 +69,7 @@ pub struct Append {
     pub changes: Vec<Change>,
     pub overwrite: bool,
     pub mtp: u32,
+    pub lineage_ctx: [u8; crate::lineage::CONTEXT_BYTES],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -288,9 +289,6 @@ impl Direct {
             None if parent_tip != active => return Err(Fault::Stale),
             None => {}
         }
-        if branch.is_some() && ext.overwrite() {
-            return Err(Fault::Unsupported);
-        }
         let network = self.parent.context(0).network;
         let next_ctx = ext.next().context(0);
         let child_tip = ext.next().tip();
@@ -323,6 +321,7 @@ impl Direct {
         let mtp = next_ctx.parent_mtp;
         let overwrite = ext.overwrite();
         let (next, changes) = ext.into_parts();
+        let lineage_ctx = next.encode_context();
         let mut payload = Append {
             staged: None,
             branch,
@@ -332,6 +331,7 @@ impl Direct {
             changes,
             overwrite,
             mtp,
+            lineage_ctx,
         };
         let digest = commitment(
             crypto,
@@ -391,6 +391,13 @@ impl Direct {
             return Err(Fault::Busy);
         }
         let active = self.parent.tip();
+        if floor > 0 && floor >= active.height {
+            return Err(Fault::Corrupt);
+        }
+        // After a shorter-heavier reorg, pause pruning until tip grows past floor + RETAIN.
+        if floor > 0 && floor >= crate::retention::oldest_required(active.height) {
+            return Ok(None);
+        }
         let Some(window) =
             crate::prune::plan(active.height, floor, 0, true).map_err(|_| Fault::Corrupt)?
         else {
@@ -990,6 +997,7 @@ mod tests {
             changes: Vec::new(),
             overwrite: false,
             mtp: 0,
+            lineage_ctx: [0; crate::lineage::CONTEXT_BYTES],
         };
         d.flight = Some(Flight {
             ticket: t,
@@ -1076,6 +1084,7 @@ mod tests {
             changes: ch,
             overwrite: false,
             mtp: 10,
+            lineage_ctx: [0; crate::lineage::CONTEXT_BYTES],
         };
         let base = commitment(&StubCrypto, &plan, 1, 1, p, [4; 32]).unwrap();
         plan.network = Network::Mainnet;

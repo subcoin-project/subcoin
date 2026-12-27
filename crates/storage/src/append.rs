@@ -1,4 +1,5 @@
-use crate::{Meta, Result, btc, codec, require, sc, utxo};
+use crate::segments::{NativeBlockInsert, SegmentStore};
+use crate::{Meta, Result, btc, codec, require, sc, segments, utxo};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const MIN_RAW_LEN: usize = 81;
@@ -6,22 +7,25 @@ const MAX_RAW_LEN: usize = 4_000_000;
 
 pub(crate) fn publish(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     block: &sc::append::Append,
 ) -> Result<(u64, sc::Tip)> {
-    publish_inner(db, m, block, true)
+    publish_inner(db, segs, m, block, true)
 }
 
 pub(crate) fn publish_metadata(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     block: &sc::append::Append,
 ) -> Result<(u64, sc::Tip)> {
-    publish_inner(db, m, block, false)
+    publish_inner(db, segs, m, block, false)
 }
 
 fn publish_inner(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     block: &sc::append::Append,
     write_coins: bool,
@@ -31,7 +35,12 @@ fn publish_inner(
     let next_h = m.tip.height.checked_add(1).ok_or(sc::Fault::Overflow)?;
     require(block.tip.height == next_h && block.tip.hash != m.tip.hash)?;
     require((MIN_RAW_LEN..=MAX_RAW_LEN).contains(&block.raw.len()))?;
-    require(block.raw.get(4..36) == Some(m.tip.hash.as_slice()))?;
+    let header: &[u8; 80] = block
+        .raw
+        .get(..80)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(sc::Fault::Corrupt)?;
+    require(header[4..36] == m.tip.hash)?;
     let genesis = btc::genesis_hash(block.network);
     require(block.tip.hash != genesis)?;
     let mut active_at = db.prepare_cached("SELECT hash FROM active WHERE height = ?1")?;
@@ -71,8 +80,22 @@ fn publish_inner(
     require(tip_blob.len() == 68)?;
     let undo = utxo::changes(&block.changes);
     require(!undo.is_empty())?;
-    require(db.prepare_cached("INSERT INTO blocks (hash, admission, parent, tip, body, undo, rebuilt, overwrite) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)")?
-        .execute(params![block.tip.hash.as_slice(), admission, m.tip.hash.as_slice(), tip_blob.as_slice(), block.raw.as_slice(), undo.as_slice(), i64::from(block.overwrite)])? == 1)?;
+    segments::insert_native_block(
+        db,
+        segs,
+        &NativeBlockInsert {
+            hash: &block.tip.hash,
+            admission,
+            height: block.tip.height,
+            parent: &m.tip.hash,
+            tip_blob: &tip_blob,
+            header,
+            lineage_ctx: &block.lineage_ctx,
+            body: &block.raw,
+            undo: &undo,
+            overwrite: block.overwrite,
+        },
+    )?;
     require(
         db.prepare_cached("INSERT INTO active (height, hash, mtp) VALUES (?1, ?2, ?3)")?
             .execute(params![
@@ -84,6 +107,21 @@ fn publish_inner(
     )?;
     if write_coins {
         write_changes(db, m.namespace, &block.changes)?;
+        require(
+            db.prepare_cached(
+                "UPDATE meta SET coins_synced = 1, coins_height = ?1, coins_hash = ?2 WHERE id = 1",
+            )?
+            .execute(params![
+                i64::from(block.tip.height),
+                block.tip.hash.as_slice()
+            ])? == 1,
+        )?;
+    } else {
+        require(
+            db.prepare_cached("UPDATE meta SET coins_synced = 0 WHERE id = 1")?
+                .execute([])?
+                == 1,
+        )?;
     }
     Ok((next_gen, block.tip))
 }
@@ -134,6 +172,7 @@ mod tests {
     use super::*;
     #[test]
     fn replacement_is_ordered_and_rolled_back_on_late_conflict() {
+        let segs = SegmentStore::temp();
         let mut db = Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
         let network = btc::flags::Network::Regtest;
@@ -185,18 +224,21 @@ mod tests {
                 changes,
                 overwrite: h == 3,
                 mtp: u32::from(h) + 1,
+                lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
             }
         };
         for (h, changes) in [(1, vec![put(old.clone())]), (2, vec![])] {
             let tx = db.transaction().unwrap();
-            (m.generation, m.tip) = publish(&tx, m, &block(m.tip, h, changes)).unwrap();
+            (m.generation, m.tip) = publish(&tx, &segs, m, &block(m.tip, h, changes)).unwrap();
+            m.coins_height = m.tip.height;
+            m.coins_hash = m.tip.hash;
             tx.commit().unwrap();
         }
         let pair = vec![spend.clone(), put(new.clone())];
         let mut fail = pair.clone();
         fail.push(spend);
         let tx = db.transaction().unwrap();
-        assert!(publish(&tx, m, &block(m.tip, 3, fail)).is_err());
+        assert!(publish(&tx, &segs, m, &block(m.tip, 3, fail)).is_err());
         assert_eq!(
             crate::read::raw_coin(&tx, m.namespace, &key).unwrap(),
             Some(utxo::coin(&new))
@@ -207,12 +249,9 @@ mod tests {
             Some(utxo::coin(&old))
         );
         let tx = db.transaction().unwrap();
-        publish(&tx, m, &block(m.tip, 3, pair.clone())).unwrap();
-        let undo: Vec<u8> = tx
-            .query_row("SELECT undo FROM blocks WHERE admission=3", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let blk3 = block(m.tip, 3, pair.clone());
+        publish(&tx, &segs, m, &blk3).unwrap();
+        let undo = segments::read_block_undo(&tx, &segs, &blk3.tip.hash).unwrap();
         assert_eq!(utxo::parse_changes(&undo).unwrap(), pair);
         tx.commit().unwrap();
     }

@@ -1,8 +1,9 @@
 //! Cold direct-only mainnet replay verifier for pruned native storage.
+use crate::segments::SegmentStore;
 use crate::{
     Meta, Result, append, btc, codec,
     history::{HistoricalReads, Recovered, compare},
-    prune, recover, require, sc, utxo,
+    prune, recover, require, sc, segments, utxo,
 };
 use rusqlite::{Connection, params};
 use sc::{
@@ -15,8 +16,10 @@ use sc::{
 const MIN_RAW_LEN: usize = 81;
 const MAX_RAW_LEN: usize = 4_000_000;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn audit(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     genesis: &Lineage,
     crypto: &impl btc::Crypto,
@@ -33,9 +36,7 @@ pub(crate) fn audit(
     require(!db.is_autocommit() && m.boot != 0)?;
     let floor = prune::floor(db)?;
     require(
-        m.network == Some(network)
-            && m.generation == u64::from(h) + 1
-            && floor <= h.saturating_sub(sc::retention::RETAIN),
+        m.network == Some(network) && m.generation == u64::from(h) + 1 && (floor == 0 || floor < h),
     )?;
 
     let journal = recover::journal(db, m)?;
@@ -64,9 +65,8 @@ pub(crate) fn audit(
          PRIMARY KEY(namespace,k)) STRICT, WITHOUT ROWID;",
     )?;
 
-    // Keep the height index outermost so SQLite never sorts historical bodies.
     let mut stmt = db.prepare(
-        "SELECT a.height,a.hash,a.mtp,b.parent,b.tip,b.body,b.undo,b.overwrite,b.admission,b.rebuilt,b.pruned
+        "SELECT a.height,a.hash,a.mtp,b.parent,b.tip,b.header,b.overwrite,b.admission,b.rebuilt,b.pruned
          FROM active a CROSS JOIN blocks b ON b.hash=a.hash WHERE a.height>0 ORDER BY a.height",
     )?;
     let mut rows = stmt.query([])?;
@@ -77,25 +77,24 @@ pub(crate) fn audit(
         let (hash, mtp, parent_hash): (btc::Hash, u32, btc::Hash) =
             (r.get(1)?, r.get(2)?, r.get(3)?);
         let tip = codec::parse_tip(&r.get::<_, [u8; 68]>(4)?)?;
-        let stored_body = r.get_ref(5)?.as_blob().map_err(|_| Fault::Corrupt)?;
-        let stored_undo = r.get_ref(6)?.as_blob().map_err(|_| Fault::Corrupt)?;
+        let stored_header: [u8; 80] = r.get(5)?;
         require(
             r.get::<_, u32>(0)? == height
-                && r.get::<_, u64>(8)? == id
-                && r.get::<_, i64>(9)? == 0
-                && r.get::<_, i64>(10)? == i64::from(pruned)
+                && r.get::<_, u64>(7)? == id
+                && r.get::<_, i64>(8)? == 0
+                && r.get::<_, i64>(9)? == i64::from(pruned)
                 && tip.hash == hash
                 && parent_hash == lineage.tip().hash,
         )?;
         let raw = fetch(height, hash)?;
         require(
             (MIN_RAW_LEN..=MAX_RAW_LEN).contains(&raw.len())
-                && if pruned {
-                    raw.get(..80) == Some(stored_body) && stored_undo.is_empty()
-                } else {
-                    raw.as_slice() == stored_body
-                },
+                && raw.get(..80) == Some(stored_header.as_slice()),
         )?;
+        if !pruned {
+            let stored_body = segments::read_block_body(db, segs, &hash)?;
+            require(raw == stored_body)?;
+        }
         let header = raw.first_chunk::<80>().ok_or(Fault::Corrupt)?;
         let expected = lineage
             .advance(crypto, header, now)
@@ -117,16 +116,23 @@ pub(crate) fn audit(
         };
         let ext = validate(&view, &lineage, anchor, &raw)?;
         let overwrite = ext.overwrite();
+        let stored_undo_ok = if pruned {
+            true
+        } else {
+            let stored_undo = segments::read_block_undo(db, segs, &hash)?;
+            stored_undo == utxo::changes(ext.changes())
+        };
         require(
             ext.anchor() == anchor
                 && ext.parent() == lineage.tip()
                 && ext.next() == &expected
-                && r.get::<_, u8>(7)? == u8::from(overwrite)
+                && r.get::<_, u8>(6)? == u8::from(overwrite)
                 && ext.digest() == crypto.sha256d(&raw)
-                && (pruned || stored_undo == utxo::changes(ext.changes()).as_slice()),
+                && stored_undo_ok,
         )?;
 
         let (next, changes) = ext.into_parts();
+        let lineage_ctx = next.encode_context();
         let block = sc::append::Append {
             staged: None,
             branch: None,
@@ -136,6 +142,7 @@ pub(crate) fn audit(
             changes,
             overwrite,
             mtp,
+            lineage_ctx,
         };
         audit.accept(&block, crypto)?;
         append::write_changes(&scratch, m.namespace, &block.changes)?;

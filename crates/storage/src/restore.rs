@@ -1,12 +1,17 @@
-use crate::{HistoricalReads, Meta, Result, append, btc, codec, prune, require, sc, utxo};
-use rusqlite::{Connection, params};
+use crate::segments::SegmentStore;
+use crate::{
+    HistoricalReads, Meta, Result, append, btc, codec, prune, require, sc, segments, utxo,
+};
+use rusqlite::Connection;
 use sc::{
     extension::{Anchor, Extension},
     lineage::Lineage,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prefix(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     genesis: &Lineage,
     crypto: &impl btc::Crypto,
@@ -21,9 +26,7 @@ pub(crate) fn prefix(
         return Ok(());
     }
     require(
-        m.network == Some(genesis.context(now).network)
-            && m.boot != 0
-            && floor <= m.tip.height.saturating_sub(sc::retention::RETAIN),
+        m.network == Some(genesis.context(now).network) && m.boot != 0 && floor < m.tip.height,
     )?;
     let scratch = Connection::open("")?;
     scratch.execute_batch("BEGIN")?;
@@ -34,11 +37,9 @@ pub(crate) fn prefix(
         genesis.context(now).parent_mtp,
     )?;
     let mut select = db.prepare(
-        "SELECT a.hash,a.mtp,b.tip,b.body,b.overwrite FROM active a JOIN blocks b ON b.hash=a.hash
-         WHERE a.height=?1 AND b.pruned=1 AND b.rebuilt=0 AND length(b.body)=80 AND length(b.undo)=0",
+        "SELECT a.hash,a.mtp,b.tip,b.header,b.overwrite FROM active a JOIN blocks b ON b.hash=a.hash
+         WHERE a.height=?1 AND b.pruned=1 AND b.rebuilt=0 AND length(b.header)=80",
     )?;
-    let mut update =
-        db.prepare("UPDATE blocks SET body=?1,undo=?2,pruned=0 WHERE hash=?3 AND pruned=1")?;
     let mut lineage = genesis.clone();
     for height in 1..=floor {
         let (hash, mtp, tip, header, overwrite) = select.query_row([height], |r| {
@@ -87,9 +88,8 @@ pub(crate) fn prefix(
         let undo = utxo::changes(&changes);
         require(utxo::parse_changes(&undo)? == changes)?;
         append::write_changes(&scratch, m.namespace, &changes)?;
-        require(update.execute(params![raw, undo, hash])? == 1)?;
+        segments::restore_native_block(db, segs, &hash, &raw, &undo)?;
         lineage = next;
     }
-    // The caller still audits every admission and compares the complete coin set before commit.
     require(db.execute("UPDATE meta SET floor=0 WHERE id=1 AND floor=?1", [floor])? == 1)
 }

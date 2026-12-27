@@ -488,6 +488,7 @@ mod tests {
             }],
             overwrite: false,
             mtp,
+            lineage_ctx: [0; crate::lineage::CONTEXT_BYTES],
             branch,
         }
     }

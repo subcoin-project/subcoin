@@ -1,24 +1,25 @@
-use crate::{Meta, Result, append, btc, codec, require, sc, utxo};
+use crate::segments::{NativeBlockInsert, SegmentStore};
+use crate::{Meta, Result, append, btc, codec, require, sc, segments, utxo};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, params};
 
 const MIN_RAW_LEN: usize = 81;
 const MAX_RAW_LEN: usize = 4_000_000;
 const MAX_SUFFIX: usize = 16;
-const MAX_DELTA_BYTES: usize = 128 * 1024 * 1024;
-#[cfg(test)]
-const BLOCK_CHARGE: usize = 80 + 32;
+const MAX_BLOCK_UNDO_BYTES: usize = 300_000_000;
 
 #[cfg(test)]
 pub(crate) fn publish(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     block: &sc::append::Append,
     kind: sc::Kind,
 ) -> Result<(u64, sc::Tip)> {
-    apply_admission(db, m, block, kind, None)
+    apply_admission(db, segs, m, block, kind, None)
 }
 pub(crate) fn apply_admission(
     db: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     block: &sc::append::Append,
     kind: sc::Kind,
@@ -48,51 +49,74 @@ pub(crate) fn apply_admission(
         .ok_or(sc::Fault::Corrupt)?;
     require(dup.is_none() && last >= i64::from(m.tip.height))?;
     let admission = last.checked_add(1).ok_or(sc::Fault::Overflow)?;
-    let mut charge = 0;
-    add_charge(&mut charge, &block.changes, true)?;
     let (tip_blob, undo) = (codec::tip(&block.tip), utxo::changes(&block.changes));
     require(
         tip_blob.len() == 68
             && codec::parse_tip(&tip_blob)? == block.tip
-            && undo.len() < MAX_DELTA_BYTES
+            && (4..=MAX_BLOCK_UNDO_BYTES).contains(&undo.len())
             && utxo::parse_changes(&undo)? == block.changes,
     )?;
+    let header: &[u8; 80] = block
+        .raw
+        .get(..80)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(sc::Fault::Corrupt)?;
     if block.staged.is_some() {
         require(apply)?;
-        validate(db, db, m, block, true, charge)?;
+        validate(db, db, m, block, true)?;
         crate::native_stage::merge(db, m, req.ok_or(sc::Fault::Corrupt)?, block)?;
     } else if apply {
         if b.disconnect.len() > MAX_SUFFIX || b.connect.len() >= MAX_SUFFIX {
             return Err(sc::Fault::Unavailable.into());
         }
-        switch(db, db, m, block)?;
+        switch(db, db, segs, m, block)?;
     } else {
-        validate(db, db, m, block, false, charge)?;
+        validate(db, db, m, block, false)?;
     }
     let parent = b.connect.last().map_or(b.fork.hash, |(t, _)| t.hash);
-    require(db.prepare_cached("INSERT INTO blocks (hash, admission, parent, tip, body, undo, rebuilt, overwrite) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)")?
-        .execute(params![block.tip.hash.as_slice(), admission, parent.as_slice(), tip_blob.as_slice(), block.raw.as_slice(), undo.as_slice(), i64::from(block.overwrite)])? == 1)?;
+    segments::insert_native_block(
+        db,
+        segs,
+        &NativeBlockInsert {
+            hash: &block.tip.hash,
+            admission,
+            height: block.tip.height,
+            parent: &parent,
+            tip_blob: &tip_blob,
+            header,
+            lineage_ctx: &block.lineage_ctx,
+            body: &block.raw,
+            undo: &undo,
+            overwrite: block.overwrite,
+        },
+    )?;
+    if apply {
+        require(
+            db.prepare_cached(
+                "UPDATE meta SET coins_synced = 1, coins_height = ?1, coins_hash = ?2 WHERE id = 1",
+            )?
+            .execute(params![
+                i64::from(block.tip.height),
+                block.tip.hash.as_slice()
+            ])? == 1,
+        )?;
+    }
     Ok((next_gen, if apply { block.tip } else { m.tip }))
 }
 
 pub(crate) fn switch(
     active: &Connection,
     history: &Connection,
+    segs: &SegmentStore,
     m: Meta,
     block: &sc::append::Append,
 ) -> Result<()> {
     require(work_gt(block.tip.work, m.tip.work))?;
-    if block.overwrite {
-        return Err(sc::Fault::Unavailable.into());
-    }
-    let mut charge = 0;
-    add_charge(&mut charge, &block.changes, true)?;
-    let (disc_lens, conn_lens) = validate(active, history, m, block, true, charge)?;
+    let (disc_lens, conn_lens) = validate(active, history, m, block, true)?;
     let branch = block.branch.as_ref().ok_or(sc::Fault::Corrupt)?;
-    let mut undo_q = history.prepare_cached("SELECT undo FROM blocks WHERE hash = ?1")?;
     let mut del_a = active.prepare_cached("DELETE FROM active WHERE height = ?1 AND hash = ?2")?;
     for (tip, len) in branch.disconnect.iter().zip(disc_lens) {
-        let mut ch = load_changes(&mut undo_q, &tip.hash, len, &mut charge, false)?;
+        let mut ch = load_changes(history, segs, &tip.hash, len)?;
         ch.reverse();
         for c in &mut ch {
             std::mem::swap(&mut c.before, &mut c.after);
@@ -103,7 +127,7 @@ pub(crate) fn switch(
     let mut ins_a =
         active.prepare_cached("INSERT INTO active (height, hash, mtp) VALUES (?1, ?2, ?3)")?;
     for ((tip, mtp), len) in branch.connect.iter().zip(conn_lens) {
-        let ch = load_changes(&mut undo_q, &tip.hash, len, &mut charge, true)?;
+        let ch = load_changes(history, segs, &tip.hash, len)?;
         append::write_changes(active, m.namespace, &ch)?;
         require(
             ins_a.execute(params![
@@ -129,7 +153,6 @@ fn validate(
     m: Meta,
     block: &sc::append::Append,
     need_undo: bool,
-    mut undo_budget: usize,
 ) -> Result<(Vec<usize>, Vec<usize>)> {
     require(!active.is_autocommit() && m.network == Some(block.network) && m.generation >= 1)?;
     let branch = block.branch.as_ref().ok_or(sc::Fault::Corrupt)?;
@@ -153,7 +176,7 @@ fn validate(
     require(top_h == i64::from(m.tip.height) && top_hash.as_slice() == m.tip.hash.as_slice())?;
     let mut act_q = active.prepare_cached("SELECT hash FROM active WHERE height = ?1")?;
     let mut blk_q = history.prepare_cached(
-        "SELECT parent, tip, overwrite, rebuilt, length(undo) FROM blocks WHERE hash = ?1",
+        "SELECT parent, tip, rebuilt, undo_len, pruned FROM blocks WHERE hash = ?1",
     )?;
     let act_h = |q: &mut CachedStatement<'_>, h: u32| -> Result<Vec<u8>> {
         q.query_row([i64::from(h)], |r| r.get(0))
@@ -165,7 +188,7 @@ fn validate(
         require(fork.hash == genesis && fork.work != [0; 4])?;
     } else {
         let p = act_h(&mut act_q, fork.height - 1)?;
-        check_block(&mut blk_q, fork, &p, false, &mut undo_budget)?;
+        check_block(&mut blk_q, fork, &p, false)?;
     }
     let mut disc_lens = Vec::with_capacity(branch.disconnect.len());
     for (i, &tip) in branch.disconnect.iter().enumerate() {
@@ -173,25 +196,13 @@ fn validate(
         require(i > 0 || tip == m.tip)?;
         link_ok(tip, parent, genesis)?;
         require(act_h(&mut act_q, tip.height)?.as_slice() == tip.hash.as_slice())?;
-        disc_lens.push(check_block(
-            &mut blk_q,
-            tip,
-            &parent.hash,
-            need_undo,
-            &mut undo_budget,
-        )?);
+        disc_lens.push(check_block(&mut blk_q, tip, &parent.hash, need_undo)?);
     }
     let mut prev = fork;
     let mut conn_lens = Vec::with_capacity(branch.connect.len());
     for &(tip, _) in &branch.connect {
         link_ok(tip, prev, genesis)?;
-        conn_lens.push(check_block(
-            &mut blk_q,
-            tip,
-            &prev.hash,
-            need_undo,
-            &mut undo_budget,
-        )?);
+        conn_lens.push(check_block(&mut blk_q, tip, &prev.hash, need_undo)?);
         prev = tip;
     }
     link_ok(block.tip, prev, genesis)?;
@@ -222,9 +233,8 @@ fn check_block(
     tip: sc::Tip,
     parent: &[u8],
     need_undo: bool,
-    undo_budget: &mut usize,
 ) -> Result<usize> {
-    let (p, t, ow, rb, n): (Vec<u8>, Vec<u8>, i64, i64, i64) = q
+    let (p, t, rb, n, pruned): (Vec<u8>, Vec<u8>, i64, i64, bool) = q
         .query_row([tip.hash.as_slice()], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
@@ -232,45 +242,23 @@ fn check_block(
         .ok_or(sc::Fault::Corrupt)?;
     let len = usize::try_from(n).map_err(|_| sc::Fault::Corrupt)?;
     require(p.as_slice() == parent && codec::parse_tip(&t)? == tip)?;
-    if need_undo {
-        if ow != 0 || rb != 0 || len < 4 {
-            return Err(sc::Fault::Unavailable.into());
-        }
-        *undo_budget = undo_budget
-            .checked_add(len)
-            .filter(|&b| b < MAX_DELTA_BYTES)
-            .ok_or(sc::Fault::Unavailable)?;
+    if need_undo && (pruned || rb != 0 || !(4..=MAX_BLOCK_UNDO_BYTES).contains(&len)) {
+        return Err(sc::Fault::Unavailable.into());
     }
     Ok(len)
 }
 
 fn load_changes(
-    q: &mut CachedStatement<'_>,
+    db: &Connection,
+    segs: &SegmentStore,
     hash: &btc::Hash,
     expected: usize,
-    charge: &mut usize,
-    connecting: bool,
 ) -> Result<Vec<btc::Change>> {
-    let raw: Vec<u8> = q
-        .query_row([hash.as_slice()], |r| r.get(0))
-        .optional()?
-        .ok_or(sc::Fault::Corrupt)?;
+    let raw = segments::read_block_undo(db, segs, hash)?;
     require(raw.len() == expected)?;
     let ch = utxo::parse_changes(&raw)?;
-    add_charge(charge, &ch, connecting)?;
+    require(ch.iter().all(|c| c.before.is_some() != c.after.is_some()))?;
     Ok(ch)
-}
-
-fn add_charge(total: &mut usize, changes: &[btc::Change], connecting: bool) -> Result<()> {
-    require(
-        changes
-            .iter()
-            .all(|c| c.before.is_some() != c.after.is_some()),
-    )?;
-    *total = sc::charge_block(*total as u64, changes, connecting)
-        .filter(|&n| n < MAX_DELTA_BYTES as u64)
-        .ok_or(sc::Fault::Unavailable)? as usize;
-    Ok(())
 }
 
 fn work_gt(a: sc::Work, b: sc::Work) -> bool {
@@ -291,14 +279,15 @@ mod tests {
             work: [2, 0, 0, 0],
         };
         let open = || {
+            let segs = SegmentStore::temp();
             let mut db = Connection::open_in_memory().unwrap();
             let tx = db.transaction().unwrap();
             crate::schema::initialize(&tx, genesis, Some(net), 1).unwrap();
             let m = crate::schema::meta(&tx).unwrap();
             tx.commit().unwrap();
-            (db, m)
+            (db, segs, m)
         };
-        let ((mut db, mut m), (mut scratch, mut sm)) = (open(), open());
+        let ((mut db, segs, mut m), (mut scratch, s_segs, mut sm)) = (open(), open());
         let key = |b: u8| btc::OutPoint {
             txid: [b; 32],
             vout: 0,
@@ -338,6 +327,7 @@ mod tests {
                 overwrite: false,
                 mtp,
                 branch,
+                lineage_ctx: [1; sc::lineage::CONTEXT_BYTES],
             }
         };
         let (a1, a2, b2t, b3t) = (tip(1, 1, 4), tip(2, 2, 6), tip(12, 2, 6), tip(13, 3, 8));
@@ -363,9 +353,11 @@ mod tests {
                 None,
             ),
         ] {
-            for (c, meta) in [(&mut db, &mut m), (&mut scratch, &mut sm)] {
+            for (c, s, meta) in [(&mut db, &segs, &mut m), (&mut scratch, &s_segs, &mut sm)] {
                 let tx = c.transaction().unwrap();
-                (meta.generation, meta.tip) = append::publish(&tx, *meta, &blk).unwrap();
+                (meta.generation, meta.tip) = append::publish(&tx, s, *meta, &blk).unwrap();
+                meta.coins_height = meta.tip.height;
+                meta.coins_hash = meta.tip.hash;
                 tx.commit().unwrap();
             }
         }
@@ -385,21 +377,22 @@ mod tests {
         assert!(
             publish(
                 &tx,
+                &segs,
                 m,
                 &mk(a2.hash, tip(9, 3, 8), vec![], 30, None),
                 sc::Kind::Apply
             )
             .is_err()
-                && publish(&tx, m, &b2, sc::Kind::Stage).is_err()
-                && publish(&tx, m, &b2, sc::Kind::Apply).is_err()
+                && publish(&tx, &segs, m, &b2, sc::Kind::Stage).is_err()
+                && publish(&tx, &segs, m, &b2, sc::Kind::Apply).is_err()
         );
         assert_eq!(
-            publish(&tx, m, &b2, sc::Kind::Catalog).unwrap(),
+            publish(&tx, &segs, m, &b2, sc::Kind::Catalog).unwrap(),
             (m.generation + 1, a2)
         );
         m.generation += 1;
         assert!(
-            publish(&tx, m, &b2, sc::Kind::Catalog).is_err()
+            publish(&tx, &segs, m, &b2, sc::Kind::Catalog).is_err()
                 && crate::read::raw_coin(&tx, m.namespace, &key(2)).unwrap()
                     == Some(utxo::coin(&c2))
                 && crate::read::raw_coin(&tx, m.namespace, &key(3))
@@ -419,8 +412,6 @@ mod tests {
             }),
         );
         let tx = db.transaction().unwrap();
-        let mut ow = mk(b2t.hash, b3t, vec![], 33, b3.branch.clone());
-        ow.overwrite = true;
         let bad_fork = mk(
             a2.hash,
             b3t,
@@ -455,17 +446,17 @@ mod tests {
             }),
         );
         assert!(
-            publish(&tx, m, &b3, sc::Kind::Catalog).is_err()
-                && publish(&tx, m, &bad_fork, sc::Kind::Apply).is_err()
+            publish(&tx, &segs, m, &b3, sc::Kind::Catalog).is_err()
+                && publish(&tx, &segs, m, &bad_fork, sc::Kind::Apply).is_err()
         );
-        for bad in [&ow, &big_d, &big_c] {
+        for bad in [&big_d, &big_c] {
             assert!(matches!(
-                publish(&tx, m, bad, sc::Kind::Apply),
+                publish(&tx, &segs, m, bad, sc::Kind::Apply),
                 Err(StoreError::Fault(sc::Fault::Unavailable))
             ));
         }
         assert_eq!(
-            publish(&tx, m, &b3, sc::Kind::Apply).unwrap(),
+            publish(&tx, &segs, m, &b3, sc::Kind::Apply).unwrap(),
             (m.generation + 1, b3t)
         );
         tx.commit().unwrap();
@@ -487,45 +478,38 @@ mod tests {
         {
             let stx = scratch.transaction().unwrap();
             stx.execute("DELETE FROM coins", []).unwrap();
-            assert!(switch(&stx, &db, sm, &b3).is_err());
+            assert!(switch(&stx, &db, &segs, sm, &b3).is_err());
             stx.rollback().unwrap();
         }
         {
             let stx = scratch.transaction().unwrap();
-            switch(&stx, &db, sm, &b3).unwrap();
+            switch(&stx, &db, &segs, sm, &b3).unwrap();
             assert_eq!(coins(&stx, sm.namespace), expect);
             stx.rollback().unwrap();
         }
-        for sql in [
+        // Overwrite-bearing branches succeed; rebuilt blocks fail Unavailable.
+        db.execute(
             "UPDATE blocks SET overwrite=1 WHERE hash=?1",
+            [a2.hash.as_slice()],
+        )
+        .unwrap();
+        {
+            let stx = scratch.transaction().unwrap();
+            switch(&stx, &db, &segs, sm, &b3).unwrap();
+            stx.rollback().unwrap();
+        }
+        db.execute(
             "UPDATE blocks SET overwrite=0, rebuilt=1 WHERE hash=?1",
-        ] {
-            db.execute(sql, [a2.hash.as_slice()]).unwrap();
+            [a2.hash.as_slice()],
+        )
+        .unwrap();
+        {
             let stx = scratch.transaction().unwrap();
             assert!(matches!(
-                switch(&stx, &db, sm, &b3),
+                switch(&stx, &db, &segs, sm, &b3),
                 Err(StoreError::Fault(sc::Fault::Unavailable))
             ));
             stx.rollback().unwrap();
         }
-        db.execute(
-            "UPDATE blocks SET rebuilt=0 WHERE hash=?1",
-            [a2.hash.as_slice()],
-        )
-        .unwrap();
-        let mut q = db
-            .prepare_cached(
-                "SELECT parent, tip, overwrite, rebuilt, length(undo) FROM blocks WHERE hash = ?1",
-            )
-            .unwrap();
-        assert!(
-            matches!(
-                check_block(&mut q, a2, &a1.hash, true, &mut (MAX_DELTA_BYTES - 4)),
-                Err(StoreError::Fault(sc::Fault::Unavailable))
-            ) && matches!(
-                add_charge(&mut (MAX_DELTA_BYTES - BLOCK_CHARGE), &[], true),
-                Err(StoreError::Fault(sc::Fault::Unavailable))
-            )
-        );
     }
 }

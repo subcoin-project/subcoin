@@ -9,7 +9,11 @@ use subcoin_consensus::median::{MAX_MTP_WINDOW as MTP_WINDOW, from_ring};
 use subcoin_consensus::precheck::{Block, PrecheckError};
 use subcoin_consensus::{Crypto, Error, Hash};
 
-use crate::{Tip, add_work};
+use crate::{Fault, Tip, add_work};
+
+/// Fixed canonical encoding length for persisted [`Lineage`] ancestry context:
+/// `bits(4) || times[11](44) || epoch_first_time(4) || bip34_present(1) || bip34_hash(32)`.
+pub const CONTEXT_BYTES: usize = 85;
 
 const GENESIS_LEN: usize = 285;
 
@@ -229,6 +233,66 @@ impl Lineage {
     fn mtp(&self) -> u32 {
         from_ring(&self.times, self.tip.height)
     }
+
+    /// Encodes the non-tip ancestry state needed to resume or branch at this block in O(1).
+    pub fn encode_context(&self) -> [u8; CONTEXT_BYTES] {
+        let mut out = [0u8; CONTEXT_BYTES];
+        out[0..4].copy_from_slice(&self.bits.to_le_bytes());
+        for (i, t) in self.times.iter().enumerate() {
+            let start = 4 + i * 4;
+            out[start..start + 4].copy_from_slice(&t.to_le_bytes());
+        }
+        out[48..52].copy_from_slice(&self.epoch_first_time.to_le_bytes());
+        if let Some(h) = self.bip34_hash {
+            out[52] = 1;
+            out[53..85].copy_from_slice(&h);
+        }
+        out
+    }
+
+    /// Reconstructs a validated [`Lineage`] directly from persisted `(tip, context)` bytes.
+    pub fn from_persisted(
+        network: Network,
+        tip: Tip,
+        bytes: &[u8; CONTEXT_BYTES],
+    ) -> Result<Self, Fault> {
+        if tip.height == 0 || tip.work == [0; 4] {
+            return Err(Fault::Corrupt);
+        }
+        let bits = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if bits == 0 {
+            return Err(Fault::Corrupt);
+        }
+        let mut times = [0u32; MTP_WINDOW];
+        for (i, slot) in times.iter_mut().enumerate() {
+            let s = 4 + i * 4;
+            *slot = u32::from_le_bytes([bytes[s], bytes[s + 1], bytes[s + 2], bytes[s + 3]]);
+        }
+        let epoch_first_time = u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]);
+        let p = params(network);
+        let expect_bip34 = tip.height >= p.bip34_height;
+        let bip34_hash = match bytes[52] {
+            0 if !expect_bip34 => {
+                if bytes[53..85].iter().any(|&b| b != 0) {
+                    return Err(Fault::Corrupt);
+                }
+                None
+            }
+            1 if expect_bip34 => {
+                let h: Hash = bytes[53..85].try_into().map_err(|_| Fault::Corrupt)?;
+                Some(h)
+            }
+            _ => return Err(Fault::Corrupt),
+        };
+        Ok(Self {
+            network,
+            tip,
+            bits,
+            times,
+            epoch_first_time,
+            bip34_hash,
+        })
+    }
 }
 
 fn map_error(err: Error) -> PrecheckError {
@@ -295,6 +359,37 @@ mod tests {
         out[72..76].copy_from_slice(&bits.to_le_bytes());
         out[76..80].copy_from_slice(&nonce.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn persisted_context_round_trip_and_rejections() {
+        let g = Lineage::genesis(&GenesisHashes, Network::Regtest, &REGTEST_GENESIS).unwrap();
+        let h1 = hdr(4, g.tip().hash, 1_296_688_612, 0x207f_ffff, 1);
+        let l1 = g.advance(&ToyCrypto(None), &h1, 1_296_688_612).unwrap();
+        let enc = l1.encode_context();
+        let dec = Lineage::from_persisted(Network::Regtest, l1.tip(), &enc).unwrap();
+        assert_eq!(dec, l1);
+
+        // Height 0 must use genesis(), not from_persisted().
+        assert_eq!(
+            Lineage::from_persisted(Network::Regtest, g.tip(), &enc),
+            Err(Fault::Corrupt)
+        );
+        // Missing BIP34 hash at regtest height >= 1 must fail closed.
+        let mut bad = enc;
+        bad[52] = 0;
+        bad[53..85].fill(0);
+        assert_eq!(
+            Lineage::from_persisted(Network::Regtest, l1.tip(), &bad),
+            Err(Fault::Corrupt)
+        );
+        // Zero bits must fail closed.
+        let mut bad_bits = enc;
+        bad_bits[0..4].fill(0);
+        assert_eq!(
+            Lineage::from_persisted(Network::Regtest, l1.tip(), &bad_bits),
+            Err(Fault::Corrupt)
+        );
     }
 
     #[test]
