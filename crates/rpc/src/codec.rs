@@ -46,6 +46,49 @@ pub enum MethodKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcRequest {
+    Read(RpcRead),
+    Status { id: u64 },
+    Stop { id: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryState {
+    Ready,
+    RedoCatchup,
+    Reindexing,
+}
+
+impl RecoveryState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::RedoCatchup => "redo_catchup",
+            Self::Reindexing => "reindexing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeStatus {
+    pub height: u32,
+    pub hash: Hash,
+    pub work: [u64; 4],
+    pub best_header_height: u32,
+    pub ibd: bool,
+    pub pruned: bool,
+    pub prune_floor: u32,
+    pub coins_height: u32,
+    pub peers_connected: u32,
+    pub unique_netgroups: u32,
+    pub degraded_diversity: bool,
+    pub dbcache_bytes: u64,
+    pub wal_bytes: u64,
+    pub disk_free_mib: u64,
+    pub recovery_state: RecoveryState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
 
 impl fmt::Display for Malformed {
@@ -196,6 +239,100 @@ pub fn decode(frame: &[u8]) -> Result<RpcRead, Malformed> {
     }
 
     Err(Malformed)
+}
+
+pub fn decode_request(frame: &[u8]) -> Result<RpcRequest, Malformed> {
+    if let Ok(read) = decode(frame) {
+        return Ok(RpcRequest::Read(read));
+    }
+    if frame.is_empty() || frame.len() > MAX_REQUEST_BYTES {
+        return Err(Malformed);
+    }
+    let body = frame.strip_suffix(b"\n").ok_or(Malformed)?;
+    let rest = body.strip_prefix(b"{\"id\":\"").ok_or(Malformed)?;
+    let quote_pos = rest.iter().position(|&b| b == b'"').ok_or(Malformed)?;
+    let (id_bytes, rest) = rest.split_at_checked(quote_pos).ok_or(Malformed)?;
+    let id = parse_pos_u64(id_bytes)?;
+    let rest = rest.strip_prefix(b"\",\"method\":\"").ok_or(Malformed)?;
+    if let Some(tail) = rest.strip_prefix(b"get_status\"}") {
+        if !tail.is_empty() {
+            return Err(Malformed);
+        }
+        return Ok(RpcRequest::Status { id });
+    }
+    if let Some(tail) = rest.strip_prefix(b"stop\"}") {
+        if !tail.is_empty() {
+            return Err(Malformed);
+        }
+        return Ok(RpcRequest::Stop { id });
+    }
+    Err(Malformed)
+}
+
+fn check_id(id: u64) -> Result<(), EncodeError> {
+    if id == 0 {
+        return Err(EncodeError::ZeroId);
+    }
+    Ok(())
+}
+
+pub fn encode_status(id: u64, status: &NodeStatus) -> Result<Vec<u8>, EncodeError> {
+    check_id(id)?;
+    let mut out = Vec::with_capacity(1024);
+    out.extend_from_slice(b"{\"id\":\"");
+    push_decimal_u64(&mut out, id);
+    out.extend_from_slice(b"\",\"status\":\"ok\",\"height\":\"");
+    push_decimal_u64(&mut out, u64::from(status.height));
+    out.extend_from_slice(b"\",\"hash\":\"");
+    push_hex_lower(&mut out, &status.hash);
+    out.extend_from_slice(b"\",\"work\":\"");
+    push_work_hex_be(&mut out, status.work);
+    out.extend_from_slice(b"\",\"best_header_height\":\"");
+    push_decimal_u64(&mut out, u64::from(status.best_header_height));
+    out.extend_from_slice(b"\",\"ibd\":");
+    out.extend_from_slice(if status.ibd { b"true" } else { b"false" });
+    out.extend_from_slice(b",\"pruned\":");
+    out.extend_from_slice(if status.pruned { b"true" } else { b"false" });
+    out.extend_from_slice(b",\"prune_floor\":\"");
+    push_decimal_u64(&mut out, u64::from(status.prune_floor));
+    out.extend_from_slice(b"\",\"coins_height\":\"");
+    push_decimal_u64(&mut out, u64::from(status.coins_height));
+    out.extend_from_slice(b"\",\"peers_connected\":\"");
+    push_decimal_u64(&mut out, u64::from(status.peers_connected));
+    out.extend_from_slice(b"\",\"unique_netgroups\":\"");
+    push_decimal_u64(&mut out, u64::from(status.unique_netgroups));
+    out.extend_from_slice(b"\",\"degraded_diversity\":");
+    out.extend_from_slice(if status.degraded_diversity {
+        b"true"
+    } else {
+        b"false"
+    });
+    out.extend_from_slice(b",\"dbcache_bytes\":\"");
+    push_decimal_u64(&mut out, status.dbcache_bytes);
+    out.extend_from_slice(b"\",\"wal_bytes\":\"");
+    push_decimal_u64(&mut out, status.wal_bytes);
+    out.extend_from_slice(b"\",\"disk_free_mib\":\"");
+    push_decimal_u64(&mut out, status.disk_free_mib);
+    out.extend_from_slice(b"\",\"recovery_state\":\"");
+    out.extend_from_slice(status.recovery_state.as_str().as_bytes());
+    out.extend_from_slice(b"\"}\n");
+    if out.len() > MAX_REPLY_BYTES {
+        return Err(EncodeError::ReplyTooLarge { len: out.len() });
+    }
+    Ok(out)
+}
+
+pub fn encode_stop(id: u64, ok: bool) -> Result<Vec<u8>, EncodeError> {
+    check_id(id)?;
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(b"{\"id\":\"");
+    push_decimal_u64(&mut out, id);
+    out.extend_from_slice(if ok {
+        b"\",\"status\":\"ok\",\"stopped\":true}\n"
+    } else {
+        b"\",\"status\":\"error\",\"stopped\":false}\n"
+    });
+    Ok(out)
 }
 
 pub fn encode(reply: &Reply<'_>) -> Result<Vec<u8>, EncodeError> {
@@ -981,5 +1118,97 @@ mod tests {
             "\""
         );
         assert_eq!(out, expected.as_bytes());
+    }
+
+    fn sample_status() -> NodeStatus {
+        NodeStatus {
+            height: 840_000,
+            hash: seq_hash(0x01),
+            work: [2, 0, 0, 0],
+            best_header_height: 840_001,
+            ibd: false,
+            pruned: true,
+            prune_floor: 800_000,
+            coins_height: 839_999,
+            peers_connected: 8,
+            unique_netgroups: 6,
+            degraded_diversity: false,
+            dbcache_bytes: 1_073_741_824,
+            wal_bytes: 16_777_216,
+            disk_free_mib: 65_536,
+            recovery_state: RecoveryState::Ready,
+        }
+    }
+
+    #[test]
+    fn decode_request_all_methods() {
+        assert_eq!(
+            decode_request(b"{\"id\":\"1\",\"method\":\"get_tip\"}\n"),
+            Ok(RpcRequest::Read(RpcRead {
+                id: 1,
+                method: Method::Tip
+            }))
+        );
+        assert_eq!(
+            decode_request(b"{\"id\":\"2\",\"method\":\"get_status\"}\n"),
+            Ok(RpcRequest::Status { id: 2 })
+        );
+        assert_eq!(
+            decode_request(b"{\"id\":\"3\",\"method\":\"stop\"}\n"),
+            Ok(RpcRequest::Stop { id: 3 })
+        );
+        assert_eq!(
+            decode_request(
+                &format!("{{\"id\":\"42\",\"method\":\"get_header\",\"hash\":\"{HASH_HEX}\"}}\n")
+                    .into_bytes()
+            ),
+            Ok(RpcRequest::Read(RpcRead {
+                id: 42,
+                method: Method::Header(seq_hash(0x01))
+            }))
+        );
+    }
+
+    #[test]
+    fn decode_request_rejects_malformed_status_and_stop() {
+        for case in [
+            b"{\"id\":\"0\",\"method\":\"get_status\"}\n".to_vec(),
+            b"{\"id\":\"01\",\"method\":\"stop\"}\n".to_vec(),
+            b"{\"id\":\"1\",\"method\":\"get_status\"}".to_vec(),
+            b"{\"id\":\"1\",\"method\":\"get_status\",\"extra\":1}\n".to_vec(),
+            b"{\"id\":\"1\",\"method\":\"GET_STATUS\"}\n".to_vec(),
+            b"{\"id\":\"1\",\"method\":\"stop\"} \n".to_vec(),
+            b"{\"id\":\"18446744073709551616\",\"method\":\"stop\"}\n".to_vec(),
+            vec![b'a'; MAX_REQUEST_BYTES + 1],
+        ] {
+            assert_eq!(decode_request(&case), Err(Malformed), "accepted: {case:?}");
+        }
+    }
+
+    #[test]
+    fn encode_status_exact_single_line() {
+        let out = encode_status(7, &sample_status()).unwrap();
+        let expected = format!(
+            "{{\"id\":\"7\",\"status\":\"ok\",\"height\":\"840000\",\"hash\":\"{HASH_HEX}\",\"work\":\"0000000000000000000000000000000000000000000000000000000000000002\",\"best_header_height\":\"840001\",\"ibd\":false,\"pruned\":true,\"prune_floor\":\"800000\",\"coins_height\":\"839999\",\"peers_connected\":\"8\",\"unique_netgroups\":\"6\",\"degraded_diversity\":false,\"dbcache_bytes\":\"1073741824\",\"wal_bytes\":\"16777216\",\"disk_free_mib\":\"65536\",\"recovery_state\":\"ready\"}}\n"
+        );
+        assert_eq!(out, expected.as_bytes());
+        assert!(out.len() <= MAX_REPLY_BYTES);
+        assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1);
+    }
+
+    #[test]
+    fn encode_stop_exact_and_id_bounds() {
+        assert_eq!(
+            encode_stop(1, true).unwrap(),
+            b"{\"id\":\"1\",\"status\":\"ok\",\"stopped\":true}\n"
+        );
+        assert_eq!(
+            encode_stop(1, false).unwrap(),
+            b"{\"id\":\"1\",\"status\":\"error\",\"stopped\":false}\n"
+        );
+        assert_eq!(encode_stop(0, true), Err(EncodeError::ZeroId));
+        assert_eq!(encode_status(0, &sample_status()), Err(EncodeError::ZeroId));
+        assert!(encode_stop(u64::MAX, true).is_ok());
+        assert!(encode_status(u64::MAX, &sample_status()).is_ok());
     }
 }

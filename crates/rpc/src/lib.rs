@@ -10,3 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+
+pub use codec::{
+    NodeStatus, RecoveryState, RpcRequest, decode_request, encode_status, encode_stop,
+};

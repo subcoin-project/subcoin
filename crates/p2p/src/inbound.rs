@@ -73,6 +73,22 @@ pub enum InboundError {
     AllocFailed,
 }
 
+impl InboundError {
+    pub const fn is_peer_misbehavior(&self) -> bool {
+        match self {
+            InboundError::BadMagic
+            | InboundError::BadCommand
+            | InboundError::Oversize
+            | InboundError::ShortBlock
+            | InboundError::BadChecksum
+            | InboundError::BlockHashMismatch => true,
+            InboundError::AllocFailed | InboundError::InvalidReservation | InboundError::Closed => {
+                false
+            }
+        }
+    }
+}
+
 struct BlockMatch<M> {
     prefix_hash: [u8; 32],
     reservation: Option<Reservation<M>>,
@@ -767,6 +783,19 @@ mod tests {
         fn sha256d(&self, msg: &[u8]) -> [u8; 32] {
             sha256d(msg)
         }
+    }
+
+    #[test]
+    fn is_peer_misbehavior_classifies_every_variant() {
+        assert!(InboundError::BadMagic.is_peer_misbehavior());
+        assert!(InboundError::BadCommand.is_peer_misbehavior());
+        assert!(InboundError::Oversize.is_peer_misbehavior());
+        assert!(InboundError::ShortBlock.is_peer_misbehavior());
+        assert!(InboundError::BadChecksum.is_peer_misbehavior());
+        assert!(InboundError::BlockHashMismatch.is_peer_misbehavior());
+        assert!(!InboundError::AllocFailed.is_peer_misbehavior());
+        assert!(!InboundError::InvalidReservation.is_peer_misbehavior());
+        assert!(!InboundError::Closed.is_peer_misbehavior());
     }
 
     #[test]
