@@ -173,7 +173,7 @@ impl<'a> AwaitMtp<'a> {
             return Err(PrecheckError::Unsupported("parent-context-mismatch"));
         }
         let view = readset::bind(&self.block, &ctx, self.coins, mtps)?;
-        let tx = native::validate(crypto, self.raw, &ctx, &view)?;
+        let tx = native::validate_checked(crypto, &self.block, &ctx, &view)?;
         let next = self
             .parent
             .advance(crypto, self.block.header(), self.anchor.now)?;

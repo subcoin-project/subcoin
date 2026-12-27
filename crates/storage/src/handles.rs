@@ -111,10 +111,14 @@ impl Store {
             db.execute_batch("BEGIN")?;
             let start_ms = self.now_ms();
             let meta = schema::meta(&db)?;
-            if meta.boot != self.boot
-                || meta.network != self.network
-                || meta.coins_synced != self.coin_cache.is_none()
-            {
+            let synced_ok = match &self.coin_cache {
+                Some(cache) => cache
+                    .read()
+                    .map(|g| !meta.coins_synced || g.dirty_len() == 0)
+                    .unwrap_or(false),
+                None => meta.coins_synced,
+            };
+            if meta.boot != self.boot || meta.network != self.network || !synced_ok {
                 return Err(sc::Fault::Stale.into());
             }
             Ok((db, meta, start_ms))

@@ -8,8 +8,9 @@ use subcoin_node::{Result, direct::Replay};
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(5);
 
-// Private regtest only. Cold validation may replay the entire retained history.
-const BOOT_DEADLINE: Duration = Duration::from_secs(120);
+// Cold validation may replay the entire retained history. Progress beats
+// extend this hang budget during recovery; a genuine hang still exits 75.
+pub(super) const BOOT_DEADLINE: Duration = Duration::from_secs(120);
 
 fn monitor(rx: Receiver<Option<Instant>>, first: Instant) {
     let mut until = Some(first);
@@ -35,23 +36,53 @@ pub(super) struct Guarded {
     until: Option<Instant>,
 }
 
+/// Resets the boot hang timer on recovery progress. Each `beat` extends both
+/// the monitor deadline and the recorded boot deadline; a genuine hang still exits `75`.
+pub(super) struct Heartbeat {
+    alarm: SyncSender<Option<Instant>>,
+    deadline: Duration,
+    latest: std::cell::Cell<Instant>,
+}
+
+impl Heartbeat {
+    pub(super) fn beat(&self) {
+        let next = Instant::now() + self.deadline;
+        self.latest.set(next);
+        let _ = self.alarm.send(Some(next));
+    }
+}
+
 pub(super) fn run(
     open: impl FnOnce() -> Result<Replay>,
     use_chain: impl FnOnce(&mut Guarded) -> Result<()>,
 ) -> Result<()> {
+    run_with_boot(BOOT_DEADLINE, |_| open(), use_chain)
+}
+
+pub(super) fn run_with_boot(
+    boot_deadline: Duration,
+    open: impl FnOnce(&Heartbeat) -> Result<Replay>,
+    use_chain: impl FnOnce(&mut Guarded) -> Result<()>,
+) -> Result<()> {
     thread::scope(|scope| {
         let (alarm, rx) = mpsc::sync_channel(2);
-        let boot = Instant::now() + BOOT_DEADLINE;
+        let boot = Instant::now() + boot_deadline;
         thread::Builder::new()
             .name("subcoind-watch".into())
             .spawn_scoped(scope, move || monitor(rx, boot))
             .map_err(|e| format!("watchdog: {e}"))?;
+        let heartbeat = Heartbeat {
+            alarm: alarm.clone(),
+            deadline: boot_deadline,
+            latest: std::cell::Cell::new(boot),
+        };
         let mut owner = Guarded {
             chain: None,
             alarm,
             until: Some(boot),
         };
-        owner.chain = Some(open()?);
+        owner.chain = Some(open(&heartbeat)?);
+        owner.until = Some(heartbeat.latest.get());
         owner.update(None);
         use_chain(&mut owner)
     })
@@ -72,6 +103,20 @@ impl Guarded {
         if self.until.is_none() {
             self.update(Some(Instant::now() + DEADLINE));
         }
+    }
+
+    pub(super) fn supervise<T>(
+        &mut self,
+        deadline: Duration,
+        work: impl FnOnce() -> T,
+    ) -> Result<T> {
+        if self.until.is_some() {
+            return Err("native owner stopping".into());
+        }
+        self.update(Some(Instant::now() + deadline));
+        let value = work();
+        self.update(None);
+        Ok(value)
     }
 
     pub(super) fn call<T>(

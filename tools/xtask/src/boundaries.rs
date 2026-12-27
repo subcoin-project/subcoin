@@ -400,6 +400,8 @@ fn check_manifest_deps(p: &Value, m: &Member, root: &Path) -> Result<(), Box<dyn
         let secp = m.name == "subcoin-crypto" && name == "secp256k1";
         let exact_features = if secp {
             d.get("features") == Some(&serde_json::json!(["alloc"]))
+        } else if name == "sha2" {
+            d.get("features") == Some(&serde_json::json!(["asm"]))
         } else {
             a(d, "features")?.is_empty()
         };

@@ -7,6 +7,7 @@ pub mod regtest_fixture;
 use std::fmt::{self, Write};
 use subcoin_chainstate as sc;
 use subcoin_consensus as btc;
+pub use subcoin_consensus::flags::Network;
 use subcoin_storage as db;
 
 /// Structured error returned by `subcoin-node` coordinators and runners.

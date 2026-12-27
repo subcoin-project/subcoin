@@ -1,4 +1,5 @@
-//! Outbound regtest connections. Chainstate admits each header before a body request.
+//! Outbound connections (loopback-only on regtest; explicit addresses on mainnet).
+//! Chainstate admits each header before a body request.
 
 mod window;
 
@@ -21,7 +22,6 @@ use subcoin_p2p::sync::{
 };
 use subcoin_p2p::wire;
 
-const NETWORK: Network = Network::Regtest;
 const READ_CHUNK_LEN: usize = 8192;
 const TICK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const USER_AGENT: &[u8] = b"/subcoind:0.1/";
@@ -57,6 +57,7 @@ const CMD_BLOCKTXN: [u8; 12] = cmd(b"blocktxn");
 type Target = ([u8; 80], BlockHash, u32);
 
 pub(crate) struct Peer {
+    network: Network,
     id: PeerId,
     _nonce: crate::nonces::Nonce,
     stream: TcpStream,
@@ -81,8 +82,9 @@ impl Peer {
         height: u32,
         now: u64,
         locator: HeaderLocator,
+        network: Network,
     ) -> Result<Self, String> {
-        Self::connect_slot(addr, height, now, locator, 0)
+        Self::connect_slot(addr, height, now, locator, network, 0)
     }
 
     fn connect_slot(
@@ -90,10 +92,14 @@ impl Peer {
         height: u32,
         now: u64,
         locator: HeaderLocator,
+        network: Network,
         slot: usize,
     ) -> Result<Self, String> {
-        if !addr.ip().is_loopback() || addr.port() == 0 {
-            return Err("loopback peer with nonzero port required".into());
+        if addr.port() == 0 {
+            return Err("nonzero port required".into());
+        }
+        if network == Network::Regtest && !addr.ip().is_loopback() {
+            return Err("loopback peer required on regtest".into());
         }
         let start_height =
             i32::try_from(height).map_err(|_| "start height overflow".to_string())?;
@@ -108,7 +114,7 @@ impl Peer {
             TcpStream::connect_timeout(&addr, hs_timeout).map_err(|e| format!("connect: {e}"))?;
         let _ = stream.set_nodelay(true);
         let id = PeerId(slot as u64 + 1);
-        let mut config = SchedulerConfig::new(NETWORK);
+        let mut config = SchedulerConfig::new(network);
         config.online = true;
         config.max_target_window = subcoin_p2p::sync::MAX_BLOCKS_IN_TRANSIT_PER_PEER as usize;
         let mut scheduler =
@@ -125,6 +131,7 @@ impl Peer {
         };
 
         let mut peer = Self {
+            network,
             id,
             _nonce: nonce,
             stream,
@@ -132,7 +139,7 @@ impl Peer {
             start_height,
             scheduler,
             session_id,
-            framer: InboundFramer::new(NETWORK),
+            framer: InboundFramer::new(network),
             discard_checksum: StreamChecksum::default(),
             active_body: None,
             locator,
@@ -342,7 +349,7 @@ impl Peer {
         payload: &[u8],
         deadline: Instant,
     ) -> Result<(), String> {
-        let frame = wire::encode_frame(NETWORK, command, payload, &self.crypto)
+        let frame = wire::encode_frame(self.network, command, payload, &self.crypto)
             .map_err(|e| self.fail(format!("encode frame: {e:?}")))?;
         self.write_all(&frame, deadline)
     }
@@ -686,7 +693,8 @@ mod tests {
                 SocketAddr::from(([192, 0, 2, 1], 18444)),
                 0,
                 1,
-                locator([0; 32])
+                locator([0; 32]),
+                Network::Regtest,
             )
             .is_err()
         );
@@ -695,7 +703,18 @@ mod tests {
                 SocketAddr::from(([127, 0, 0, 1], 0)),
                 0,
                 1,
-                locator([0; 32])
+                locator([0; 32]),
+                Network::Regtest,
+            )
+            .is_err()
+        );
+        assert!(
+            Peer::connect(
+                SocketAddr::from(([192, 0, 2, 1], 0)),
+                0,
+                1,
+                locator([0; 32]),
+                Network::Mainnet,
             )
             .is_err()
         );
@@ -751,7 +770,8 @@ mod tests {
             send_raw(&mut s, CMD_BLOCK, &bad_block[..82], &crypto);
             send_raw(&mut s, CMD_BLOCK, BLOCK, &crypto);
         });
-        let mut peer = Peer::connect(addr, 0, 1_700_000_000, locator(parent)).unwrap();
+        let mut peer =
+            Peer::connect(addr, 0, 1_700_000_000, locator(parent), Network::Regtest).unwrap();
         let expected: [u8; 80] = BLOCK[..80].try_into().unwrap();
         assert_eq!(
             peer.headers(parent, |headers| {
@@ -781,7 +801,7 @@ mod tests {
             let (mut s, _) = l1.accept().unwrap();
             server_handshake(&mut s, 0, &ScriptVerifier::new());
         });
-        assert!(Peer::connect(a1, 0, 1_700_000_000, locator([0; 32])).is_err());
+        assert!(Peer::connect(a1, 0, 1_700_000_000, locator([0; 32]), Network::Regtest).is_err());
         t1.join().unwrap();
 
         let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -793,7 +813,8 @@ mod tests {
             let _ = recv_frame(&mut s, &crypto);
             let _ = s.read(&mut [0u8; 1]);
         });
-        let mut peer = Peer::connect(a2, 0, 1_700_000_000, locator([0; 32])).unwrap();
+        let mut peer =
+            Peer::connect(a2, 0, 1_700_000_000, locator([0; 32]), Network::Regtest).unwrap();
         peer.headers_timeout = Duration::from_millis(50);
         assert!(peer.headers([0; 32], |_| panic!()).is_err());
         assert!(peer.block([0; 32], 1).is_err());
@@ -812,7 +833,8 @@ mod tests {
             hdr[16..20].copy_from_slice(&(MAX_PROTOCOL_MESSAGE_LENGTH + 1).to_le_bytes());
             let _ = s.write_all(&hdr);
         });
-        let mut peer = Peer::connect(a3, 0, 1_700_000_000, locator([0; 32])).unwrap();
+        let mut peer =
+            Peer::connect(a3, 0, 1_700_000_000, locator([0; 32]), Network::Regtest).unwrap();
         assert!(peer.headers([0; 32], |_| panic!()).is_err());
         t3.join().unwrap();
     }
@@ -833,7 +855,8 @@ mod tests {
             assert_eq!(s.read(&mut [0u8; 1]).unwrap(), 0);
         });
         let parent = BLOCK[4..36].try_into().unwrap();
-        let mut peer = Peer::connect(addr, 0, 1_700_000_000, locator(parent)).unwrap();
+        let mut peer =
+            Peer::connect(addr, 0, 1_700_000_000, locator(parent), Network::Regtest).unwrap();
         assert_eq!(
             peer.headers(parent, |_| Err("not admitted".into()))
                 .unwrap_err(),
@@ -857,7 +880,8 @@ mod tests {
             wire[20] ^= 1;
             s.write_all(&wire).unwrap();
         });
-        let mut peer = Peer::connect(addr, 0, 1_700_000_000, locator([1; 32])).unwrap();
+        let mut peer =
+            Peer::connect(addr, 0, 1_700_000_000, locator([1; 32]), Network::Regtest).unwrap();
         let error = peer.headers([1; 32], |_| panic!()).unwrap_err();
         assert!(error.to_ascii_lowercase().contains("checksum"), "{error}");
         srv.join().unwrap();
@@ -888,7 +912,8 @@ mod tests {
             assert_eq!((cmd, &req[5..37]), (CMD_GETHEADERS, &want[..]));
             send_raw(&mut s, CMD_HEADERS, &[0], &crypto);
         });
-        let mut peer = Peer::connect(addr, 0, 1_700_000_000, locator([1; 32])).unwrap();
+        let mut peer =
+            Peer::connect(addr, 0, 1_700_000_000, locator([1; 32]), Network::Regtest).unwrap();
         // This test injects prior header admission to exercise the transport limit only.
         let batch = peer
             .headers([1; 32], |headers| {
@@ -999,7 +1024,8 @@ mod tests {
                     send_raw(&mut s, CMD_HEADERS, &payload, &crypto);
                 }
             });
-            let mut peer = Peer::connect(addr, 6_000, 1_700_000_000, initial).unwrap();
+            let mut peer =
+                Peer::connect(addr, 6_000, 1_700_000_000, initial, Network::Regtest).unwrap();
             let mut current = local(6_000);
             // Inject checked targets to isolate pagination from proof-of-work and body validation.
             for (page, count) in [2000, 2000, 1].into_iter().enumerate() {
@@ -1105,7 +1131,7 @@ mod tests {
         });
         let parent = BLOCK[4..36].try_into().unwrap();
         let now = 1_700_000_000;
-        let mut peer = Peer::connect(addrs[0], 0, now, locator(parent)).unwrap();
+        let mut peer = Peer::connect(addrs[0], 0, now, locator(parent), Network::Regtest).unwrap();
         let crypto = ScriptVerifier::new();
         let page = peer
             .headers(parent, |headers| {

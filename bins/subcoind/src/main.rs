@@ -111,37 +111,56 @@ fn run() -> Result<()> {
         }
         config::CliAction::Run(cfg) => cfg,
     };
-    watch::run(
-        || match cfg.history {
-            Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {
-                history::open(&cfg.datadir, addr, now()?)
-            }
-            _ => Replay::regtest(&cfg.datadir, now()?),
-        },
-        |chain| {
-            chain.call(Instant::now(), |chain| {
-                let (tip, generation) = chain.position()?;
-                println!("opened height={} generation={generation}", tip.height);
-                Ok(())
-            })?;
-            if !cfg.peers.is_empty() {
-                service::sync(chain, &cfg)?
-            }
-            if cfg.prune {
-                while chain.call(Instant::now(), Replay::prune)?.is_some() {}
-            }
-            if let Some(bind) = cfg.rpc {
-                if !bind.ip().is_loopback() {
-                    return Err("RPC must be loopback".into());
-                }
-                let listener = chain.call(Instant::now(), |_| {
-                    TcpListener::bind(bind).map_err(|e| e.into())
-                })?;
-                return service::serve(chain, &cfg, listener);
-            }
+    let btc_network = match cfg.network {
+        subcoin_p2p::session::Network::Mainnet => subcoin_node::Network::Mainnet,
+        subcoin_p2p::session::Network::Regtest => subcoin_node::Network::Regtest,
+    };
+    let use_chain = |chain: &mut watch::Guarded| -> Result<()> {
+        chain.call(Instant::now(), |chain| {
+            let (tip, generation) = chain.position()?;
+            println!("opened height={} generation={generation}", tip.height);
             Ok(())
-        },
-    )
+        })?;
+        if !cfg.peers.is_empty() {
+            service::sync(chain, &cfg)?
+        }
+        if cfg.prune {
+            while chain.call(Instant::now(), Replay::prune)?.is_some() {}
+        }
+        if let Some(bind) = cfg.rpc {
+            if !bind.ip().is_loopback() {
+                return Err("RPC must be loopback".into());
+            }
+            let listener = chain.call(Instant::now(), |_| {
+                TcpListener::bind(bind).map_err(|e| e.into())
+            })?;
+            return service::serve(chain, &cfg, listener);
+        }
+        Ok(())
+    };
+    match cfg.network {
+        subcoin_p2p::session::Network::Mainnet => watch::run_with_boot(
+            watch::BOOT_DEADLINE,
+            |heartbeat| match cfg.history {
+                Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {
+                    history::open(&cfg.datadir, addr, now()?, cfg.network, Some(heartbeat))
+                }
+                _ => Replay::open_network_with_progress(&cfg.datadir, btc_network, now()?, || {
+                    heartbeat.beat()
+                }),
+            },
+            use_chain,
+        ),
+        subcoin_p2p::session::Network::Regtest => watch::run(
+            || match cfg.history {
+                Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {
+                    history::open(&cfg.datadir, addr, now()?, cfg.network, None)
+                }
+                _ => Replay::open_network(&cfg.datadir, btc_network, now()?),
+            },
+            use_chain,
+        ),
+    }
 }
 
 fn main() -> std::process::ExitCode {

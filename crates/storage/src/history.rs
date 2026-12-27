@@ -1,5 +1,6 @@
-use crate::{Result, Store, append, btc, codec, recover, require, sc, utxo};
+use crate::{Result, Store, append, btc, codec, recover, require, sc, schema, utxo};
 use rusqlite::Connection;
+use rusqlite::params;
 use sc::{
     extension::{Anchor, Extension},
     lineage::Lineage,
@@ -72,93 +73,150 @@ impl Store {
         genesis: &Lineage,
         crypto: &impl btc::Crypto,
         now: u64,
+        fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+        validate: impl FnMut(&HistoricalReads<'_>, &Lineage, Anchor, &[u8]) -> Result<Extension>,
+    ) -> Result<(Self, u64, Recovered)> {
+        Self::reopen_native_mode(dir, genesis, crypto, now, fetch, validate, false)
+    }
+
+    /// Buffered variant: same audited verification, but `Self::start` fails closed unless
+    /// `coins_synced == true`, and the clean `CoinCache` is hydrated from persisted `coins`.
+    /// A pending reservation is preserved in `Recovered.journal` for `Direct::recover`.
+    pub fn reopen_native_buffered(
+        dir: &std::path::Path,
+        genesis: &Lineage,
+        crypto: &impl btc::Crypto,
+        now: u64,
+        fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+        validate: impl FnMut(&HistoricalReads<'_>, &Lineage, Anchor, &[u8]) -> Result<Extension>,
+    ) -> Result<(Self, u64, Recovered)> {
+        Self::reopen_native_mode(dir, genesis, crypto, now, fetch, validate, true)
+    }
+
+    fn reopen_native_mode(
+        dir: &std::path::Path,
+        genesis: &Lineage,
+        crypto: &impl btc::Crypto,
+        now: u64,
         mut fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
         mut validate: impl FnMut(&HistoricalReads<'_>, &Lineage, Anchor, &[u8]) -> Result<Extension>,
+        buffered: bool,
     ) -> Result<(Self, u64, Recovered)> {
-        Self::start(dir, false, false, Some(genesis), |db, m| {
-            let journal = recover::journal(db, m)?;
-            crate::restore::prefix(db, m, genesis, crypto, now, &mut validate, &mut fetch)?;
-            let network = m.network.ok_or(sc::Fault::Corrupt)?;
-            if m.generation != u64::from(m.tip.height) + 1
-                || journal.pending.is_some_and(|r| {
-                    matches!(
-                        r.kind,
-                        sc::Kind::Catalog | sc::Kind::Stage | sc::Kind::Prune
-                    )
-                })
-                || journal.outcomes.iter().any(|o| {
-                    matches!(
-                        o.request.kind,
-                        sc::Kind::Catalog | sc::Kind::Stage | sc::Kind::Prune
-                    )
-                })
-            {
-                return audit_branches(db, m, genesis, crypto, now, &mut validate, journal);
-            }
-            let mut audit = sc::resume::begin(genesis.clone(), m.generation, m.tip, journal)?;
-            let h = m.tip.height;
-            let valid:bool=db.query_row(
+        let (store, boot, recovered) = Self::start(
+            dir,
+            false,
+            buffered,
+            Some(genesis),
+            |db, m| {
+                let journal = recover::journal(db, m)?;
+                crate::restore::prefix(db, m, genesis, crypto, now, &mut validate, &mut fetch)?;
+                let network = m.network.ok_or(sc::Fault::Corrupt)?;
+                if m.generation != u64::from(m.tip.height) + 1
+                    || journal.pending.is_some_and(|r| {
+                        matches!(
+                            r.kind,
+                            sc::Kind::Catalog | sc::Kind::Stage | sc::Kind::Prune
+                        )
+                    })
+                    || journal.outcomes.iter().any(|o| {
+                        matches!(
+                            o.request.kind,
+                            sc::Kind::Catalog | sc::Kind::Stage | sc::Kind::Prune
+                        )
+                    })
+                {
+                    return audit_branches(db, m, genesis, crypto, now, &mut validate, journal);
+                }
+                let mut audit = sc::resume::begin(genesis.clone(), m.generation, m.tip, journal)?;
+                let h = m.tip.height;
+                let valid:bool=db.query_row(
                 "SELECT (SELECT count(*) FROM active)=?1+1 AND (SELECT count(*) FROM blocks)=?1
                  AND (SELECT mtp FROM active WHERE height=0)=?2 AND NOT EXISTS(SELECT 1 FROM staging)",
                 rusqlite::params![h,genesis.context(now).parent_mtp],|r|r.get(0))?;
-            require(valid)?;
-            // Empty filename gives a private temporary database, deleted on close.
-            let scratch = Connection::open("")?;
-            scratch.execute_batch("BEGIN; CREATE TABLE coins(namespace BLOB NOT NULL, k BLOB NOT NULL, v BLOB NOT NULL, PRIMARY KEY(namespace,k)) STRICT, WITHOUT ROWID;")?;
-            let mut stmt=db.prepare(
+                require(valid)?;
+                // Empty filename gives a private temporary database, deleted on close.
+                let scratch = Connection::open("")?;
+                scratch.execute_batch("BEGIN; CREATE TABLE coins(namespace BLOB NOT NULL, k BLOB NOT NULL, v BLOB NOT NULL, PRIMARY KEY(namespace,k)) STRICT, WITHOUT ROWID;")?;
+                let mut stmt=db.prepare(
                 "SELECT a.height,a.hash,a.mtp,b.parent,b.tip,b.body,b.undo,b.overwrite,b.admission,b.rebuilt
                  FROM active a JOIN blocks b ON b.hash=a.hash ORDER BY a.height")?;
-            let mut rows = stmt.query([])?;
-            for height in 1..=h {
-                let r = rows.next()?.ok_or(sc::Fault::Corrupt)?;
-                let tip = codec::parse_tip(&r.get::<_, Vec<u8>>(4)?)?;
-                let parent = audit.parent();
-                require(
-                    tip.height == height
-                        && r.get::<_, u32>(0)? == height
-                        && r.get::<_, Vec<u8>>(1)? == tip.hash
-                        && r.get::<_, Vec<u8>>(3)? == parent.tip().hash
-                        && r.get::<_, u32>(8)? == height
-                        && !r.get::<_, bool>(9)?,
-                )?;
-                let block = sc::append::Append {
-                    staged: None,
-                    branch: None,
-                    network,
-                    tip,
-                    mtp: r.get(2)?,
-                    raw: r.get(5)?,
-                    changes: utxo::parse_changes(&r.get::<_, Vec<u8>>(6)?)?,
-                    overwrite: r.get(7)?,
-                };
-                let id = u64::from(height);
-                let anchor = Anchor {
-                    boot: m.boot,
-                    generation: id,
-                    snapshot: id,
-                    job: id,
-                    now,
-                };
-                let view = HistoricalReads {
-                    fork: None,
-                    scratch: &scratch,
-                    history: db,
-                    parent: height - 1,
-                    namespace: m.namespace,
-                };
-                let ext = validate(&view, parent, anchor, &block.raw)?;
-                audit.verify_block(crypto, &block, &ext, now)?;
-                append::write_changes(&scratch, m.namespace, &block.changes)?;
+                let mut rows = stmt.query([])?;
+                for height in 1..=h {
+                    let r = rows.next()?.ok_or(sc::Fault::Corrupt)?;
+                    let tip = codec::parse_tip(&r.get::<_, Vec<u8>>(4)?)?;
+                    let parent = audit.parent();
+                    require(
+                        tip.height == height
+                            && r.get::<_, u32>(0)? == height
+                            && r.get::<_, Vec<u8>>(1)? == tip.hash
+                            && r.get::<_, Vec<u8>>(3)? == parent.tip().hash
+                            && r.get::<_, u32>(8)? == height
+                            && !r.get::<_, bool>(9)?,
+                    )?;
+                    let block = sc::append::Append {
+                        staged: None,
+                        branch: None,
+                        network,
+                        tip,
+                        mtp: r.get(2)?,
+                        raw: r.get(5)?,
+                        changes: utxo::parse_changes(&r.get::<_, Vec<u8>>(6)?)?,
+                        overwrite: r.get(7)?,
+                    };
+                    let id = u64::from(height);
+                    let anchor = Anchor {
+                        boot: m.boot,
+                        generation: id,
+                        snapshot: id,
+                        job: id,
+                        now,
+                    };
+                    let view = HistoricalReads {
+                        fork: None,
+                        scratch: &scratch,
+                        history: db,
+                        parent: height - 1,
+                        namespace: m.namespace,
+                    };
+                    let ext = validate(&view, parent, anchor, &block.raw)?;
+                    audit.verify_block(crypto, &block, &ext, now)?;
+                    append::write_changes(&scratch, m.namespace, &block.changes)?;
+                }
+                require(rows.next()?.is_none())?;
+                compare(db, &scratch)?;
+                let (lineage, journal) = audit.finish()?;
+                Ok(Recovered {
+                    lineage,
+                    journal,
+                    generation: m.generation,
+                })
+            },
+        )?;
+        if buffered {
+            let db = store
+                .writer
+                .lock()
+                .map_err(|_| crate::StoreError::Uncertain)?;
+            let mut cache = store
+                .coin_cache
+                .as_ref()
+                .ok_or(sc::Fault::Corrupt)?
+                .write()
+                .map_err(|_| crate::StoreError::Uncertain)?;
+            let m = schema::meta(&db)?;
+            require(m.coins_synced && cache.generation() == m.generation)?;
+            let ns = m.namespace.to_be_bytes();
+            let mut stmt = db.prepare("SELECT k, v FROM coins WHERE namespace = ?1 ORDER BY k")?;
+            let mut rows = stmt.query(params![ns.as_slice()])?;
+            while let Some(row) = rows.next()? {
+                let k: Vec<u8> = row.get(0)?;
+                let v: Vec<u8> = row.get(1)?;
+                let k: [u8; 36] = k.try_into().map_err(|_| sc::Fault::Corrupt)?;
+                cache.insert_hydrated(k, v);
             }
-            require(rows.next()?.is_none())?;
-            compare(db, &scratch)?;
-            let (lineage, journal) = audit.finish()?;
-            Ok(Recovered {
-                lineage,
-                journal,
-                generation: m.generation,
-            })
-        })
+            require(cache.dirty_len() == 0)?;
+        }
+        Ok((store, boot, recovered))
     }
 }
 

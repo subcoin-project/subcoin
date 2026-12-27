@@ -2,7 +2,7 @@
 
 use super::{
     BLOCK_TIMEOUT_SECS, BlockHash, BlockReceipt, CMD_NOTFOUND, Duration, HeaderAdmission,
-    HeaderLocator, MSG_BLOCK, MSG_WITNESS_BLOCK, OrderedBody, Peer, Phase, ReleaseOutcome,
+    HeaderLocator, MSG_BLOCK, MSG_WITNESS_BLOCK, Network, OrderedBody, Peer, Phase, ReleaseOutcome,
     SocketAddr, Target, ValidatedHeader, packets,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +35,8 @@ impl Peer {
         targets: &[Target],
         mut consume: impl FnMut(BlockHash, u32, Vec<u8>) -> Result<(), String>,
     ) -> Result<(), String> {
-        validate_addrs(addrs)?;
+        let network = self.network;
+        validate_addrs(addrs, network)?;
         if !addrs.contains(&self.addr) {
             return Err("missing lead peer".into());
         }
@@ -65,7 +66,8 @@ impl Peer {
             for (index, &addr) in addrs.iter().filter(|&&a| a != self.addr).enumerate() {
                 let locator = start.clone();
                 handles.push(scope.spawn(move || {
-                    let mut peer = Self::connect_slot(addr, tip_height, now, locator, index + 1)?;
+                    let mut peer =
+                        Self::connect_slot(addr, tip_height, now, locator, network, index + 1)?;
                     peer.require_page(targets)?;
                     Ok::<_, String>(peer)
                 }));
@@ -271,14 +273,14 @@ impl Peer {
     }
 }
 
-fn validate_addrs(addrs: &[SocketAddr]) -> Result<(), String> {
+fn validate_addrs(addrs: &[SocketAddr], network: Network) -> Result<(), String> {
     if addrs.is_empty() || addrs.len() > usize::from(MAX_SESSIONS) {
         return Err(format!("expected 1..={MAX_SESSIONS} peer addresses"));
     }
     let mut seen = BTreeSet::new();
     for &addr in addrs {
-        if !addr.ip().is_loopback() || addr.port() == 0 {
-            return Err("loopback peer with nonzero port required".into());
+        if addr.port() == 0 || (network == Network::Regtest && !addr.ip().is_loopback()) {
+            return Err("peer with nonzero port required".into());
         }
         if !seen.insert(addr) {
             return Err("duplicate peer address".into());

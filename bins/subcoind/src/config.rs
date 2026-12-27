@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+use subcoin_p2p::session::Network;
 
 const FORBIDDEN_PORTS: [u16; 4] = [8332, 8333, 18443, 18444];
 const PRUNE_RETAIN: &str = "288";
@@ -14,8 +15,9 @@ Usage: subcoind --datadir <DIR> [OPTIONS]
 
 Options:
   --datadir <DIR>             Exclusive absolute data directory (required)
-  --chain <regtest>           Chain selection (default: regtest)
-  --connect <ADDR>            Outbound loopback peer (repeatable, max 8; alias: --peer)
+  --chain <regtest|mainnet>   Chain selection (default: regtest)
+  --connect <ADDR>            Outbound peer (repeatable, max 8; alias: --peer)
+                              Loopback only on regtest; any nonzero port on mainnet
   --history-peer <ADDR>       Loopback history peer for pruned recovery
   --serve-peer <ADDR>         Loopback peer for serving retained blocks (requires --rpc-bind)
   --rpc-bind <ADDR>           Loopback NDJSON LOCAL-RPC bind address (port 0 allowed)
@@ -30,6 +32,7 @@ pub(crate) const VERSION: &str = concat!("subcoind ", env!("CARGO_PKG_VERSION"))
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub datadir: PathBuf,
+    pub network: Network,
     pub peers: Vec<SocketAddr>,
     pub serve_peer: Option<SocketAddr>,
     pub history: Option<SocketAddr>,
@@ -112,31 +115,38 @@ pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Config, String
             "--datadir" => set_once(&mut datadir, &flag, parse_path(&flag, &val()?)?)?,
             "--chain" => {
                 let c = val()?;
-                if c != "regtest" {
-                    return Err(format!("unsupported --chain: {c} (expected regtest)"));
-                }
-                set_once(&mut chain, &flag, c)?;
+                let network = match c.as_str() {
+                    "regtest" => Network::Regtest,
+                    "mainnet" => Network::Mainnet,
+                    _ => {
+                        return Err(format!(
+                            "unsupported --chain: {c} (expected regtest or mainnet)"
+                        ));
+                    }
+                };
+                set_once(&mut chain, &flag, network)?;
             }
             "--connect" | "--peer" | "--regtest-peer" => {
-                let addr = parse_addr(&flag, &val()?, false)?;
+                let addr = parse_addr_raw(&flag, &val()?)?;
                 if peers.len() == 8 || peers.contains(&addr) {
-                    return Err("expected at most eight distinct regtest peers".into());
+                    return Err("expected at most eight distinct peers".into());
                 }
                 peers.push(addr);
             }
             "--serve-peer" | "--regtest-serve-peer" => {
-                set_once(&mut serve_peer, &flag, parse_addr(&flag, &val()?, false)?)?
+                set_once(&mut serve_peer, &flag, parse_addr_raw(&flag, &val()?)?)?
             }
             "--history-peer" | "--regtest-history-peer" => {
-                set_once(&mut history, &flag, parse_addr(&flag, &val()?, false)?)?
+                set_once(&mut history, &flag, parse_addr_raw(&flag, &val()?)?)?
             }
-            "--rpc-bind" => set_once(&mut rpc, &flag, parse_addr(&flag, &val()?, true)?)?,
+            "--rpc-bind" => set_once(&mut rpc, &flag, parse_addr_raw(&flag, &val()?)?)?,
             "--prune-retain" => set_once(&mut prune, &flag, parse_prune_cli(&val()?)?)?,
             _ => return Err(format!("unknown argument: {flag}")),
         }
     }
     finish(
         datadir.ok_or("missing required --datadir")?,
+        chain.unwrap_or(Network::Regtest),
         peers,
         serve_peer,
         history,
@@ -145,10 +155,8 @@ pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Config, String
     )
 }
 
-const REQUIRED_FIXED: [(&str, &str); 7] = [
+const REQUIRED_FIXED: [(&str, &str); 5] = [
     ("version", "1"),
-    ("network", "regtest"),
-    ("rules", "regtest-v31"),
     ("clock", "system"),
     ("transport", "v1"),
     ("rpc_workers", "2"),
@@ -182,26 +190,55 @@ fn profile(text: &str) -> Result<Config, String> {
         map.remove(key)
             .ok_or_else(|| format!("missing config key: {key}"))
     };
+    let network = match (take("network")?, take("rules")?) {
+        ("regtest", "regtest-v31") => Network::Regtest,
+        ("mainnet", "mainnet-v31") => Network::Mainnet,
+        _ => return Err("unsupported local profile".into()),
+    };
     let dir = parse_path("datadir", take("datadir")?)?;
-    let peer = parse_opt_addr("peer", take("peer")?, false)?;
-    let history = parse_opt_addr("history_peer", take("history_peer")?, false)?;
-    let rpc = parse_opt_addr("rpc_bind", take("rpc_bind")?, true)?;
+    let peer = parse_opt_addr_raw("peer", take("peer")?)?;
+    let history = parse_opt_addr_raw("history_peer", take("history_peer")?)?;
+    let rpc = parse_opt_addr_raw("rpc_bind", take("rpc_bind")?)?;
     let depth = take("prune_retain")?;
     let prune = depth != "off" && parse_prune_cli(depth)?;
     if !map.is_empty() {
         return Err("extra config lines".into());
     }
-    finish(dir, peer.into_iter().collect(), None, history, rpc, prune)
+    finish(
+        dir,
+        network,
+        peer.into_iter().collect(),
+        None,
+        history,
+        rpc,
+        prune,
+    )
 }
 
 fn finish(
     datadir: PathBuf,
+    network: Network,
     peers: Vec<SocketAddr>,
     serve_peer: Option<SocketAddr>,
     history: Option<SocketAddr>,
     rpc: Option<SocketAddr>,
     prune: bool,
 ) -> Result<Config, String> {
+    if serve_peer.is_some() && network == Network::Mainnet {
+        return Err("--serve-peer is only supported on regtest".into());
+    }
+    for addr in &peers {
+        validate_connect_addr(network, *addr)?;
+    }
+    if let Some(addr) = serve_peer {
+        validate_strict_addr("serve peer", addr, false)?;
+    }
+    if let Some(addr) = history {
+        validate_strict_addr("history peer", addr, false)?;
+    }
+    if let Some(addr) = rpc {
+        validate_strict_addr("rpc bind", addr, true)?;
+    }
     if peers.len() + usize::from(history.is_some()) + usize::from(serve_peer.is_some()) > 8 {
         return Err("at most eight private peer sessions".into());
     }
@@ -221,6 +258,7 @@ fn finish(
     }
     Ok(Config {
         datadir,
+        network,
         peers,
         serve_peer,
         history,
@@ -247,23 +285,36 @@ fn parse_path(label: &str, raw: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("invalid {label} path: {raw}"))
 }
 
-fn parse_addr(label: &str, raw: &str, allow_zero: bool) -> Result<SocketAddr, String> {
-    let addr: SocketAddr = raw.parse().map_err(|_| format!("invalid {label}: {raw}"))?;
+fn parse_addr_raw(label: &str, raw: &str) -> Result<SocketAddr, String> {
+    raw.parse().map_err(|_| format!("invalid {label}: {raw}"))
+}
+
+fn parse_opt_addr_raw(label: &str, raw: &str) -> Result<Option<SocketAddr>, String> {
+    if raw == "off" {
+        Ok(None)
+    } else {
+        parse_addr_raw(label, raw).map(Some)
+    }
+}
+
+fn validate_connect_addr(network: Network, addr: SocketAddr) -> Result<(), String> {
+    if addr.port() == 0 {
+        return Err("forbidden connect port: 0".into());
+    }
+    if network == Network::Regtest {
+        validate_strict_addr("connect", addr, false)?;
+    }
+    Ok(())
+}
+
+fn validate_strict_addr(label: &str, addr: SocketAddr, allow_zero: bool) -> Result<(), String> {
     if !addr.ip().is_loopback() {
-        return Err(format!("{label} must be loopback: {raw}"));
+        return Err(format!("{label} must be loopback"));
     }
     if (!allow_zero && addr.port() == 0) || FORBIDDEN_PORTS.contains(&addr.port()) {
         return Err(format!("forbidden {label} port: {}", addr.port()));
     }
-    Ok(addr)
-}
-
-fn parse_opt_addr(label: &str, raw: &str, allow_zero: bool) -> Result<Option<SocketAddr>, String> {
-    if raw == "off" {
-        Ok(None)
-    } else {
-        parse_addr(label, raw, allow_zero).map(Some)
-    }
+    Ok(())
 }
 
 fn parse_prune_cli(raw: &str) -> Result<bool, String> {
@@ -400,6 +451,7 @@ mod tests {
                 run(args),
                 Ok(Config {
                     datadir: dir.into(),
+                    network: Network::Regtest,
                     serve_peer: None,
                     history: None,
                     prune: false,
@@ -548,7 +600,7 @@ peer=off
         assert!(got.prune && got.history.is_some() && got.peers.is_empty());
         for bad in [
             cfg.replace("jobs=3", "jobs=4"),
-            cfg.replace("regtest", "mainnet"),
+            cfg.replace("network=regtest", "network=mainnet"),
             cfg.replace("=288", "=287"),
             cfg.replace("history_peer=127.0.0.1:19444", "history_peer=off"),
             cfg.replace("127.0.0.1", "192.0.2.4"),
@@ -562,5 +614,102 @@ peer=off
         }
         assert!(run(&["--config", "/tmp/profile", "--prune-retain", "288"]).is_err());
         assert!(run(&["--datadir", "/tmp/sc", "--prune-retain", "288"]).is_err());
+    }
+
+    #[test]
+    fn mainnet_rejects_serve_peer() {
+        assert_eq!(
+            run(&[
+                "--chain",
+                "mainnet",
+                "--datadir",
+                "/tmp/sc",
+                "--serve-peer",
+                "127.0.0.1:22000",
+                "--rpc-bind",
+                "127.0.0.1:0",
+            ]),
+            Err("--serve-peer is only supported on regtest".into())
+        );
+    }
+
+    #[test]
+    fn mainnet_chain_allows_remote_connect_and_keeps_rpc_loopback() {
+        let cfg = run(&[
+            "--chain",
+            "mainnet",
+            "--datadir",
+            "/tmp/sc",
+            "--connect",
+            "127.0.0.1:8333",
+            "--connect",
+            "192.0.2.4:8333",
+        ])
+        .unwrap();
+        assert_eq!(cfg.network, Network::Mainnet);
+        assert_eq!(cfg.peers.len(), 2);
+        assert!(
+            run(&[
+                "--chain",
+                "mainnet",
+                "--datadir",
+                "/tmp/sc",
+                "--connect",
+                "127.0.0.1:0"
+            ])
+            .is_err()
+        );
+        assert!(
+            run(&[
+                "--chain",
+                "mainnet",
+                "--datadir",
+                "/tmp/sc",
+                "--rpc-bind",
+                "0.0.0.0:9999",
+            ])
+            .is_err()
+        );
+        assert!(
+            run(&[
+                "--chain",
+                "mainnet",
+                "--datadir",
+                "/tmp/sc",
+                "--rpc-bind",
+                "127.0.0.1:8333",
+            ])
+            .is_err()
+        );
+        assert!(
+            run(&[
+                "--chain",
+                "regtest",
+                "--datadir",
+                "/tmp/sc",
+                "--connect",
+                "127.0.0.1:8333"
+            ])
+            .is_err()
+        );
+        assert!(
+            run(&[
+                "--chain",
+                "regtest",
+                "--datadir",
+                "/tmp/sc",
+                "--connect",
+                "192.0.2.4:8333"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mainnet_profile_requires_matching_rules() {
+        let mainnet = "version=1\nnetwork=mainnet\nrules=mainnet-v31\nclock=system\ntransport=v1\nrpc_workers=2\njobs=3\ndatadir=/tmp/sc\npeer=192.0.2.4:8333\nhistory_peer=off\nrpc_bind=off\nprune_retain=off\n";
+        assert_eq!(profile(mainnet).unwrap().network, Network::Mainnet);
+        assert!(profile(&mainnet.replace("rules=mainnet-v31", "rules=regtest-v31")).is_err());
+        assert!(profile(&mainnet.replace("network=mainnet", "network=regtest")).is_err());
     }
 }

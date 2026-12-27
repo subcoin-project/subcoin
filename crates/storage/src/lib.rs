@@ -159,7 +159,6 @@ impl Store {
     ) -> Result<(Self, u64, T)> {
         let context = genesis.map(|g| g.context(0));
         let network = context.as_ref().map(|c| c.network);
-        require(!buffered || (fresh && network.is_some()))?;
         require(dir.symlink_metadata()?.is_dir())?;
         let root = dir.canonicalize()?;
         let owner = root.join("owner.lock");
@@ -201,7 +200,7 @@ impl Store {
         let m = schema::meta(&tx)?;
         require((m.boot == 0) == fresh)?;
         require(m.network == network)?;
-        require(m.coins_synced == !buffered)?;
+        require(m.coins_synced == !(fresh && buffered))?;
         if !fresh && m.network.is_some() {
             native_stage::discard(&tx, m)?;
         }
@@ -275,11 +274,19 @@ impl Store {
                 None
             };
             let result = schema::meta(&tx).and_then(|m| {
-                require(
-                    m.boot == self.boot
-                        && m.network == self.network
-                        && m.coins_synced == !skip_coins,
-                )?;
+                let synced_ok = if skip_coins {
+                    let dirty_clean = match (&cache_guard, &self.coin_cache) {
+                        (Some(guard), _) => guard.dirty_len() == 0,
+                        (None, Some(cache)) => {
+                            cache.read().map(|g| g.dirty_len() == 0).unwrap_or(false)
+                        }
+                        (None, None) => true,
+                    };
+                    !m.coins_synced || dirty_clean
+                } else {
+                    m.coins_synced
+                };
+                require(m.boot == self.boot && m.network == self.network && synced_ok)?;
                 let res = commit::execute(&tx, m, &write, skip_coins)?;
                 let prepared =
                     if let (Some(guard), sc::Write::Extend(p)) = (cache_guard.as_ref(), &write) {
@@ -292,6 +299,12 @@ impl Store {
                     } else {
                         None
                     };
+                // A buffered Extend dirties the cache; fail closed in the same tx.
+                if let Some((prep, _)) = &prepared
+                    && !prep.is_empty()
+                {
+                    require(tx.execute("UPDATE meta SET coins_synced = 0 WHERE id = 1", [])? == 1)?;
+                }
                 Ok((res, prepared))
             });
             match result {
@@ -320,10 +333,14 @@ impl Store {
         }
     }
 
-    /// Flushes buffered in-memory UTXOs into SQLite `coins` in canonical primary-key order and
-    /// durably sets `meta.coins_synced = 1`. Preflight contention (`Fault::Busy`) leaves the
-    /// buffer intact; errors once draining begins fence the store so partial flushes fail closed.
+    /// Final flush: checkpoint dirty deltas, then drop the warm cache (write-through mode).
     pub fn flush_coins(&mut self) -> Result<()> {
+        self.checkpoint_coins()?;
+        self.coin_cache = None;
+        Ok(())
+    }
+
+    pub fn checkpoint_coins(&mut self) -> Result<()> {
         let Some(cache_arc) = self.coin_cache.as_ref() else {
             return self.gate.check();
         };
@@ -337,58 +354,59 @@ impl Store {
             require(
                 m.boot == self.boot
                     && m.network == self.network
-                    && !m.coins_synced
                     && cache.generation() == m.generation,
             )?;
             require(recover::journal(&db, m)?.pending.is_none())?;
-            let existing: i64 =
-                db.query_row("SELECT EXISTS(SELECT 1 FROM coins)", [], |r| r.get(0))?;
-            require(existing == 0)?;
-
+            if cache.dirty_len() == 0 && m.coins_synced {
+                return Ok(());
+            }
+            if m.coins_synced {
+                started = true;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                require(tx.execute("UPDATE meta SET coins_synced = 0 WHERE id = 1", [])? == 1)?;
+                tx.commit().map_err(|_| StoreError::Uncertain)?;
+            }
             let ns = m.namespace.to_be_bytes();
-            let expected = cache.len();
-            let mut written: u64 = 0;
-
             for shard in 0..cache::SHARDS {
-                if cache.shard(shard).is_empty() {
+                let shard_entries = cache.take_dirty_shard(shard);
+                if shard_entries.is_empty() {
                     continue;
                 }
                 started = true;
-                let mut entries: Vec<([u8; 36], Vec<u8>)> =
-                    cache.take_shard(shard).into_iter().collect();
-                entries.sort_unstable_by_key(|a| a.0);
-                for chunk in entries.chunks(BATCH_ROWS) {
+                for chunk in shard_entries.chunks(BATCH_ROWS) {
                     if self.wal_len() >= self.wal_soft_bytes {
                         self.truncate_wal_strict(&db)?;
                     }
                     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     {
                         let mut ins = tx.prepare_cached(
-                            "INSERT INTO coins (namespace, k, v) VALUES (?1, ?2, ?3)",
+                            "INSERT OR REPLACE INTO coins (namespace, k, v) VALUES (?1, ?2, ?3)",
                         )?;
+                        let mut del =
+                            tx.prepare_cached("DELETE FROM coins WHERE namespace = ?1 AND k = ?2")?;
                         for (k, v) in chunk {
-                            require(
-                                ins.execute(params![ns.as_slice(), k.as_slice(), v.as_slice()])?
-                                    == 1,
-                            )?;
+                            match v {
+                                Some(v) => require(
+                                    ins.execute(params![
+                                        ns.as_slice(),
+                                        k.as_slice(),
+                                        v.as_slice()
+                                    ])? == 1,
+                                )?,
+                                None => require(
+                                    del.execute(params![ns.as_slice(), k.as_slice()])? <= 1,
+                                )?,
+                            }
                         }
                     }
                     tx.commit().map_err(|_| StoreError::Uncertain)?;
-                    written = written
-                        .checked_add(chunk.len() as u64)
-                        .ok_or(sc::Fault::Overflow)?;
                     if self.wal_len() >= self.wal_soft_bytes {
                         self.truncate_wal_strict(&db)?;
                     }
                 }
             }
-            require(written == expected && cache.len() == 0)?;
-
-            // Checkpoint all bulk coin pages out of WAL before flipping coins_synced = 1 so
-            // any checkpoint failure fails closed with coins_synced = 0.
             started = true;
             self.truncate_wal_strict(&db)?;
-
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let post = schema::meta(&tx)?;
             require(
@@ -400,16 +418,12 @@ impl Store {
             )?;
             require(tx.execute("UPDATE meta SET coins_synced = 1 WHERE id = 1", [])? == 1)?;
             tx.commit().map_err(|_| StoreError::Uncertain)?;
-            // coins_synced = 1 is now durably committed (single meta page); best-effort truncate.
-            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.truncate_wal_strict(&db)?;
             self.gate.set_wal_pressure(false);
             Ok(())
         });
         match result {
-            Ok(()) => {
-                self.coin_cache = None;
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(err) => {
                 if started || matches!(err, StoreError::Uncertain) {
                     self.gate.fence();
@@ -451,6 +465,15 @@ impl Store {
             let m = schema::meta(&db)?;
             require(m.boot == self.boot && m.network == self.network)?;
             Ok(recover::journal(&db, m)?.resolve(sequence, digest, m.generation, m.tip)?)
+        })
+    }
+
+    pub fn coins_synced(&self) -> Result<bool> {
+        self.gate.writer(|| {
+            let db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;
+            let m = schema::meta(&db)?;
+            require(m.boot == self.boot && m.network == self.network)?;
+            Ok(m.coins_synced)
         })
     }
 

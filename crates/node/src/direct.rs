@@ -12,6 +12,12 @@ pub use sc::{
     native_query::{Answer, Query, ReadFailure, Value},
 };
 
+enum ReopenMode {
+    Native,
+    Buffered,
+    Stream,
+}
+
 /// Sole publication authority for this store.
 pub struct Replay {
     crypto: ScriptVerifier,
@@ -84,16 +90,23 @@ pub struct RecoveryHeaders {
 }
 
 impl RecoveryHeaders {
-    pub fn regtest() -> Result<Self> {
-        let network = btc::flags::Network::Regtest;
+    pub fn for_network(network: btc::flags::Network) -> Result<Self> {
         let crypto = ScriptVerifier::new();
         let lineage = sc::lineage::Lineage::genesis(
             &crypto,
             network,
             sc::lineage::Lineage::genesis_bytes(network),
         )
-        .map_err(|e| format!("regtest genesis: {e:?}"))?;
+        .map_err(|e| format!("genesis: {e:?}"))?;
         Ok(Self { crypto, lineage })
+    }
+
+    pub fn regtest() -> Result<Self> {
+        Self::for_network(btc::flags::Network::Regtest)
+    }
+
+    pub fn mainnet() -> Result<Self> {
+        Self::for_network(btc::flags::Network::Mainnet)
     }
 
     pub fn tip(&self) -> (btc::Hash, u32) {
@@ -193,14 +206,38 @@ impl Replay {
         result
     }
 
-    pub fn regtest(dir: &Path, now: u64) -> Result<Self> {
-        let network = btc::flags::Network::Regtest;
+    pub fn open_network(dir: &Path, network: btc::flags::Network, now: u64) -> Result<Self> {
+        Self::open_network_with_progress(dir, network, now, || {})
+    }
+
+    pub fn open_network_with_progress(
+        dir: &Path,
+        network: btc::flags::Network,
+        now: u64,
+        mut on_block: impl FnMut(),
+    ) -> Result<Self> {
         let genesis = sc::lineage::Lineage::genesis_bytes(network);
         if dir.try_exists().map_err(|e| e.to_string())? {
-            Self::open(dir, network, genesis, now)
+            Self::reopen(
+                dir,
+                network,
+                genesis,
+                now,
+                None,
+                ReopenMode::Native,
+                &mut on_block,
+            )
         } else {
             Self::create(dir, network, genesis)
         }
+    }
+
+    pub fn mainnet(dir: &Path, now: u64) -> Result<Self> {
+        Self::open_network(dir, btc::flags::Network::Mainnet, now)
+    }
+
+    pub fn regtest(dir: &Path, now: u64) -> Result<Self> {
+        Self::open_network(dir, btc::flags::Network::Regtest, now)
     }
 
     /// Header acceptance permits only a download. Each body still goes through connect.
@@ -304,24 +341,79 @@ impl Replay {
         genesis: &[u8],
         now: u64,
     ) -> Result<Self> {
-        Self::reopen(dir, network, genesis, now, None)
+        Self::reopen(
+            dir,
+            network,
+            genesis,
+            now,
+            None,
+            ReopenMode::Native,
+            &mut || {},
+        )
     }
 
-    pub fn recover_regtest(
-        dir: &Path,
-        now: u64,
-        mut fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
-    ) -> Result<Self> {
+    /// Reopen a buffered regtest store via the audited `reopen_native_buffered`;
+    /// fails closed unless `meta.coins_synced == 1`.
+    pub fn reopen_buffered_regtest(dir: &Path, now: u64) -> Result<Self> {
         let network = btc::flags::Network::Regtest;
         Self::reopen(
             dir,
             network,
             sc::lineage::Lineage::genesis_bytes(network),
             now,
-            Some(&mut fetch),
+            None,
+            ReopenMode::Buffered,
+            &mut || {},
         )
     }
 
+    /// Branch-capable daemon recovery for any network, including mainnet.
+    pub fn recover_network(
+        dir: &Path,
+        network: btc::flags::Network,
+        now: u64,
+        fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::recover_network_with_progress(dir, network, now, fetch, || {})
+    }
+
+    /// Branch-capable daemon recovery invoking `on_block` on each revalidated block.
+    pub fn recover_network_with_progress(
+        dir: &Path,
+        network: btc::flags::Network,
+        now: u64,
+        mut fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+        mut on_block: impl FnMut(),
+    ) -> Result<Self> {
+        Self::reopen(
+            dir,
+            network,
+            sc::lineage::Lineage::genesis_bytes(network),
+            now,
+            Some(&mut fetch),
+            ReopenMode::Native,
+            &mut on_block,
+        )
+    }
+
+    pub fn recover_regtest(
+        dir: &Path,
+        now: u64,
+        fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::recover_network(dir, btc::flags::Network::Regtest, now, fetch)
+    }
+
+    pub fn recover_mainnet(
+        dir: &Path,
+        now: u64,
+        fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::recover_network(dir, btc::flags::Network::Mainnet, now, fetch)
+    }
+
+    /// Archive-only mainnet resume: rechecks the entire prefix without
+    /// persisting deleted history. Used by `archive::replay`, not daemons.
     pub(crate) fn resume_mainnet(
         dir: &Path,
         now: u64,
@@ -334,24 +426,27 @@ impl Replay {
             sc::lineage::Lineage::genesis_bytes(network),
             now,
             Some(&mut fetch),
+            ReopenMode::Stream,
+            &mut || {},
         )
     }
 
-    // A mainnet stream rechecks the entire prefix without persisting deleted history.
     fn reopen(
         dir: &Path,
         network: btc::flags::Network,
         genesis: &[u8],
         now: u64,
         mut fetch: Option<&mut History<'_>>,
+        mode: ReopenMode,
+        on_block: &mut dyn FnMut(),
     ) -> Result<Self> {
         let crypto = ScriptVerifier::new();
         let initial = sc::lineage::Lineage::genesis(&crypto, network, genesis)
             .map_err(|e| format!("genesis: {e:?}"))?;
-        let open = if network == btc::flags::Network::Mainnet && fetch.is_some() {
-            db::Store::resume_stream
-        } else {
-            db::Store::reopen_native
+        let open = match mode {
+            ReopenMode::Native => db::Store::reopen_native,
+            ReopenMode::Buffered => db::Store::reopen_native_buffered,
+            ReopenMode::Stream => db::Store::resume_stream,
         };
         let (store, boot, reopened) = open(
             dir,
@@ -363,6 +458,7 @@ impl Replay {
                 source(height, hash).map_err(|_| db::StoreError::Fault(sc::Fault::Unavailable))
             },
             |view: &db::HistoricalReads<'_>, lineage: &sc::lineage::Lineage, anchor, raw: &[u8]| {
+                on_block();
                 validate_branch(&crypto, view, lineage, anchor, raw)
                     .map_err(|_| db::StoreError::Fault(sc::Fault::Corrupt))
             },
@@ -438,6 +534,23 @@ impl Replay {
             .ok_or("flush_coins: worker active")?
             .flush_coins()
             .map_err(|e| self.fence(format!("flush_coins: {e}")))
+    }
+
+    pub fn checkpoint_coins(&mut self) -> Result<()> {
+        if self.fenced {
+            return Err(NodeError::Fenced("host: fenced".into()));
+        }
+        Arc::get_mut(&mut self.store)
+            .ok_or("checkpoint_coins: worker active")?
+            .checkpoint_coins()
+            .map_err(|e| self.fence(format!("checkpoint_coins: {e}")))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn coins_synced(&self) -> Result<bool> {
+        self.store
+            .coins_synced()
+            .map_err(|e| format!("coins_synced: {e}").into())
     }
 
     /// Delete at most one eligible batch. Reopening requires a verified history source.
@@ -783,5 +896,42 @@ mod admission_tests {
 
         drop(chain);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn mainnet_opens_at_mainnet_genesis() {
+        const MAINNET_GENESIS_HASH: btc::Hash = [
+            0x6f, 0xe2, 0x8c, 0x0a, 0xb6, 0xf1, 0xb3, 0x72, 0xc1, 0xa6, 0xa2, 0x46, 0xae, 0x63,
+            0xf7, 0x4f, 0x93, 0x1e, 0x83, 0x65, 0xe1, 0x5a, 0x08, 0x9c, 0x68, 0xd6, 0x19, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let path = std::env::temp_dir().join(format!(
+            "subcoin-direct-mainnet-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!path.exists());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let chain = Replay::mainnet(&path, now).unwrap();
+        let (tip, _) = chain.position().unwrap();
+        assert_eq!((tip.hash, tip.height), (MAINNET_GENESIS_HASH, 0));
+        drop(chain);
+        std::fs::remove_dir_all(path).unwrap();
+        assert_eq!(
+            RecoveryHeaders::mainnet().unwrap().tip(),
+            (MAINNET_GENESIS_HASH, 0)
+        );
+        assert_eq!(
+            RecoveryHeaders::for_network(btc::flags::Network::Mainnet)
+                .unwrap()
+                .tip(),
+            (MAINNET_GENESIS_HASH, 0)
+        );
     }
 }

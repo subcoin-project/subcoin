@@ -23,6 +23,14 @@ use subcoin_node::{
 
 const RPC_WORKERS: usize = 2;
 const REFRESH: Duration = Duration::from_secs(2);
+const MAINNET_VALIDATION_DEADLINE: Duration = Duration::from_secs(30);
+
+fn validation_deadline(network: subcoin_p2p::session::Network) -> Duration {
+    match network {
+        subcoin_p2p::session::Network::Mainnet => MAINNET_VALIDATION_DEADLINE,
+        subcoin_p2p::session::Network::Regtest => DEADLINE,
+    }
+}
 
 const POLL: Duration = Duration::from_millis(10);
 
@@ -32,8 +40,8 @@ const POLL: Duration = Duration::from_millis(10);
 struct Activity(Mutex<Option<Instant>>);
 
 impl Activity {
-    fn run<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
-        let end = Instant::now() + DEADLINE;
+    fn run<T>(&self, deadline: Duration, f: impl FnOnce() -> T) -> Result<T> {
+        let end = Instant::now() + deadline;
         *self.0.lock().map_err(|_| "worker clock")? = Some(end);
         let value = f();
         *self.0.lock().map_err(|_| "worker clock")? = None;
@@ -52,6 +60,7 @@ impl Activity {
 struct Live<'a> {
     stop: &'a AtomicBool,
     activity: &'a Activity,
+    deadline: Duration,
     crypto: subcoin_crypto::ScriptVerifier,
 }
 
@@ -189,12 +198,13 @@ fn ensure_history(
     generation: u64,
     addr: SocketAddr,
     header: &[u8; 80],
+    cfg: &Config,
 ) -> std::result::Result<(), Failure> {
     let mut parent = [0; 32];
     parent.copy_from_slice(&header[4..36]);
     if let Some(plan) = owner.call(Some(generation), move |c| c.deep_plan(parent))? {
-        let batch =
-            super::history::fetch(addr, now()?, plan).map_err(|e| Failure::Peer(e.to_string()))?;
+        let batch = super::history::fetch(addr, now()?, plan, cfg.network)
+            .map_err(|e| Failure::Peer(e.to_string()))?;
         if let Admission::Refused(e) =
             owner.call(Some(generation), move |c| c.restore_deep(batch, now()?))?
         {
@@ -210,6 +220,7 @@ fn admit(
     generation: u64,
     hash: [u8; 32],
     block: Vec<u8>,
+    startup_deadline: Duration,
 ) -> std::result::Result<(u64, bool), Failure> {
     let now = now()?;
     let admitted = if let Some(w) = live {
@@ -217,10 +228,19 @@ fn admit(
             return Err(Failure::Host("stopping".into()));
         }
         let job = owner.call(Some(generation), move |c| c.prepare(block, now))?;
-        let checked = w.activity.run(|| job.verify(&w.crypto))?;
+        let checked = w.activity.run(w.deadline, || job.verify(&w.crypto))?;
         owner.call(Some(generation), move |c| c.publish(checked))?
     } else {
-        owner.call(Some(generation), move |c| c.try_admit(block, now))?
+        // Startup: prepare/publish inside the 5s Owner::call, verify outside
+        // it under subcoind-watch supervision (30s mainnet, 5s regtest).
+        let job = owner.call(Some(generation), move |c| c.prepare(block, now))?;
+        let checked = match owner {
+            Owner::Startup(chain) => chain.supervise(startup_deadline, || {
+                job.verify(&subcoin_crypto::ScriptVerifier::new())
+            })?,
+            Owner::Running(_) => return Err(Failure::Host("missing live supervisor".into())),
+        };
+        owner.call(Some(generation), move |c| c.publish(checked))?
     };
     let receipt = match admitted {
         Admission::Accepted(o) => o,
@@ -249,14 +269,15 @@ fn session(
         Ok((tip, generation, peer::active_locator(chain)?))
     })?;
     let mut current = tip.hash;
-    let mut peer = peer::Peer::connect(addr, tip.height, now()?, locator).map_err(Failure::Peer)?;
+    let mut peer = peer::Peer::connect(addr, tip.height, now()?, locator, cfg.network)
+        .map_err(Failure::Peer)?;
     loop {
         // Peer::headers returns String for both validation and transport. Retain the origin.
         let mut validation = Ok(());
         let mut skip = 0;
         let result = peer.headers(current, |raw| {
             if let (Some(addr), Some(first)) = (cfg.history, raw.first())
-                && let Err(e) = ensure_history(owner, generation, addr, first)
+                && let Err(e) = ensure_history(owner, generation, addr, first, cfg)
             {
                 validation = Err(e);
                 return Err("history unavailable".into());
@@ -320,7 +341,14 @@ fn session(
                         if hash != wanted || height != h || !block.starts_with(&header) {
                             return Err(Failure::Peer("unexpected block header or order".into()));
                         }
-                        let (next, active) = admit(owner, live, generation, hash, block)?;
+                        let (next, active) = admit(
+                            owner,
+                            live,
+                            generation,
+                            hash,
+                            block,
+                            validation_deadline(cfg.network),
+                        )?;
                         generation = next;
 
                         if active
@@ -366,7 +394,7 @@ fn rpc(
                     let outcome =
                         match owner.call(None, move |c| Ok(c.begin_query(super::query(req))))? {
                             Ok(pin) => {
-                                let result = activity.run(|| pin.read())?;
+                                let result = activity.run(DEADLINE, || pin.read())?;
                                 owner.call(None, move |c| Ok(c.complete_query(result)))?
                             }
                             Err(e) => Err(e),
@@ -404,6 +432,7 @@ fn refresh(
     let live = Live {
         stop,
         activity,
+        deadline: validation_deadline(cfg.network),
         crypto: subcoin_crypto::ScriptVerifier::new(),
     };
     loop {
@@ -452,7 +481,7 @@ pub(super) fn serve(chain: &mut Guarded, cfg: &Config, listener: TcpListener) ->
                         } else if let Some(addr) = cfg.serve_peer
                             && i + 1 == capacity
                         {
-                            inbound::run(addr, &queue, &stop)
+                            inbound::run(addr, &queue, &stop, cfg.network)
                         } else {
                             refresh(&cfg, &queue, &stop, &activity)
                         }

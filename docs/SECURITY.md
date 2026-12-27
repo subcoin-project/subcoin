@@ -20,9 +20,9 @@ Canonical home for threat modeling, adversary boundaries, trusted computing base
 
 ## 3. Trusted Computing Base (Anchored to [trusted.csv](../verification/trusted.csv))
 Components below sit **outside formal proofs** and are protected by version pins, narrow interfaces, and negative controls:
-- **`TR-CRYPTO`:** Pinned `secp256k1 =0.31.1` (alloc-only, `secp256k1-sys`), `sha2 =0.10.9`, `sha1 =0.10.7`, `ripemd =0.1.3`, and [crates/crypto](../crates/crypto/README.md) (historical signature-binding vectors + mutated amount/signature/sighash/`dersig` controls; `verify_batch` worker count bounded by `SUBCOIN_SCRIPT_THREADS` in `1..=30`, defaulting to `available_parallelism().clamp(1, 24)`).
+- **`TR-CRYPTO`:** Pinned `secp256k1 =0.31.1` (alloc-only, `secp256k1-sys`), `sha2 =0.10.9` (`asm` feature enabled, `sha2-asm 0.6.4`), `sha1 =0.10.7`, `ripemd =0.1.3`, and [crates/crypto](../crates/crypto/README.md) (historical signature-binding vectors + mutated amount/signature/sighash/`dersig` controls; `verify_batch` worker count bounded by `SUBCOIN_SCRIPT_THREADS` in `1..=30`, defaulting to `available_parallelism().clamp(1, 24)`).
 - **`TR-SQLITE`:** Pinned `rusqlite =0.32.1` + system SQLite implementing `WAL`/`FULL`/`fullfsync`/`owner.lock` (storage fault cuts, crash-cut fault-driver, late-chain capacity pilot).
-- **`TR-NET` / `TR-IO`:** OS TCP/Unix sockets, monotonic clocks, and finite file I/O (two-Core-peer suite, malformed-frame rejections, watchdog controls).
+- **`TR-NET` / `TR-IO`:** OS TCP/Unix sockets, monotonic clocks, and finite file I/O (two-Core-peer suite, malformed-frame rejections, watchdog controls). Explicit outbound `--connect` mainnet support (any nonzero port); `--rpc-bind` is loopback-only; serving (`--serve-peer`) is regtest-only. Public-internet DoS/eclipse resilience is unqualified: no inbound listeners, peer bucketing, ban scoring, or addr relay are claimed.
 - **`TR-BUILD` / `TR-U1-FRAME` / `TR-MODEL`:** Pinned Rust toolchain, Verus, Z3, and TLC (leaf + native MIR erasure bijection, negative mutants, TLC mutant counterexamples).
 - **`TR-CORE` / `TR-HISTORY` / `TR-INDEX` / `TR-HARNESS` / `TR-CAP`:** Pinned Bitcoin Core `v31.0` reference, authenticated mainnet ancestry manifest, and independent read-only checker.
 

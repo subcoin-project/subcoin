@@ -615,3 +615,497 @@ fn buffered_store_fails_closed_until_flush_and_matches_checkpoints() {
     ));
     let _ = fs::remove_dir_all(&dir_ckpt_fail);
 }
+
+fn synced_of(store: &Store) -> i64 {
+    store
+        .writer
+        .lock()
+        .unwrap()
+        .query_row("SELECT coins_synced FROM meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+fn reopen_buffered(
+    dir: &Path,
+    genesis: &sc::lineage::Lineage,
+) -> std::result::Result<(Store, u64, Recovered), StoreError> {
+    Store::reopen_native_buffered(
+        dir,
+        genesis,
+        &DummyCrypto,
+        1,
+        |_, _| Err(StoreError::Fault(Fault::Unavailable)),
+        |_, _, _, _| Err(StoreError::Fault(Fault::Corrupt)),
+    )
+}
+
+// Manual Extend stand-in: persist() cannot be driven from storage tests (Permit is
+// chainstate-crate-private), so bump meta + apply cache changes, flipping
+// coins_synced to 0 in the same meta update as persist does for non-empty changes.
+fn extend_manual(
+    store: &mut Store,
+    seq: u64,
+    generation: u64,
+    tip: sc::Tip,
+    changes: Vec<btc::Change>,
+) {
+    {
+        let db = store.writer.lock().unwrap();
+        let prev_synced: i64 = db
+            .query_row("SELECT coins_synced FROM meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let base = schema::meta(&db).unwrap().tip;
+        let req = sc::Request {
+            sequence: seq,
+            digest: [0x22; 32],
+            generation: generation - 1,
+            base,
+            kind: sc::Kind::Apply,
+        };
+        let out = sc::Outcome {
+            request: req,
+            kind: sc::Kind::Apply,
+            generation,
+            tip,
+        };
+        db.execute(
+            "INSERT INTO outcomes (seq, result) VALUES (?1, ?2)",
+            params![
+                seq.to_be_bytes().as_slice(),
+                codec::outcome(&out).as_slice()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE meta SET seq = ?1, generation = ?2, tip = ?3, coins_synced = ?4 WHERE id = 1",
+            params![
+                seq.to_be_bytes().as_slice(),
+                generation.to_be_bytes().as_slice(),
+                codec::tip(&tip).as_slice(),
+                i64::from(prev_synced == 1 && changes.is_empty())
+            ],
+        )
+        .unwrap();
+    }
+    {
+        let mut cache = store.coin_cache.as_ref().unwrap().write().unwrap();
+        let prep = cache.prepare_changes(&changes).unwrap();
+        cache.apply_prepared(prep, generation);
+    }
+}
+
+#[test]
+fn checkpoint_then_extend_fails_closed_on_reopen_buffered() {
+    let dir = path("checkpoint-fail-closed");
+    let _ = fs::remove_dir_all(&dir);
+    let network = btc::flags::Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis(
+        &DummyCrypto,
+        network,
+        sc::lineage::Lineage::genesis_bytes(network),
+    )
+    .unwrap();
+    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    let k1 = btc::OutPoint {
+        txid: [0x11; 32],
+        vout: 0,
+    };
+    let c1 = btc::Coin {
+        sats: 50,
+        height: 1,
+        coinbase: true,
+        script: vec![0x51],
+    };
+    extend_manual(
+        &mut store,
+        1,
+        2,
+        sc::Tip {
+            hash: [0x11; 32],
+            height: 1,
+            work: [4, 0, 0, 0],
+        },
+        vec![btc::Change {
+            key: k1,
+            before: None,
+            after: Some(c1.clone()),
+        }],
+    );
+    store.checkpoint_coins().unwrap();
+    assert_eq!(synced_of(&store), 1);
+    assert!(store.coin_cache.is_some());
+    assert_eq!(
+        store
+            .coin_cache
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .dirty_len(),
+        0
+    );
+    // Warm cache still serves after checkpoint.
+    let mut ckpt = Vec::new();
+    assert_eq!(
+        store
+            .write_checkpoint(
+                sc::Tip {
+                    hash: [0x11; 32],
+                    height: 1,
+                    work: [4, 0, 0, 0]
+                },
+                2,
+                &mut ckpt
+            )
+            .unwrap(),
+        1
+    );
+    // Idempotent checkpoint when clean.
+    store.checkpoint_coins().unwrap();
+    assert_eq!(synced_of(&store), 1);
+    // Extend block 2 (spend block 1 coin, create new) flips coins_synced back to 0.
+    let k2 = btc::OutPoint {
+        txid: [0x22; 32],
+        vout: 0,
+    };
+    extend_manual(
+        &mut store,
+        2,
+        3,
+        sc::Tip {
+            hash: [0x33; 32],
+            height: 2,
+            work: [8, 0, 0, 0],
+        },
+        vec![
+            btc::Change {
+                key: k1,
+                before: Some(c1),
+                after: None,
+            },
+            btc::Change {
+                key: k2,
+                before: None,
+                after: Some(btc::Coin {
+                    sats: 25,
+                    height: 2,
+                    coinbase: true,
+                    script: vec![0x52],
+                }),
+            },
+        ],
+    );
+    assert_eq!(synced_of(&store), 0);
+    assert_eq!(
+        store
+            .coin_cache
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .dirty_len(),
+        2
+    );
+    drop(store);
+    assert!(matches!(
+        reopen_buffered(&dir, &genesis),
+        Err(StoreError::Fault(Fault::Corrupt))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_reopen_buffered_then_second_checkpoint_and_flush() {
+    let dir = path("checkpoint-reopen-buffered");
+    let _ = fs::remove_dir_all(&dir);
+    let network = btc::flags::Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis(
+        &DummyCrypto,
+        network,
+        sc::lineage::Lineage::genesis_bytes(network),
+    )
+    .unwrap();
+    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    let k1 = btc::OutPoint {
+        txid: [0x11; 32],
+        vout: 0,
+    };
+    let c1 = btc::Coin {
+        sats: 50,
+        height: 1,
+        coinbase: true,
+        script: vec![0x51],
+    };
+    extend_manual(
+        &mut store,
+        1,
+        2,
+        sc::Tip {
+            hash: [0x11; 32],
+            height: 1,
+            work: [4, 0, 0, 0],
+        },
+        vec![btc::Change {
+            key: k1,
+            before: None,
+            after: Some(c1.clone()),
+        }],
+    );
+    store.checkpoint_coins().unwrap();
+    // Idempotent second checkpoint with no dirty entries stays clean.
+    store.checkpoint_coins().unwrap();
+    assert_eq!(synced_of(&store), 1);
+    assert_eq!(
+        store
+            .coin_cache
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .dirty_len(),
+        0
+    );
+    let mut ckpt1 = Vec::new();
+    assert_eq!(
+        store
+            .write_checkpoint(
+                sc::Tip {
+                    hash: [0x11; 32],
+                    height: 1,
+                    work: [4, 0, 0, 0]
+                },
+                2,
+                &mut ckpt1
+            )
+            .unwrap(),
+        1
+    );
+    // Extend block 2: spend block 1 coin, BIP30 re-create same key + new coin.
+    let c1b = btc::Coin {
+        sats: 50,
+        height: 2,
+        coinbase: true,
+        script: vec![0x51],
+    };
+    let k2 = btc::OutPoint {
+        txid: [0x22; 32],
+        vout: 0,
+    };
+    extend_manual(
+        &mut store,
+        2,
+        3,
+        sc::Tip {
+            hash: [0x33; 32],
+            height: 2,
+            work: [8, 0, 0, 0],
+        },
+        vec![
+            btc::Change {
+                key: k1,
+                before: Some(c1),
+                after: None,
+            },
+            btc::Change {
+                key: k1,
+                before: None,
+                after: Some(c1b),
+            },
+            btc::Change {
+                key: k2,
+                before: None,
+                after: Some(btc::Coin {
+                    sats: 25,
+                    height: 2,
+                    coinbase: true,
+                    script: vec![0x52],
+                }),
+            },
+        ],
+    );
+    store.checkpoint_coins().unwrap();
+    assert_eq!(synced_of(&store), 1);
+    let mut ckpt2 = Vec::new();
+    assert_eq!(
+        store
+            .write_checkpoint(
+                sc::Tip {
+                    hash: [0x33; 32],
+                    height: 2,
+                    work: [8, 0, 0, 0]
+                },
+                3,
+                &mut ckpt2
+            )
+            .unwrap(),
+        2
+    );
+    // flush_coins after earlier checkpoints drops the cache and keeps coins.
+    store.flush_coins().unwrap();
+    assert!(store.coin_cache.is_none());
+    assert_eq!(synced_of(&store), 1);
+    let mut ckpt2f = Vec::new();
+    assert_eq!(
+        store
+            .write_checkpoint(
+                sc::Tip {
+                    hash: [0x33; 32],
+                    height: 2,
+                    work: [8, 0, 0, 0]
+                },
+                3,
+                &mut ckpt2f
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(ckpt2, ckpt2f);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_genesis_reopens_native() {
+    let dir = path("checkpoint-genesis-native");
+    let _ = fs::remove_dir_all(&dir);
+    let network = btc::flags::Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis(
+        &DummyCrypto,
+        network,
+        sc::lineage::Lineage::genesis_bytes(network),
+    )
+    .unwrap();
+    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    store.checkpoint_coins().unwrap();
+    assert_eq!(synced_of(&store), 1);
+    drop(store);
+    let (mut store, _, _) = Store::reopen_native(
+        &dir,
+        &genesis,
+        &DummyCrypto,
+        1,
+        |_, _| Err(StoreError::Fault(Fault::Unavailable)),
+        |_, _, _, _| Err(StoreError::Fault(Fault::Corrupt)),
+    )
+    .unwrap();
+    let mut ckpt = Vec::new();
+    assert_eq!(
+        store.write_checkpoint(genesis.tip(), 1, &mut ckpt).unwrap(),
+        0
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_open_rejects_native_store() {
+    let dir = path("open-rejects-native");
+    let _ = fs::remove_dir_all(&dir);
+    let network = btc::flags::Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis(
+        &DummyCrypto,
+        network,
+        sc::lineage::Lineage::genesis_bytes(network),
+    )
+    .unwrap();
+    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    store.checkpoint_coins().unwrap();
+    drop(store);
+    assert!(matches!(
+        Store::open(&dir),
+        Err(StoreError::Fault(Fault::Corrupt))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reopen_native_buffered_fails_closed_on_dirty_and_succeeds_with_pending() {
+    // Dirty: extend_manual flips coins_synced to 0.
+    let dir = path("reopen-buffered-dirty");
+    let _ = fs::remove_dir_all(&dir);
+    let network = btc::flags::Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis(
+        &DummyCrypto,
+        network,
+        sc::lineage::Lineage::genesis_bytes(network),
+    )
+    .unwrap();
+    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    extend_manual(
+        &mut store,
+        1,
+        2,
+        sc::Tip {
+            hash: [0x11; 32],
+            height: 1,
+            work: [4, 0, 0, 0],
+        },
+        vec![btc::Change {
+            key: btc::OutPoint {
+                txid: [0x11; 32],
+                vout: 0,
+            },
+            before: None,
+            after: Some(btc::Coin {
+                sats: 50,
+                height: 1,
+                coinbase: true,
+                script: vec![0x51],
+            }),
+        }],
+    );
+    drop(store);
+    assert!(matches!(
+        reopen_buffered(&dir, &genesis),
+        Err(StoreError::Fault(Fault::Corrupt))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    // Pending ReserveExtension (kind Apply) with coins_synced=1: reopen succeeds.
+    let dir = path("reopen-buffered-pending");
+    let _ = fs::remove_dir_all(&dir);
+    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    store.checkpoint_coins().unwrap();
+    {
+        let db = store.writer.lock().unwrap();
+        let req = sc::Request {
+            sequence: 1,
+            digest: [0x22; 32],
+            generation: 1,
+            base: genesis.tip(),
+            kind: sc::Kind::Apply,
+        };
+        db.execute(
+            "INSERT INTO pending(id, request) VALUES (1, ?1)",
+            params![codec::request(&req).as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE meta SET seq = ?1 WHERE id = 1",
+            params![1u64.to_be_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+    drop(store);
+    let (store, _, recovered) = reopen_buffered(&dir, &genesis).unwrap();
+    assert_eq!(
+        recovered.journal.pending.map(|r| r.kind),
+        Some(sc::Kind::Apply)
+    );
+    assert_eq!(
+        store
+            .coin_cache
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .dirty_len(),
+        0
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}

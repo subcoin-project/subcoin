@@ -15,20 +15,17 @@ impl Store {
         let tx = db.transaction()?;
         let m = schema::meta(&tx)?;
         require(
-            (
-                self.network,
-                self.boot,
-                tip,
-                generation,
-                self.coin_cache.is_none(),
-            ) == (m.network, m.boot, m.tip, m.generation, m.coins_synced),
+            (self.network, self.boot, tip, generation) == (m.network, m.boot, m.tip, m.generation)
+                && (self.coin_cache.is_some() || m.coins_synced),
         )?;
         require(recover::journal(&tx, m)?.pending.is_none())?;
 
         if let Some(ref cache_arc) = self.coin_cache {
             tx.rollback()?;
             let guard = cache_arc.read().map_err(|_| StoreError::Uncertain)?;
-            require(guard.generation() == generation)?;
+            require(
+                guard.generation() == generation && (!m.coins_synced || guard.dirty_len() == 0),
+            )?;
             let count = guard.len();
             out.write_all(b"subcoin/coins/1\0")?;
             out.write_all(&btc::genesis_hash(network))?;

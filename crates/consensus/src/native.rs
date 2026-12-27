@@ -51,22 +51,37 @@ pub fn validate<C: ScriptCrypto + Sync, V: UtxoView>(
     ctx: &Context,
     view: &V,
 ) -> Result<Transition, PrecheckError> {
-    let height = ctx
-        .parent_height
+    // Height errors take precedence over malformed block bytes.
+    checked_height(ctx.parent_height)?;
+    let block = Block::check(crypto, raw, ctx.network)?;
+    validate_checked(crypto, &block, ctx, view)
+}
+
+fn checked_height(parent_height: u32) -> Result<u32, PrecheckError> {
+    let height = parent_height
         .checked_add(1)
         .ok_or(PrecheckError::Resource("height-overflow"))?;
     if height > bip30::MAX_BLOCK_HEIGHT {
         return Err(PrecheckError::Resource("height-overflow"));
     }
+    Ok(height)
+}
 
-    let block = Block::check(crypto, raw, ctx.network)?;
+/// Validates a block already checked for `ctx.network` with the same hash semantics.
+pub fn validate_checked<C: ScriptCrypto + Sync, V: UtxoView>(
+    crypto: &C,
+    block: &Block<'_>,
+    ctx: &Context,
+    view: &V,
+) -> Result<Transition, PrecheckError> {
+    let height = checked_height(ctx.parent_height)?;
     let block_hash = block.hash();
     if block_hash == genesis_hash(ctx.network) {
         return Err(PrecheckError::Unsupported("genesis-block"));
     }
     let work =
         ancestry::contextual_header(crypto, block.header(), ctx).map_err(map_context_error)?;
-    ancestry::contextual_block(crypto, &block, ctx)?;
+    ancestry::contextual_block(crypto, block, ctx)?;
 
     if bip30_enforce(
         ctx.network,
@@ -667,6 +682,31 @@ mod tests {
             bip34_ancestor: (parent_height >= 1).then_some([1; 32]),
             now: 1_100,
         }
+    }
+
+    #[test]
+    fn checked_validation_matches_raw_validation() {
+        let ctx = regtest_ctx(19);
+        let view = MockView::default();
+        let raw = build_block(&ctx, &[coinbase_tx(20, &[(5_000_000_000, &[OP_TRUE])])]);
+        let block = Block::check(&TestCrypto, &raw, ctx.network).unwrap();
+
+        let expected = validate(&TestCrypto, &raw, &ctx, &view).unwrap();
+        assert_eq!(
+            validate_checked(&TestCrypto, &block, &ctx, &view),
+            Ok(expected)
+        );
+
+        let wrong_parent = Context {
+            parent_hash: [0x22; 32],
+            ..ctx
+        };
+        let expected = Err(PrecheckError::Invalid("bad-prevblk"));
+        assert_eq!(validate(&TestCrypto, &raw, &wrong_parent, &view), expected);
+        assert_eq!(
+            validate_checked(&TestCrypto, &block, &wrong_parent, &view),
+            expected
+        );
     }
 
     #[test]

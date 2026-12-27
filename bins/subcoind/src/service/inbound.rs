@@ -21,7 +21,6 @@ use subcoin_p2p::{
 };
 
 type SessionResult<T> = std::result::Result<T, Failure>;
-const NETWORK: Network = Network::Regtest;
 const MAX_ITEMS: usize = 16;
 const USER_AGENT: &[u8] = b"/subcoin:0.1/";
 
@@ -63,6 +62,7 @@ fn malformed(_: impl std::fmt::Debug) -> Failure {
 }
 
 struct Link<'a> {
+    network: Network,
     stream: TcpStream,
     stop: &'a AtomicBool,
     crypto: ScriptVerifier,
@@ -99,7 +99,7 @@ impl Link<'_> {
 
     fn send(&mut self, command: [u8; 12], payload: &[u8]) -> SessionResult<()> {
         let end = self.until.min(Instant::now() + Duration::from_secs(30));
-        let header = wire::encode_header(NETWORK, command, payload, &self.crypto)
+        let header = wire::encode_header(self.network, command, payload, &self.crypto)
             .map_err(|e| format!("outbound framing: {e:?}"))?;
         self.transfer(header.len(), end, |s, i| s.write(&header[i..]))?;
         self.transfer(payload.len(), end, |s, i| s.write(&payload[i..]))
@@ -108,12 +108,15 @@ impl Link<'_> {
     fn receive<'a>(&mut self, bytes: &'a mut Vec<u8>) -> SessionResult<wire::Frame<'a>> {
         bytes.resize(24, 0);
         self.transfer(24, self.until, |s, i| s.read(&mut bytes[i..]))?;
-        let header = wire::parse_header(NETWORK, bytes.as_slice().try_into().map_err(malformed)?)
-            .map_err(malformed)?;
+        let header = wire::parse_header(
+            self.network,
+            bytes.as_slice().try_into().map_err(malformed)?,
+        )
+        .map_err(malformed)?;
         let size = header.payload_len as usize;
         bytes.resize(24 + size, 0);
         self.transfer(size, self.until, |s, i| s.read(&mut bytes[24 + i..]))?;
-        wire::decode(NETWORK, bytes, &self.crypto)
+        wire::decode(self.network, bytes, &self.crypto)
             .map_err(malformed)?
             .ok_or_else(|| malformed(()))
     }
@@ -172,6 +175,7 @@ fn exchange(
     queue: &SyncSender<Job>,
     stop: &AtomicBool,
     id: u64,
+    network: Network,
 ) -> SessionResult<()> {
     let start = Instant::now();
     let nonce = crate::nonces::issue()?;
@@ -180,6 +184,7 @@ fn exchange(
     stream.set_read_timeout(slice).map_err(malformed)?;
     stream.set_write_timeout(slice).map_err(malformed)?;
     let mut link = Link {
+        network,
         stream,
         stop,
         crypto: ScriptVerifier::new(),
@@ -189,7 +194,7 @@ fn exchange(
     let services = advertised_services(height, count)?;
     let enabled = services == LOCAL_SERVE_SERVICES;
     let caps = LocalCapabilities {
-        network: NETWORK,
+        network,
         online: true,
         configured_peer: true,
         ibd: false,
@@ -260,16 +265,24 @@ fn exchange(
     Ok(())
 }
 
-pub(super) fn run(addr: SocketAddr, queue: &SyncSender<Job>, stop: &AtomicBool) -> Result<()> {
-    if !addr.ip().is_loopback() || addr.port() == 0 {
+pub(super) fn run(
+    addr: SocketAddr,
+    queue: &SyncSender<Job>,
+    stop: &AtomicBool,
+    network: Network,
+) -> Result<()> {
+    if network == Network::Regtest && (!addr.ip().is_loopback() || addr.port() == 0) {
         return Err("expected loopback serve peer".into());
+    }
+    if addr.port() == 0 {
+        return Err("expected nonzero serve peer port".into());
     }
     let mut id = 0u64;
     let mut delay = 1;
     while !stop.load(Ordering::Acquire) {
         id = id.checked_add(1).ok_or("session overflow")?;
         let start = Instant::now();
-        if let Err(Failure::Host(e)) = exchange(addr, queue, stop, id) {
+        if let Err(Failure::Host(e)) = exchange(addr, queue, stop, id, network) {
             return Err(e.into());
         }
         if start.elapsed() >= Duration::from_secs(10) {

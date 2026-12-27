@@ -259,3 +259,63 @@ fn buffered_replay_matches_write_through_checkpoints_and_reopens_only_after_flus
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn checkpoint_coins_persist_extend_flips_synced_and_buffered_reopen_recovers() {
+    let now = 1_780_000_000;
+    let network = Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis_bytes(network);
+    let c001 = include_bytes!("../../../../fixtures/regtest/plain/c001.bin");
+    let c002 = include_bytes!("../../../../fixtures/regtest/plain/c002.bin");
+    let c003 = include_bytes!("../../../../fixtures/regtest/plain/c003.bin");
+    let root = std::env::temp_dir().join(format!(
+        "checkpoint-persist-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+
+    // Flip proof: checkpoint (synced=1), then real persist(Extend) flips to 0.
+    let dir_flip = root.join("flip");
+    let mut flip = Replay::create_buffered(&dir_flip, network, genesis).unwrap();
+    flip.connect(c001.to_vec(), now).unwrap();
+    assert!(!flip.coins_synced().unwrap());
+    flip.checkpoint_coins().unwrap();
+    assert!(flip.coins_synced().unwrap());
+    flip.connect(c002.to_vec(), now).unwrap();
+    assert!(!flip.coins_synced().unwrap());
+    drop(flip);
+    assert!(Replay::reopen_buffered_regtest(&dir_flip, now).is_err());
+
+    // Recovery proof: checkpoint, buffered reopen succeeds, connect + checkpoint,
+    // reopen again and match write-through checkpoints.
+    let dir_buf = root.join("buf");
+    let dir_wt = root.join("wt");
+    let mut wt = Replay::create(&dir_wt, network, genesis).unwrap();
+    let mut buf = Replay::create_buffered(&dir_buf, network, genesis).unwrap();
+    let o = wt.connect(c001.to_vec(), now).unwrap();
+    assert_eq!(buf.connect(c001.to_vec(), now).unwrap(), o);
+    buf.checkpoint_coins().unwrap();
+    drop(buf);
+    let mut reopened = Replay::reopen_buffered_regtest(&dir_buf, now).unwrap();
+    assert_eq!(reopened.position().unwrap().0.height, 1);
+    let o = wt.connect(c002.to_vec(), now).unwrap();
+    assert_eq!(reopened.connect(c002.to_vec(), now).unwrap(), o);
+    reopened.checkpoint_coins().unwrap();
+    drop(reopened);
+    let mut reopened = Replay::reopen_buffered_regtest(&dir_buf, now).unwrap();
+    assert_eq!(reopened.position().unwrap().0.height, 2);
+    let o = wt.connect(c003.to_vec(), now).unwrap();
+    assert_eq!(reopened.connect(c003.to_vec(), now).unwrap(), o);
+    reopened.checkpoint_coins().unwrap();
+    let mut ckpt_buf = Vec::new();
+    let mut ckpt_wt = Vec::new();
+    assert_eq!(reopened.write_checkpoint(&mut ckpt_buf).unwrap(), 3);
+    assert_eq!(wt.write_checkpoint(&mut ckpt_wt).unwrap(), 3);
+    assert_eq!(ckpt_buf, ckpt_wt);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
