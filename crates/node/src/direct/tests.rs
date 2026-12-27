@@ -224,7 +224,7 @@ fn buffered_replay_matches_write_through_checkpoints_and_reopens_only_after_flus
     assert!(matches!(
         buf.complete_query(stale_coin.read()),
         Err(ReadFailure::Pinned {
-            fault: Fault::Stale,
+            fault: Fault::Expired,
             ..
         })
     ));
@@ -251,11 +251,16 @@ fn buffered_replay_matches_write_through_checkpoints_and_reopens_only_after_flus
     assert_eq!(ckpt_reopened, ckpt_wt);
     drop((wt, reopened));
 
-    // Unflushed buffered store fails closed on Replay::open.
+    // Unflushed buffered store recovers via rev*.dat redo on Replay::open and matches write-through.
     let mut unflushed = Replay::create_buffered(&dir_unflushed, network, genesis).unwrap();
     unflushed.connect(c001.to_vec(), now).unwrap();
     drop(unflushed);
-    assert!(Replay::open(&dir_unflushed, network, genesis, now).is_err());
+    let mut recovered = Replay::open(&dir_unflushed, network, genesis, now).unwrap();
+    assert_eq!(recovered.position().unwrap().0.height, 1);
+    assert!(recovered.coins_synced().unwrap());
+    let mut ckpt_redo = Vec::new();
+    assert_eq!(recovered.write_checkpoint(&mut ckpt_redo).unwrap(), 1);
+    drop(recovered);
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -288,7 +293,11 @@ fn checkpoint_coins_persist_extend_flips_synced_and_buffered_reopen_recovers() {
     flip.connect(c002.to_vec(), now).unwrap();
     assert!(!flip.coins_synced().unwrap());
     drop(flip);
-    assert!(Replay::reopen_buffered_regtest(&dir_flip, now).is_err());
+    // Dirty buffered store recovers cleanly via linear rev*.dat redo.
+    let flip_reopened = Replay::reopen_buffered_regtest(&dir_flip, now).unwrap();
+    assert_eq!(flip_reopened.position().unwrap().0.height, 2);
+    assert!(flip_reopened.coins_synced().unwrap());
+    drop(flip_reopened);
 
     // Recovery proof: checkpoint, buffered reopen succeeds, connect + checkpoint,
     // reopen again and match write-through checkpoints.
@@ -317,5 +326,164 @@ fn checkpoint_coins_persist_extend_flips_synced_and_buffered_reopen_recovers() {
     assert_eq!(wt.write_checkpoint(&mut ckpt_wt).unwrap(), 3);
     assert_eq!(ckpt_buf, ckpt_wt);
 
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn temp_root(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "{name}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+#[test]
+fn side_branch_verify_is_snapshot_free_and_busy_is_retryable() {
+    let now = 1_780_000_000;
+    let root = temp_root("side-branch");
+    let c001 = include_bytes!("../../../../fixtures/regtest/plain/c001.bin");
+    let c002 = include_bytes!("../../../../fixtures/regtest/plain/c002.bin");
+    let mut replay = Replay::regtest(&root, now).unwrap();
+    replay.connect(c001.to_vec(), now).unwrap();
+    // Re-validating c001 from genesis is a side branch: verify must complete
+    // Script outside the snapshot lease and leave the active tip untouched.
+    let job = replay.prepare(c001.to_vec(), now).unwrap();
+    let anchor = job.anchor;
+    let checked = job.verify(&ScriptVerifier::new());
+    assert!(matches!(checked.validated, Ok((_, Some(_)))), "side branch");
+    assert_eq!(replay.position().unwrap().0.height, 1);
+    replay.direct.abandon(anchor).unwrap();
+    // Saturate validation pins (MAX_VALIDATION = 2) so with_branch is Busy.
+    let parent = replay.direct.parent().clone();
+    let anchor = replay.direct.issue(now).unwrap();
+    let cid = sc::extension::start(&replay.crypto, &parent, anchor, c002)
+        .unwrap()
+        .id();
+    replay.direct.abandon(anchor).unwrap();
+    let p1 = replay.store.pin_extension(cid).unwrap();
+    let p2 = replay.store.pin_extension(cid).unwrap();
+    let unknown = [0u8; 80];
+    assert!(matches!(
+        replay.try_download_headers(&[unknown], now),
+        Ok(Admission::Busy(_))
+    ));
+    assert_eq!(replay.position().unwrap().0.height, 1);
+    drop((p1, p2));
+    assert!(matches!(
+        replay.try_download_headers(&[unknown], now),
+        Ok(Admission::Refused(_))
+    ));
+    drop(replay);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shared_checkpoint_and_status_helpers_and_mainnet_history() {
+    let now = 1_780_000_000;
+    let root = temp_root("shared-checkpoint");
+    // &self checkpoint_coins (no Arc::get_mut) and read-only status helpers.
+    let replay = Replay::regtest(&root, now).unwrap();
+    replay.checkpoint_coins().unwrap();
+    assert_eq!(replay.coins_height().unwrap(), 0);
+    assert_eq!(replay.current_floor().unwrap(), 0);
+    let _ = (replay.wal_bytes(), replay.dbcache_bytes());
+    drop(replay);
+    std::fs::remove_dir_all(root).unwrap();
+
+    let root = temp_root("mainnet-history");
+    let mut chain = Replay::mainnet(&root, now).unwrap();
+    let (tip, _) = chain.position().unwrap();
+    assert!(chain.missing_history(tip.hash).unwrap().is_none());
+    assert!(chain.deep_plan(tip.hash).unwrap().is_none());
+    assert!(matches!(
+        chain.restore_streaming(|_, _| Ok(Vec::new()), now),
+        Ok(Admission::Accepted(()))
+    ));
+    assert!(matches!(
+        chain.try_admit(vec![0u8; 81], now),
+        Ok(Admission::Refused(_))
+    ));
+    drop(chain);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn empty_private_datadir_claims_and_nonempty_unknown_dir_fails() {
+    let now = 1_780_000_000;
+    let empty_dir = temp_root("empty-private-claim");
+    std::fs::create_dir(&empty_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&empty_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let replay = Replay::open_buffered_network_with_progress(
+        &empty_dir,
+        btc::flags::Network::Regtest,
+        now,
+        || {},
+    )
+    .unwrap();
+    assert_eq!(replay.position().unwrap().0.height, 0);
+    drop(replay);
+    std::fs::remove_dir_all(empty_dir).unwrap();
+
+    let stray_dir = temp_root("nonempty-unknown");
+    std::fs::create_dir(&stray_dir).unwrap();
+    std::fs::write(stray_dir.join("stray.txt"), b"x").unwrap();
+    assert!(
+        Replay::open_network(&stray_dir, btc::flags::Network::Regtest, now).is_err(),
+        "nonempty directory without valid store must fail closed"
+    );
+    std::fs::remove_dir_all(stray_dir).unwrap();
+}
+
+#[test]
+fn buffered_query_returns_expired_on_concurrent_publish_and_audit_checks_lineage_ctx() {
+    let now = 1_780_000_000;
+    let root = temp_root("buffered-expired-and-audit");
+    let mut replay = Replay::open_buffered_network_with_progress(
+        &root,
+        btc::flags::Network::Regtest,
+        now,
+        || {},
+    )
+    .unwrap();
+    let c001 = include_bytes!("../../../../fixtures/regtest/plain/c001.bin");
+    let c002 = include_bytes!("../../../../fixtures/regtest/plain/c002.bin");
+    replay.admit(c001.to_vec(), now).unwrap();
+
+    // Pin a coin query at gen 2 while dirty, publish c002 (gen 3), then read:
+    // must return retryable Fault::Expired (not Stale).
+    let snap = replay
+        .begin_query(Query::Coin(btc::OutPoint {
+            txid: [0u8; 32],
+            vout: 0,
+        }))
+        .unwrap();
+    replay.admit(c002.to_vec(), now).unwrap();
+    let res = replay.complete_query(snap.read());
+    assert!(
+        matches!(
+            res,
+            Err(ReadFailure::Pinned {
+                fault: Fault::Expired,
+                ..
+            })
+        ),
+        "expected retryable Expired on buffered gen advance: {res:?}"
+    );
+
+    // Dirty buffered store recovers redo cleanly under reopen_audited (--reindex).
+    drop(replay);
+    let audited = Replay::reopen_audited(&root, btc::flags::Network::Regtest, now, |_, _| {
+        Err("unexpected history fetch".into())
+    })
+    .unwrap();
+    assert_eq!(audited.position().unwrap().0.height, 2);
+    drop(audited);
     std::fs::remove_dir_all(root).unwrap();
 }

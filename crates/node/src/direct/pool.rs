@@ -1,5 +1,8 @@
 //! Owned, single-use work. Only Replay may publish a checked result.
-use super::{Arc, Fault, ReadErr, ReadFailure, ScriptVerifier, btc, db, sc, validate_branch};
+use super::{
+    Arc, Fault, ReadErr, ReadFailure, ScriptVerifier, btc, complete_materialized, db,
+    materialize_branch, sc,
+};
 use sc::native_query::{ReadPlan, SnapshotReply};
 
 pub struct Snapshot {
@@ -46,26 +49,66 @@ impl Validation {
         let prev_tip = self.lineage.tip();
         let parent = raw.get(4..36).and_then(|b| btc::Hash::try_from(b).ok());
         let validated = match parent {
-            Some(hash) if hash != prev_tip.hash => self
-                .store
-                .with_branch(crypto, prev_tip, anchor, hash, |view, lineage| {
-                    let ext = validate_branch(crypto, view, lineage, anchor, raw)?;
-                    view.check_candidate(ext.next().tip())
-                        .map_err(|e| match e {
+            Some(hash) if hash != prev_tip.hash => {
+                // Snapshot lease: materialize only (start, coins, probe.coins, MTPs)
+                // and return owned data; `with_branch` releases the snapshot with
+                // checked rollback before Script verification below.
+                let branch_result = self
+                    .store
+                    .with_branch(crypto, prev_tip, anchor, hash, |view, lineage| {
+                        let material = materialize_branch(crypto, view, lineage, anchor, raw)?;
+                        let header: [u8; 80] = raw
+                            .get(..80)
+                            .and_then(|h| h.try_into().ok())
+                            .ok_or_else(|| ReadErr::Local("branch: short header".into()))?;
+                        let child = lineage
+                            .advance(crypto, &header, anchor.now)
+                            .map_err(|e| ReadErr::Local(format!("admission: {e:?}")))?
+                            .tip();
+                        view.check_candidate(child).map_err(|e| match e {
                             db::StoreError::Fault(Fault::Unavailable) => {
                                 ReadErr::Local(format!("branch unavailable: {e}"))
                             }
                             _ => ReadErr::Host(format!("retention check: {e}")),
                         })?;
-                    Ok(ext)
-                })
-                .map_err(|e| match e {
-                    db::StoreError::Fault(
-                        Fault::Unsupported | Fault::Unavailable | Fault::Expired | Fault::Busy,
-                    ) => ReadErr::Local(format!("branch unavailable: {e}")),
-                    _ => ReadErr::Host(format!("branch: {e}")),
-                })
-                .and_then(|(result, path)| result.map(|ext| (ext, Some(path)))),
+                        Ok(material)
+                    })
+                    .map_err(|e| match e {
+                        db::StoreError::Fault(Fault::Expired) => {
+                            ReadErr::Busy("snapshot expired".into())
+                        }
+                        db::StoreError::Fault(Fault::Busy) => ReadErr::Busy("snapshot busy".into()),
+                        db::StoreError::Uncertain
+                        | db::StoreError::Fault(Fault::Corrupt | Fault::Fenced) => {
+                            ReadErr::Host(format!("branch: {e}"))
+                        }
+                        db::StoreError::Fault(Fault::Unsupported | Fault::Unavailable) => {
+                            ReadErr::Local(format!("branch unavailable: {e}"))
+                        }
+                        e => ReadErr::Host(format!("branch: {e}")),
+                    });
+                let (material, path) = match branch_result {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Checked {
+                            job: self,
+                            validated: Err(e),
+                        };
+                    }
+                };
+                let (parent_lineage, coins, times) = match material {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Checked {
+                            job: self,
+                            validated: Err(e),
+                        };
+                    }
+                };
+                // Full Script verification outside the snapshot lease.
+                complete_materialized(crypto, &parent_lineage, anchor, raw, coins, times)
+                    .map(|ext| (ext, Some(path)))
+            }
             _ => validate(crypto, &self.store, &self.lineage, anchor, raw).map(|ext| (ext, None)),
         };
         Checked {
@@ -86,12 +129,19 @@ pub(super) fn validate(
         .map_err(|e| ReadErr::Local(format!("admission: {e:?}")))?;
     let cid = probe.id();
     let mut snap = store.pin_extension(cid).map_err(|e| match e {
-        db::StoreError::Fault(Fault::Busy) => ReadErr::Local(format!("pin busy: {e}")),
+        db::StoreError::Fault(Fault::Busy) => ReadErr::Busy(format!("pin busy: {e}")),
+        db::StoreError::Fault(Fault::Expired) => ReadErr::Busy("snapshot expired".into()),
         _ => ReadErr::Host(format!("pin: {e:?}")),
     })?;
-    let coins = snap
-        .coins(cid, probe.keys())
-        .map_err(|e| ReadErr::Host(format!("coins: {e:?}")))?;
+    let coins = match snap.coins(cid, probe.keys()) {
+        Ok(coins) => coins,
+        Err(db::StoreError::Fault(Fault::Busy | Fault::Expired)) => {
+            snap.cancel()
+                .map_err(|e| ReadErr::Host(format!("coin snapshot: {e:?}")))?;
+            return Err(ReadErr::Busy("snapshot expired".into()));
+        }
+        Err(e) => return Err(ReadErr::Host(format!("coins: {e:?}"))),
+    };
     let await_mtp = match probe.coins(cid, coins) {
         Ok(next) => next,
         Err(error) => {
@@ -101,9 +151,13 @@ pub(super) fn validate(
         }
     };
     let mid = await_mtp.id();
-    let mtps = snap
-        .mtps(mid, await_mtp.heights())
-        .map_err(|e| ReadErr::Host(format!("mtps: {e:?}")))?;
+    let mtps = match snap.mtps(mid, await_mtp.heights()) {
+        Ok(mtps) => mtps,
+        Err(db::StoreError::Fault(Fault::Busy | Fault::Expired)) => {
+            return Err(ReadErr::Busy("snapshot expired".into()));
+        }
+        Err(e) => return Err(ReadErr::Host(format!("mtps: {e:?}"))),
+    };
     await_mtp
         .complete(crypto, mid, mtps)
         .map_err(|e| ReadErr::Local(format!("admission: {e:?}")))

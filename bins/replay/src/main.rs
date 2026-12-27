@@ -13,6 +13,7 @@ Options:
   --case <mainnet|fork|order> Legacy alias for --chain / --fixture
   --datadir <DIR>             Chainstate storage directory
   --trace <FILE>              Output trace file path
+  --validation-time <TS|now>  Validation time (unix ts or `now`); default pinned
   -h, --help                  Print this help text and exit
   -V, --version               Print version and exit
 ";
@@ -31,6 +32,7 @@ struct Args {
     mode: Mode,
     datadir: PathBuf,
     trace: PathBuf,
+    validation_time: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -104,6 +106,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
     let mut case = None;
     let mut datadir = None;
     let mut trace = None;
+    let mut validation_time = None;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = split_os_flag(arg);
@@ -114,10 +117,26 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
             Some("--case") => take_once(&mut case, inline, &mut iter, "--case")?,
             Some("--datadir") => take_once(&mut datadir, inline, &mut iter, "--datadir")?,
             Some("--trace") => take_once(&mut trace, inline, &mut iter, "--trace")?,
+            Some("--validation-time") => {
+                take_once(&mut validation_time, inline, &mut iter, "--validation-time")?;
+            }
             _ => return Err(format!("unknown argument: {}", flag.to_string_lossy())),
         }
     }
 
+    let validation_time = match validation_time.as_deref().and_then(OsStr::to_str) {
+        None => None,
+        Some("now") => Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "system clock before epoch".to_string())?
+                .as_secs(),
+        ),
+        Some(ts) => Some(
+            ts.parse()
+                .map_err(|_| "invalid --validation-time".to_string())?,
+        ),
+    };
     let manifest = manifest.ok_or_else(|| "missing --manifest".to_string())?;
     let mode = resolve_mode(chain.as_deref(), fixture.as_deref(), case.as_deref())?;
     let datadir = datadir.ok_or_else(|| "missing --datadir".to_string())?;
@@ -128,6 +147,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
         mode,
         datadir: PathBuf::from(datadir),
         trace: PathBuf::from(trace),
+        validation_time,
     })
 }
 
@@ -178,12 +198,21 @@ fn run(args: impl IntoIterator<Item = OsString>) -> subcoin_node::Result<()> {
         CliAction::Run(args) => args,
     };
     match args.mode {
-        Mode::Mainnet => subcoin_node::archive::replay(
-            &args.manifest,
-            &args.datadir,
-            &args.trace,
-            std::io::BufReader::with_capacity(4 << 20, std::io::stdin()),
-        ),
+        Mode::Mainnet => match args.validation_time {
+            Some(now) => subcoin_node::archive::replay_with_time(
+                &args.manifest,
+                &args.datadir,
+                &args.trace,
+                std::io::BufReader::with_capacity(4 << 20, std::io::stdin()),
+                now,
+            ),
+            None => subcoin_node::archive::replay(
+                &args.manifest,
+                &args.datadir,
+                &args.trace,
+                std::io::BufReader::with_capacity(4 << 20, std::io::stdin()),
+            ),
+        },
         Mode::Fixture(case) => {
             subcoin_node::regtest_fixture::replay(&args.manifest, case, &args.datadir, &args.trace)
         }
@@ -251,6 +280,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_validation_time() {
+        let args = parse_args([
+            OsString::from("--manifest=m"),
+            OsString::from("--chain=main"),
+            OsString::from("--datadir=d"),
+            OsString::from("--trace=t"),
+            OsString::from("--validation-time=1780000000"),
+        ])
+        .unwrap();
+        assert_eq!(args.validation_time, Some(1_780_000_000));
+        let args = parse_args([
+            OsString::from("--manifest=m"),
+            OsString::from("--chain=main"),
+            OsString::from("--datadir=d"),
+            OsString::from("--trace=t"),
+            OsString::from("--validation-time=now"),
+        ])
+        .unwrap();
+        assert!(args.validation_time.is_some());
+        assert!(
+            parse_args([
+                OsString::from("--manifest=m"),
+                OsString::from("--chain=main"),
+                OsString::from("--datadir=d"),
+                OsString::from("--trace=t"),
+                OsString::from("--validation-time=tomorrow"),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn parses_valid_cases() {
         let input = valid_args("manifest.tsv", "fork", "data", "trace.tsv");
         let args = parse_args(input).expect("valid fork args");
@@ -259,6 +320,7 @@ mod tests {
             mode: Mode::Fixture("fork"),
             datadir: PathBuf::from("data"),
             trace: PathBuf::from("trace.tsv"),
+            validation_time: None,
         };
         assert_eq!(args, expected);
 

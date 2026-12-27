@@ -9,6 +9,7 @@ use subcoin_chainstate as sc;
 use subcoin_consensus as btc;
 pub use subcoin_consensus::flags::Network;
 use subcoin_storage as db;
+pub use subcoin_storage::MissingHistoryRange;
 
 /// Structured error returned by `subcoin-node` coordinators and runners.
 #[derive(Debug)]

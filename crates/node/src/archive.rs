@@ -53,7 +53,7 @@ fn bind(path: &Path, expected: &[u8], resume: bool) -> Result<()> {
     Ok(())
 }
 
-fn position(r: &Replay, index: &Index, height: u32) -> Result<sc::Tip> {
+fn position(r: &Replay, index: &mut Index, height: u32) -> Result<sc::Tip> {
     let (tip, generation) = r.position()?;
     if tip.height != height
         || tip.hash != index.hash(height)?
@@ -112,8 +112,20 @@ fn event(
 }
 
 /// Consume a length-prefixed stream starting at genesis, also on restart.
-pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> Result<()> {
-    let index = Index::load(manifest)?;
+/// Validation time defaults to the pinned historical `NOW` for fixtures.
+pub fn replay(manifest: &Path, dir: &Path, trace: &Path, src: impl Read) -> Result<()> {
+    replay_with_time(manifest, dir, trace, src, NOW)
+}
+
+/// As `replay`, with an explicit validation time resolved once per run.
+pub fn replay_with_time(
+    manifest: &Path,
+    dir: &Path,
+    trace: &Path,
+    mut src: impl Read,
+    now: u64,
+) -> Result<()> {
+    let mut index = Index::load(manifest)?;
     let last = index.last();
     let id = hex(&index.digest());
     let state = match dir.symlink_metadata() {
@@ -134,14 +146,14 @@ pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> 
     {
         return Err("trace and checkpoint must be fresh".into());
     }
-    let identity = format!("subcoin/archive/1\nmainnet-v31\n{NOW}\n{id}\n{last}\n");
+    let identity = format!("subcoin/archive/1\nmainnet-v31\n{now}\n{id}\n{last}\n");
     bind(&marker, identity.as_bytes(), state)?;
     fs::create_dir(&checkpoints).map_err(|e| e.to_string())?;
     let mut log = BufWriter::new(File::create_new(trace).map_err(|e| e.to_string())?);
-    writeln!(log, "start\t{id}\t{last}\t{NOW}\tresume={state}").map_err(|e| e.to_string())?;
+    writeln!(log, "start\t{id}\t{last}\t{now}\tresume={state}").map_err(|e| e.to_string())?;
     let mut cursor = 0;
     let mut r = if state {
-        Replay::resume_mainnet(dir, NOW, |height, expected| {
+        Replay::resume_mainnet(dir, now, |height, expected| {
             if height != cursor + 1 || expected != index.hash(height)? {
                 return Err("recovery stream mismatch".into());
             }
@@ -152,7 +164,7 @@ pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> 
     } else {
         Replay::create_buffered(dir, NETWORK, genesis)?
     };
-    let mut tip = position(&r, &index, cursor)?;
+    let mut tip = position(&r, &mut index, cursor)?;
     writeln!(log, "open\t{}", describe(tip)).map_err(|e| e.to_string())?;
     loop {
         if cursor == last || cursor.is_multiple_of(16) {
@@ -161,7 +173,7 @@ pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> 
                     &mut log,
                     sc::Kind::Prune,
                     tip,
-                    position(&r, &index, cursor)?,
+                    position(&r, &mut index, cursor)?,
                     o,
                 )?;
             }
@@ -182,9 +194,9 @@ pub fn replay(manifest: &Path, dir: &Path, trace: &Path, mut src: impl Read) -> 
         cursor += 1;
         let raw = index.read(cursor, &mut src)?;
         let outcome = r
-            .connect(raw, NOW)
+            .connect(raw, now)
             .map_err(|e| format!("block {cursor}: {e}"))?;
-        let next = position(&r, &index, cursor)?;
+        let next = position(&r, &mut index, cursor)?;
         event(&mut log, sc::Kind::Apply, tip, next, outcome)?;
         tip = next;
     }

@@ -16,6 +16,7 @@ enum ReopenMode {
     Native,
     Buffered,
     Stream,
+    Audit,
 }
 
 /// Sole publication authority for this store.
@@ -35,15 +36,18 @@ pub enum PruneStep {
 
 type History<'a> = dyn FnMut(u32, btc::Hash) -> Result<Vec<u8>> + 'a;
 
-enum ReadErr {
+pub(crate) enum ReadErr {
     Local(String),
     Host(String),
+    Busy(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Admission<T> {
     Accepted(T),
     Refused(String),
+    Busy(String),
+    MissingHistory(db::MissingHistoryRange),
 }
 
 impl<T> Admission<T> {
@@ -51,8 +55,67 @@ impl<T> Admission<T> {
         match self {
             Self::Accepted(value) => Ok(value),
             Self::Refused(reason) => Err(NodeError::Refused(reason)),
+            Self::Busy(reason) => Err(NodeError::Refused(format!("busy: {reason}"))),
+            Self::MissingHistory(range) => Err(NodeError::Refused(format!(
+                "missing history below floor {} (fork height {})",
+                range.floor, range.fork_height
+            ))),
         }
     }
+}
+
+/// Snapshot-local work only: `start`, coin reads, `probe.coins`, MTP reads.
+pub(crate) type MaterializedBranch = (
+    sc::lineage::Lineage,
+    Vec<(btc::OutPoint, Option<btc::Coin>)>,
+    Vec<(u32, u32)>,
+);
+
+/// Returns owned material so the snapshot lease can release before Script
+/// verification (`pending.complete`) runs outside `with_branch`.
+pub(crate) fn materialize_branch(
+    crypto: &ScriptVerifier,
+    view: &db::HistoricalReads<'_>,
+    parent: &sc::lineage::Lineage,
+    anchor: sc::extension::Anchor,
+    raw: &[u8],
+) -> std::result::Result<MaterializedBranch, ReadErr> {
+    let invalid = |e| ReadErr::Local(format!("admission: {e:?}"));
+    let host = |e| ReadErr::Host(format!("branch read: {e:?}"));
+    let probe = sc::extension::start(crypto, parent, anchor, raw).map_err(invalid)?;
+    let id = probe.id();
+    let coins: Vec<(btc::OutPoint, Option<btc::Coin>)> = probe
+        .keys()
+        .iter()
+        .map(|k| view.coin(k).map(|v| (*k, v)))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(host)?;
+    let pending = probe.coins(id, coins.clone()).map_err(invalid)?;
+    let times: Vec<(u32, u32)> = pending
+        .heights()
+        .iter()
+        .map(|h| view.mtp(*h).map(|v| (*h, v)))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(host)?;
+    Ok((parent.clone(), coins, times))
+}
+
+/// Full Script verification (`pending.complete`) on materialized reads.
+/// Must run outside any snapshot lease.
+pub(crate) fn complete_materialized(
+    crypto: &ScriptVerifier,
+    parent: &sc::lineage::Lineage,
+    anchor: sc::extension::Anchor,
+    raw: &[u8],
+    coins: Vec<(btc::OutPoint, Option<btc::Coin>)>,
+    times: Vec<(u32, u32)>,
+) -> std::result::Result<sc::extension::Extension, ReadErr> {
+    let invalid = |e| ReadErr::Local(format!("admission: {e:?}"));
+    let probe = sc::extension::start(crypto, parent, anchor, raw).map_err(invalid)?;
+    let id = probe.id();
+    let pending = probe.coins(id, coins).map_err(invalid)?;
+    let mid = pending.id();
+    pending.complete(crypto, mid, times).map_err(invalid)
 }
 
 fn validate_branch(
@@ -62,25 +125,8 @@ fn validate_branch(
     anchor: sc::extension::Anchor,
     raw: &[u8],
 ) -> std::result::Result<sc::extension::Extension, ReadErr> {
-    let invalid = |e| ReadErr::Local(format!("admission: {e:?}"));
-    let host = |e| ReadErr::Host(format!("branch read: {e:?}"));
-    let probe = sc::extension::start(crypto, parent, anchor, raw).map_err(invalid)?;
-    let id = probe.id();
-    let coins = probe
-        .keys()
-        .iter()
-        .map(|k| view.coin(k).map(|v| (*k, v)))
-        .collect::<std::result::Result<_, _>>()
-        .map_err(host)?;
-    let pending = probe.coins(id, coins).map_err(invalid)?;
-    let id = pending.id();
-    let times = pending
-        .heights()
-        .iter()
-        .map(|h| view.mtp(*h).map(|v| (*h, v)))
-        .collect::<std::result::Result<_, _>>()
-        .map_err(host)?;
-    pending.complete(crypto, id, times).map_err(invalid)
+    let (parent, coins, times) = materialize_branch(crypto, view, parent, anchor, raw)?;
+    complete_materialized(crypto, &parent, anchor, raw, coins, times)
 }
 
 /// Header-only cursor for an untrusted recovery peer. No publication authority.
@@ -206,6 +252,22 @@ impl Replay {
         result
     }
 
+    fn should_reopen_dir(dir: &Path) -> Result<bool> {
+        if !dir.try_exists().map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+        if !meta.is_dir() {
+            return Ok(true);
+        }
+        let mut entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+        Ok(entries
+            .next()
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .is_some())
+    }
+
     pub fn open_network(dir: &Path, network: btc::flags::Network, now: u64) -> Result<Self> {
         Self::open_network_with_progress(dir, network, now, || {})
     }
@@ -217,7 +279,7 @@ impl Replay {
         mut on_block: impl FnMut(),
     ) -> Result<Self> {
         let genesis = sc::lineage::Lineage::genesis_bytes(network);
-        if dir.try_exists().map_err(|e| e.to_string())? {
+        if Self::should_reopen_dir(dir)? {
             Self::reopen(
                 dir,
                 network,
@@ -232,8 +294,8 @@ impl Replay {
         }
     }
 
-    /// Buffered IBD: reopen via `reopen_native_buffered` (fails closed unless
-    /// `meta.coins_synced == 1`) or create with `create_native_buffered`.
+    /// Buffered IBD: reopen via `reopen_native_buffered` (replaying any `rev*.dat`
+    /// redo tail) or create with `create_native_buffered`.
     pub fn open_buffered_network_with_progress(
         dir: &Path,
         network: btc::flags::Network,
@@ -241,7 +303,7 @@ impl Replay {
         mut on_block: impl FnMut(),
     ) -> Result<Self> {
         let genesis = sc::lineage::Lineage::genesis_bytes(network);
-        if dir.try_exists().map_err(|e| e.to_string())? {
+        if Self::should_reopen_dir(dir)? {
             Self::reopen(
                 dir,
                 network,
@@ -282,9 +344,27 @@ impl Replay {
         let hash = first[4..36].try_into().map_err(|_| "parent")?;
         let check =
             |parent: &sc::lineage::Lineage| sc::headers::check(&self.crypto, parent, now, headers);
+        if let Some(range) = self.missing_history(hash)? {
+            return Ok(Admission::MissingHistory(range));
+        }
         let batch = if hash == tip.hash {
             check(self.direct.parent())
         } else {
+            match self.store.wal_at_ceiling() {
+                Ok(true) => {
+                    return Ok(Admission::Busy(
+                        "storage busy: WAL checkpoint pending".into(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(db::StoreError::Fault(Fault::Expired)) => {
+                    return Ok(Admission::Busy("snapshot expired".into()));
+                }
+                Err(db::StoreError::Fault(Fault::Busy)) => {
+                    return Ok(Admission::Busy("storage busy".into()));
+                }
+                Err(e) => return Err(self.fence(format!("wal ceiling: {e}"))),
+            }
             let anchor = self
                 .direct
                 .issue(now)
@@ -297,10 +377,13 @@ impl Replay {
                 .map_err(|e| self.fence(format!("header abandon: {e:?}")))?;
             match side {
                 Ok((batch, _)) => batch,
-                Err(
-                    e
-                    @ db::StoreError::Fault(Fault::Unsupported | Fault::Unavailable | Fault::Busy),
-                ) => {
+                Err(db::StoreError::Fault(Fault::Expired)) => {
+                    return Ok(Admission::Busy("snapshot expired".into()));
+                }
+                Err(db::StoreError::Fault(Fault::Busy)) => {
+                    return Ok(Admission::Busy("snapshot busy".into()));
+                }
+                Err(e @ db::StoreError::Fault(Fault::Unsupported | Fault::Unavailable)) => {
                     return Ok(Admission::Refused(format!("header parent: {e}")));
                 }
                 Err(e) => return Err(self.fence(format!("header parent: {e}"))),
@@ -471,6 +554,7 @@ impl Replay {
             ReopenMode::Native => db::Store::reopen_native,
             ReopenMode::Buffered => db::Store::reopen_native_buffered,
             ReopenMode::Stream => db::Store::resume_stream,
+            ReopenMode::Audit => db::Store::reopen_native_audited,
         };
         let (store, boot, reopened) = open(
             dir,
@@ -560,14 +644,60 @@ impl Replay {
             .map_err(|e| self.fence(format!("flush_coins: {e}")))
     }
 
-    pub fn checkpoint_coins(&mut self) -> Result<()> {
+    /// `&self`: `Store::checkpoint_coins` coordinates reader draining via
+    /// `Gate::pruning`. Clean reader contention returns `NodeError::Fault(Fault::Busy)`
+    /// without fencing the writer.
+    pub fn checkpoint_coins(&self) -> Result<()> {
         if self.fenced {
             return Err(NodeError::Fenced("host: fenced".into()));
         }
-        Arc::get_mut(&mut self.store)
-            .ok_or("checkpoint_coins: worker active")?
-            .checkpoint_coins()
-            .map_err(|e| self.fence(format!("checkpoint_coins: {e}")))
+        match self.store.checkpoint_coins() {
+            Ok(()) => Ok(()),
+            Err(db::StoreError::Fault(Fault::Busy)) => Err(NodeError::Fault(Fault::Busy)),
+            Err(e) => Err(NodeError::Fenced(format!("host: checkpoint_coins: {e}"))),
+        }
+    }
+
+    pub fn wal_bytes(&self) -> u64 {
+        self.store.wal_bytes()
+    }
+
+    pub fn dbcache_bytes(&self) -> u64 {
+        self.store.dbcache_bytes()
+    }
+
+    pub fn set_dbcache_bytes(&self, budget_bytes: usize) {
+        self.store.set_dbcache_bytes(budget_bytes);
+    }
+
+    pub fn coins_height(&self) -> Result<u32> {
+        self.store
+            .coins_height()
+            .map_err(|e| format!("coins_height: {e}").into())
+    }
+
+    pub fn current_floor(&self) -> Result<u32> {
+        self.store
+            .current_floor()
+            .map_err(|e| format!("current_floor: {e}").into())
+    }
+
+    /// `--reindex` full-history audited reopen via `reopen_native_audited`.
+    pub fn reopen_audited(
+        dir: &Path,
+        network: btc::flags::Network,
+        now: u64,
+        mut fetch: impl FnMut(u32, btc::Hash) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::reopen(
+            dir,
+            network,
+            sc::lineage::Lineage::genesis_bytes(network),
+            now,
+            Some(&mut fetch),
+            ReopenMode::Audit,
+            &mut || {},
+        )
     }
 
     #[cfg(test)]
@@ -587,6 +717,17 @@ impl Replay {
 
     pub fn prune_step(&mut self) -> Result<PruneStep> {
         let (tip, generation) = self.position()?;
+        if !self
+            .store
+            .coins_synced()
+            .map_err(|e| self.fence(format!("prune coins_synced: {e}")))?
+        {
+            match self.store.checkpoint_coins() {
+                Ok(()) => {}
+                Err(db::StoreError::Fault(Fault::Busy)) => return Ok(PruneStep::Deferred),
+                Err(e) => return Err(self.fence(format!("prune pre-flush: {e}"))),
+            }
+        }
         let floor = match self.store.prune_floor(tip, generation) {
             Ok(floor) => floor,
             Err(db::StoreError::Fault(Fault::Busy)) => return Ok(PruneStep::Deferred),
@@ -634,6 +775,11 @@ impl Replay {
 
     /// Typed block admission: outer Err is fatal host/anchor/storage failure.
     pub fn try_admit(&mut self, raw: Vec<u8>, now: u64) -> Result<Admission<sc::Outcome>> {
+        if let Some(hash) = raw.get(4..36).and_then(|b| btc::Hash::try_from(b).ok())
+            && let Some(range) = self.missing_history(hash)?
+        {
+            return Ok(Admission::MissingHistory(range));
+        }
         let job = self.prepare(raw, now)?;
         let checked = job.verify(&self.crypto);
         self.publish(checked)
@@ -689,6 +835,13 @@ impl Replay {
                 self.fenced = false;
                 return Ok(Admission::Refused(err));
             }
+            Err(ReadErr::Busy(err)) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(Admission::Busy(err));
+            }
             Err(ReadErr::Host(err)) => {
                 let _ = self.direct.abandon(anchor);
                 return Err(self.fence(err));
@@ -708,14 +861,50 @@ impl Replay {
                     .abandon(anchor)
                     .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
                 self.fenced = false;
-                return Ok(Admission::Refused(
+                return Ok(Admission::Busy(
                     "storage busy: WAL checkpoint pending".into(),
                 ));
             }
             Ok(false) => {}
+            Err(db::StoreError::Fault(Fault::Expired)) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(Admission::Busy("snapshot expired".into()));
+            }
+            Err(db::StoreError::Fault(Fault::Busy)) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(Admission::Busy("storage busy".into()));
+            }
             Err(e) => {
                 let _ = self.direct.abandon(anchor);
                 return Err(self.fence(format!("wal ceiling: {e}")));
+            }
+        }
+        if branch.is_some() {
+            let synced = self.store.coins_synced().map_err(|e| {
+                let _ = self.direct.abandon(anchor);
+                self.fence(format!("coins_synced: {e}"))
+            })?;
+            if !synced {
+                match self.store.checkpoint_coins() {
+                    Ok(()) => {}
+                    Err(db::StoreError::Fault(Fault::Busy)) => {
+                        self.direct
+                            .abandon(anchor)
+                            .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                        self.fenced = false;
+                        return Ok(Admission::Busy("storage busy: checkpoint pending".into()));
+                    }
+                    Err(e) => {
+                        let _ = self.direct.abandon(anchor);
+                        return Err(self.fence(format!("branch pre-flush: {e}")));
+                    }
+                }
             }
         }
         let mut reserve = self
@@ -769,6 +958,13 @@ impl Replay {
         let r2 = match self.store.persist(extend) {
             Ok(receipt) if receipt.ticket == t2 => receipt,
             Ok(_) => return Err(self.fence("extend-ticket-mismatch")),
+            Err(db::StoreError::Fault(Fault::Expired)) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(Admission::Busy("snapshot expired".into()));
+            }
             Err(db::StoreError::RolledBack(cause)) => {
                 let rollback = sc::Receipt {
                     ticket: t2,
