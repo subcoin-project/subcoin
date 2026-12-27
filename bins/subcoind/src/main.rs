@@ -12,6 +12,10 @@ mod watch;
 
 use std::{
     net::TcpListener,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use subcoin_node::{
@@ -87,7 +91,7 @@ fn encode(req: RpcRead, result: ReadResult) -> Result<Vec<u8>> {
         }) => {
             let status = match fault {
                 Fault::Busy => Status::Busy,
-                Fault::Expired => Status::Expired,
+                Fault::Expired | Fault::Stale => Status::Expired,
                 Fault::Unavailable | Fault::Fenced => Status::Unavailable,
                 _ => return Err("inconsistent query reply".into()),
             };
@@ -101,8 +105,20 @@ fn encode(req: RpcRead, result: ReadResult) -> Result<Vec<u8>> {
     codec::encode(&response).map_err(|e| e.to_string().into())
 }
 
+fn install_signal_handlers(stop: &Arc<AtomicBool>) -> Result<()> {
+    // Register conditional default BEFORE flag so 1st signal sets `stop = true`
+    // for graceful drain/flush, and 2nd signal triggers default OS termination.
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        signal_hook::flag::register_conditional_default(sig, Arc::clone(stop))
+            .map_err(|e| format!("signal handler: {e}"))?;
+        signal_hook::flag::register(sig, Arc::clone(stop))
+            .map_err(|e| format!("signal handler: {e}"))?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
-    let mut cfg = match config::parse_cli(std::env::args().skip(1))? {
+    let cfg = match config::parse_cli(std::env::args().skip(1))? {
         config::CliAction::Help => {
             print!("{}", config::USAGE);
             return Ok(());
@@ -111,114 +127,109 @@ fn run() -> Result<()> {
             println!("{}", config::VERSION);
             return Ok(());
         }
-        config::CliAction::Run(cfg) => cfg,
+        config::CliAction::Run(cfg) => *cfg,
     };
+    let stop = Arc::new(AtomicBool::new(false));
+    install_signal_handlers(&stop)?;
+
     let btc_network = match cfg.network {
         subcoin_p2p::session::Network::Mainnet => subcoin_node::Network::Mainnet,
         subcoin_p2p::session::Network::Regtest => subcoin_node::Network::Regtest,
     };
-    let mut public_peers = if cfg.dns_seeds {
-        Some(service::PublicPeers::new(cfg.peers.clone())?)
-    } else {
-        None
-    };
-    if cfg.dns_seeds && cfg.peers.is_empty() {
-        if let Some(pp) = public_peers.as_mut() {
-            pp.mark_reseed_attempt();
-        }
-        match discovery::resolve_mainnet_seeds(8) {
-            Ok(addrs) => {
-                if let Some(pp) = public_peers.as_mut() {
-                    pp.ingest_seeds(&addrs)?;
-                }
-                cfg.peers = addrs;
-            }
-            Err(e) if cfg.rpc.is_some() => {
-                eprintln!(
-                    "subcoind: startup DNS seed discovery deferred ({e}); serving committed state"
-                );
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
+    let dbcache_bytes = (cfg.dbcache_mib as usize).saturating_mul(1024 * 1024);
+
     let use_chain = |chain: &mut watch::Guarded| -> Result<()> {
-        chain.call(Instant::now(), |chain| {
+        let initial_height = chain.call(Instant::now(), |chain| {
+            chain.set_dbcache_bytes(dbcache_bytes);
             let (tip, generation) = chain.position()?;
             println!("opened height={} generation={generation}", tip.height);
-            Ok(())
+            Ok(tip.height)
         })?;
-        if !cfg.peers.is_empty() || cfg.dns_seeds {
-            service::sync(chain, &cfg, &mut public_peers)?
-        }
-        if cfg.ibd_cache {
-            chain.call_with_deadline(
-                Instant::now(),
-                watch::CHECKPOINT_DEADLINE,
-                Replay::flush_coins,
-            )?;
-        }
-        if cfg.prune {
-            while chain.call(Instant::now(), Replay::prune)?.is_some() {}
-        }
-        if let Some(bind) = cfg.rpc {
-            if !bind.ip().is_loopback() {
-                return Err("RPC must be loopback".into());
+        if stop.load(Ordering::Acquire) {
+            if cfg.ibd_cache {
+                chain.call_with_deadline(
+                    Instant::now(),
+                    watch::CHECKPOINT_DEADLINE,
+                    Replay::flush_coins,
+                )?;
             }
-            let listener = chain.call(Instant::now(), |_| {
-                TcpListener::bind(bind).map_err(|e| e.into())
-            })?;
-            return service::serve(chain, &cfg, listener, public_peers);
+            return Ok(());
         }
-        Ok(())
+        let public_peers = if cfg.dns_seeds {
+            Some(service::PublicPeers::load_or_new(
+                &cfg.datadir,
+                cfg.peers.clone(),
+            )?)
+        } else {
+            None
+        };
+        let listener = match cfg.rpc {
+            Some(bind) => {
+                if !bind.ip().is_loopback() {
+                    return Err("RPC must be loopback".into());
+                }
+                Some(chain.call(Instant::now(), |_| {
+                    TcpListener::bind(bind).map_err(|e| e.into())
+                })?)
+            }
+            None => None,
+        };
+        let has_sync = !cfg.peers.is_empty() || cfg.dns_seeds;
+        if listener.is_none() && !has_sync {
+            if cfg.ibd_cache {
+                chain.call_with_deadline(
+                    Instant::now(),
+                    watch::CHECKPOINT_DEADLINE,
+                    Replay::flush_coins,
+                )?;
+            }
+            if cfg.prune {
+                chain.call(Instant::now(), |c| {
+                    let (tip, _) = c.position()?;
+                    let coins_h = c.coins_height()?;
+                    let cutoff = tip.height.saturating_sub(cfg.prune_retain).min(coins_h);
+                    while c.current_floor()?.saturating_add(64) <= cutoff {
+                        match c.prune_step()? {
+                            subcoin_node::direct::PruneStep::Applied(_) => {}
+                            subcoin_node::direct::PruneStep::Idle
+                            | subcoin_node::direct::PruneStep::Deferred => break,
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(());
+        }
+        service::run_daemon(chain, &cfg, listener, public_peers, stop, initial_height)
     };
-    match cfg.network {
-        subcoin_p2p::session::Network::Mainnet => watch::run_with_boot(
-            watch::BOOT_DEADLINE,
-            |heartbeat| match cfg.history {
-                Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {
-                    history::open(&cfg.datadir, addr, now()?, cfg.network, Some(heartbeat))
+
+    watch::run_with_boot(
+        watch::BOOT_DEADLINE,
+        |heartbeat| {
+            let existing = cfg.datadir.join("state.sqlite").is_file();
+            if cfg.reindex && existing {
+                if let Some(addr) = cfg.history {
+                    history::reopen_audited(&cfg.datadir, addr, now()?, cfg.network)
+                } else {
+                    Replay::reopen_audited(&cfg.datadir, btc_network, now()?, |_, _| {
+                        Err("missing pruned history for --reindex; pass --history-peer".into())
+                    })
                 }
-                _ => {
-                    if cfg.ibd_cache {
-                        Replay::open_buffered_network_with_progress(
-                            &cfg.datadir,
-                            btc_network,
-                            now()?,
-                            || heartbeat.beat(),
-                        )
-                    } else {
-                        Replay::open_network_with_progress(
-                            &cfg.datadir,
-                            btc_network,
-                            now()?,
-                            || heartbeat.beat(),
-                        )
-                    }
-                }
-            },
-            use_chain,
-        ),
-        subcoin_p2p::session::Network::Regtest => watch::run(
-            || match cfg.history {
-                Some(addr) if cfg.datadir.try_exists().map_err(|e| e.to_string())? => {
-                    history::open(&cfg.datadir, addr, now()?, cfg.network, None)
-                }
-                _ => {
-                    if cfg.ibd_cache {
-                        Replay::open_buffered_network_with_progress(
-                            &cfg.datadir,
-                            btc_network,
-                            now()?,
-                            || {},
-                        )
-                    } else {
-                        Replay::open_network(&cfg.datadir, btc_network, now()?)
-                    }
-                }
-            },
-            use_chain,
-        ),
-    }
+            } else if cfg.ibd_cache {
+                Replay::open_buffered_network_with_progress(
+                    &cfg.datadir,
+                    btc_network,
+                    now()?,
+                    || heartbeat.beat(),
+                )
+            } else {
+                Replay::open_network_with_progress(&cfg.datadir, btc_network, now()?, || {
+                    heartbeat.beat()
+                })
+            }
+        },
+        use_chain,
+    )
 }
 
 fn main() -> std::process::ExitCode {

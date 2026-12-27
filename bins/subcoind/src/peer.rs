@@ -1,7 +1,7 @@
 //! Outbound connections (loopback-only on regtest; explicit addresses on mainnet).
 //! Chainstate admits each header before a body request.
 
-mod window;
+pub(crate) mod window;
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
@@ -151,6 +151,83 @@ impl Peer {
                 learn_addrs,
             },
         )
+    }
+
+    /// Race up to `max_parallel.clamp(1, 4)` candidates concurrently and return
+    /// on the first clean handshake. Losing threads are detached: their
+    /// `Peer` (and nonce slot) is dropped when their handshake deadline ends.
+    /// `prefer_addrv2` maps to `learn_addrs` (sendaddrv2 before verack).
+    #[allow(clippy::type_complexity)]
+    pub fn connect_first_parallel(
+        candidates: &[SocketAddr],
+        height: u32,
+        now: u64,
+        locator: Vec<BlockHash>,
+        network: Network,
+        prefer_addrv2: bool,
+        max_parallel: usize,
+    ) -> (Option<(SocketAddr, Peer)>, Vec<(SocketAddr, PeerError)>) {
+        let limit = max_parallel.clamp(1, 4);
+        if candidates.is_empty() {
+            return (None, Vec::new());
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<(SocketAddr, Result<Peer, PeerError>)>();
+        let mut launched = 0usize;
+        let mut in_flight = 0usize;
+        let mut failures = Vec::new();
+        let spawn_next =
+            |launched: &mut usize,
+             in_flight: &mut usize,
+             tx: &std::sync::mpsc::Sender<(SocketAddr, Result<Peer, PeerError>)>| {
+                if *launched >= candidates.len() || *in_flight >= limit {
+                    return;
+                }
+                let idx = *launched;
+                let addr = candidates[idx];
+                let locator = locator.clone();
+                let tx = tx.clone();
+                *launched += 1;
+                *in_flight += 1;
+                std::thread::spawn(move || {
+                    let result = HeaderLocator::new(locator)
+                        .map_err(|e| PeerError::Transport(format!("locator: {e:?}")))
+                        .and_then(|loc| {
+                            Self::connect_slot(
+                                addr,
+                                height,
+                                now,
+                                loc,
+                                network,
+                                ConnectOpts {
+                                    slot: idx,
+                                    ibd: true,
+                                    learn_addrs: prefer_addrv2,
+                                },
+                            )
+                        });
+                    let _ = tx.send((addr, result));
+                });
+            };
+        for _ in 0..limit {
+            spawn_next(&mut launched, &mut in_flight, &tx);
+        }
+        while in_flight > 0 {
+            let Ok((addr, result)) = rx.recv() else { break };
+            in_flight -= 1;
+            match result {
+                Ok(peer) => {
+                    while let Ok((a, Err(e))) = rx.try_recv() {
+                        failures.push((a, e));
+                    }
+                    return (Some((addr, peer)), failures);
+                }
+                Err(e) => {
+                    failures.push((addr, e));
+                    spawn_next(&mut launched, &mut in_flight, &tx);
+                }
+            }
+        }
+        (None, failures)
     }
 
     fn connect_slot(
@@ -991,14 +1068,15 @@ impl Peer {
     }
 
     fn handle_inbound_error_err(&mut self, err: InboundError, now: u64) -> PeerError {
-        match err {
-            InboundError::BadChecksum => {
-                let _ = self
-                    .scheduler
-                    .on_bad_checksum(self.id, self.session_id, now);
-                PeerError::Misbehavior(self.fail("bad frame checksum"))
-            }
-            other => PeerError::Transport(self.fail(format!("inbound frame error: {other:?}"))),
+        if matches!(err, InboundError::BadChecksum) {
+            let _ = self
+                .scheduler
+                .on_bad_checksum(self.id, self.session_id, now);
+        }
+        if err.is_peer_misbehavior() {
+            PeerError::Misbehavior(self.fail(format!("inbound frame error: {err:?}")))
+        } else {
+            PeerError::Transport(self.fail(format!("inbound frame error: {err:?}")))
         }
     }
 
@@ -1082,6 +1160,22 @@ fn continuation(batch: &[Target], previous: &HeaderLocator) -> Result<HeaderLoca
     let mut hashes = page.hashes().to_vec();
     hashes.push(genesis);
     HeaderLocator::new(hashes).map_err(|e| format!("continuation: {e:?}"))
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboundClass {
+    Misbehavior,
+    Transport,
+}
+
+#[cfg(test)]
+pub(crate) fn classify_inbound_error(err: InboundError) -> InboundClass {
+    if err.is_peer_misbehavior() {
+        InboundClass::Misbehavior
+    } else {
+        InboundClass::Transport
+    }
 }
 
 fn classify_disconnect(reason: DisconnectReason, msg: String) -> PeerError {
@@ -2118,5 +2212,86 @@ mod tests {
             .unwrap();
         assert_eq!(batch2.len(), 1);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn classify_inbound_error_covers_every_variant() {
+        for err in [
+            InboundError::BadMagic,
+            InboundError::BadCommand,
+            InboundError::Oversize,
+            InboundError::ShortBlock,
+            InboundError::BadChecksum,
+            InboundError::BlockHashMismatch,
+        ] {
+            assert_eq!(
+                classify_inbound_error(err),
+                InboundClass::Misbehavior,
+                "{err:?}"
+            );
+        }
+        for err in [
+            InboundError::AllocFailed,
+            InboundError::InvalidReservation,
+            InboundError::Closed,
+        ] {
+            assert_eq!(
+                classify_inbound_error(err),
+                InboundClass::Transport,
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_first_parallel_returns_fast_peer_before_slow() {
+        let _guard = PEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Unreachable: bind then drop listener -> ECONNREFUSED.
+        let mut dead = Vec::new();
+        for _ in 0..2 {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            dead.push(l.local_addr().unwrap());
+            drop(l);
+        }
+        // Slow: accepts, sleeps 2s, then handshakes.
+        let slow_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_l.local_addr().unwrap();
+        let slow_srv = thread::spawn(move || {
+            let (mut s, _) = slow_l.accept().unwrap();
+            thread::sleep(Duration::from_secs(2));
+            server_handshake(&mut s, NODE_NETWORK | NODE_WITNESS, &ScriptVerifier::new());
+            let _ = s.read(&mut [0u8; 1]);
+        });
+        // Fast loopback mock.
+        let fast_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_addr = fast_l.local_addr().unwrap();
+        let fast_srv = thread::spawn(move || {
+            let (mut s, _) = fast_l.accept().unwrap();
+            server_handshake(&mut s, NODE_NETWORK | NODE_WITNESS, &ScriptVerifier::new());
+            let _ = s.read(&mut [0u8; 1]);
+        });
+        let mut candidates = dead.clone();
+        candidates.push(slow_addr);
+        candidates.push(fast_addr);
+        let start = Instant::now();
+        let (winner, failures) = Peer::connect_first_parallel(
+            &candidates,
+            0,
+            1_700_000_000,
+            vec![[0; 32]],
+            Network::Regtest,
+            false,
+            4,
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "waited for slow peer"
+        );
+        let (addr, _peer) = winner.expect("fast peer wins");
+        assert_eq!(addr, fast_addr);
+        assert!(failures.iter().any(|(a, _)| dead.contains(a)));
+        drop(_peer);
+        fast_srv.join().unwrap();
+        slow_srv.join().unwrap(); // slow client may still finish handshake; join returns after its read
     }
 }

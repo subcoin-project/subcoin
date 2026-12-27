@@ -3,8 +3,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{self, Read, Write},
     net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    str::FromStr,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use subcoin_p2p::{
     addr::AddrEntry,
@@ -26,6 +32,9 @@ pub(crate) const BAN_DURATION_SECS: u64 = 86_400;
 pub(crate) const DNS_RESEED_COOLDOWN_SECS: u64 = 300;
 pub(crate) const MAX_ADDR_AGE_SECS: u64 = 30 * 86_400;
 pub(crate) const MAX_FUTURE_DRIFT_SECS: u64 = 600;
+pub const MIN_ELIGIBLE_NETGROUPS: usize = 4;
+const MAX_PERSISTED_RECORDS: usize = 2_048;
+const MAX_PERSISTED_FILE_BYTES: u64 = 512 * 1_024;
 
 const SEED_SERVICES: u64 = NODE_WITNESS | NODE_NETWORK;
 
@@ -601,19 +610,239 @@ impl PeerPool {
         self.eligible(now_mono, require_full_history).len()
     }
 
+    fn unique_eligible_netgroups_for(&self, now_mono: u64, require_full_history: bool) -> usize {
+        self.eligible(now_mono, require_full_history)
+            .iter()
+            .map(|(addr, _)| discovery::netgroup(addr.ip()))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    pub fn unique_eligible_netgroups(&self, now_mono: u64, _now_wall: u64) -> usize {
+        self.unique_eligible_netgroups_for(now_mono, false)
+    }
+
+    pub fn is_diversity_degraded(&self, now_mono: u64, now_wall: u64) -> bool {
+        self.unique_eligible_netgroups(now_mono, now_wall) < MIN_ELIGIBLE_NETGROUPS
+    }
+
     pub(crate) fn needs_reseed(
         &self,
         now_mono: u64,
         now_wall: u64,
         require_full_history: bool,
     ) -> bool {
-        if self.eligible_count(now_mono, now_wall, require_full_history) >= TARGET_ACTIVE {
+        if self.eligible_count(now_mono, now_wall, require_full_history) >= TARGET_ACTIVE
+            && self.unique_eligible_netgroups_for(now_mono, require_full_history)
+                >= MIN_ELIGIBLE_NETGROUPS
+        {
             return false;
         }
         match self.last_reseed_mono {
             None => true,
             Some(last) => now_mono.saturating_sub(last) >= DNS_RESEED_COOLDOWN_SECS,
         }
+    }
+
+    pub fn save_to_path(&self, path: &Path, now_mono: u64, now_wall: u64) -> io::Result<()> {
+        let mut out = String::from("SUBCOIN-PEERS-V1\n");
+        let mut count = 0usize;
+        let push = |line: String, out: &mut String, count: &mut usize| {
+            if *count < MAX_PERSISTED_RECORDS {
+                out.push_str(&line);
+                out.push('\n');
+                *count += 1;
+            }
+        };
+        // Bans first so load can skip banned addresses in a single pass.
+        for (ip, &until) in &self.banned {
+            if until <= now_mono {
+                continue;
+            }
+            let wall = now_wall.saturating_add(until.saturating_sub(now_mono));
+            push(format!("BAN {ip} {wall}"), &mut out, &mut count);
+        }
+        for (addr, rec) in &self.known {
+            let source = match rec.source {
+                AddrSource::Seed => "Seed".to_string(),
+                AddrSource::Peer(discovery::NetGroup::V4([a, b])) => format!("PeerV4 {a} {b}"),
+                AddrSource::Peer(discovery::NetGroup::V6([a, b, c, d])) => {
+                    format!(
+                        "PeerV6 {} {}",
+                        u16::from_be_bytes([a, b]),
+                        u16::from_be_bytes([c, d])
+                    )
+                }
+            };
+            push(
+                format!(
+                    "ADDR {addr} {} {} {}",
+                    rec.services, source, rec.last_seen_wall
+                ),
+                &mut out,
+                &mut count,
+            );
+        }
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut file = opts.open(&tmp)?;
+            file.write_all(out.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn load_from_path(
+        &mut self,
+        path: &Path,
+        now_mono: u64,
+        now_wall: u64,
+    ) -> io::Result<usize> {
+        let mut file = std::fs::File::open(path)?;
+        let mut data = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(MAX_PERSISTED_FILE_BYTES + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_PERSISTED_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "peer file exceeds 512 KiB",
+            ));
+        }
+        let text = String::from_utf8_lossy(&data);
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("SUBCOIN-PEERS-V1") => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing SUBCOIN-PEERS-V1 header",
+                ));
+            }
+        }
+        let records: Vec<&str> = lines.collect();
+        if records.len() > MAX_PERSISTED_RECORDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many peer records",
+            ));
+        }
+        self.purge_bans(now_mono);
+        let mut loaded = 0usize;
+        for line in records {
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("BAN") => {
+                    let (Some(ip_s), Some(wall_s)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let (Ok(ip), Ok(wall)) = (IpAddr::from_str(ip_s), wall_s.parse::<u64>()) else {
+                        continue;
+                    };
+                    if wall <= now_wall {
+                        continue;
+                    }
+                    if self.banned.len() >= MAX_BANNED && !self.banned.contains_key(&ip) {
+                        let Some(victim) = self
+                            .banned
+                            .iter()
+                            .min_by(|(a_ip, a_until), (b_ip, b_until)| {
+                                a_until.cmp(b_until).then_with(|| a_ip.cmp(b_ip))
+                            })
+                            .map(|(ip, _)| *ip)
+                        else {
+                            continue;
+                        };
+                        self.banned.remove(&victim);
+                    }
+                    self.banned
+                        .insert(ip, now_mono.saturating_add(wall.saturating_sub(now_wall)));
+                    loaded += 1;
+                }
+                Some("ADDR") => {
+                    let (Some(addr_s), Some(services_s), Some(source_s)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    let (Ok(addr), Ok(services)) =
+                        (SocketAddr::from_str(addr_s), services_s.parse::<u64>())
+                    else {
+                        continue;
+                    };
+                    let source = match source_s {
+                        "Seed" => AddrSource::Seed,
+                        "PeerV4" => {
+                            let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+                                continue;
+                            };
+                            let (Ok(a), Ok(b)) = (a.parse::<u8>(), b.parse::<u8>()) else {
+                                continue;
+                            };
+                            AddrSource::Peer(discovery::NetGroup::V4([a, b]))
+                        }
+                        "PeerV6" => {
+                            let (Some(s0), Some(s1)) = (parts.next(), parts.next()) else {
+                                continue;
+                            };
+                            let (Ok(s0), Ok(s1)) = (s0.parse::<u16>(), s1.parse::<u16>()) else {
+                                continue;
+                            };
+                            let o = s0.to_be_bytes();
+                            let o2 = s1.to_be_bytes();
+                            AddrSource::Peer(discovery::NetGroup::V6([o[0], o[1], o2[0], o2[1]]))
+                        }
+                        _ => continue,
+                    };
+                    let Some(seen) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                        continue;
+                    };
+                    if addr.port() == 0
+                        || !discovery::is_routable(addr.ip())
+                        || !wall_window_ok(seen, now_wall)
+                        || self.is_banned(addr.ip(), now_mono)
+                    {
+                        continue;
+                    }
+                    if let Some(rec) = self.known.get_mut(&addr) {
+                        rec.last_seen_wall = rec.last_seen_wall.max(seen);
+                        rec.services |= services;
+                        if matches!(source, AddrSource::Seed) {
+                            rec.source = AddrSource::Seed;
+                        }
+                        loaded += 1;
+                        continue;
+                    }
+                    if self.dest_netgroup_count(discovery::netgroup(addr.ip())) >= MAX_PER_NETGROUP
+                        || self.known.len() >= MAX_KNOWN_ADDRS
+                    {
+                        continue;
+                    }
+                    if let AddrSource::Peer(group) = source
+                        && self.source_netgroup_count(group) >= MAX_PER_SOURCE_NETGROUP
+                    {
+                        continue;
+                    }
+                    self.known
+                        .insert(addr, PeerRecord::new(services, source, seen));
+                    loaded += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(loaded)
     }
 
     #[cfg(test)]
@@ -1030,6 +1259,118 @@ mod tests {
         assert_eq!(chosen.first(), Some(&addr("9.9.9.9:8333")));
         let healthy_first = pool.select_rotation_candidates(false, MONO, WALL, false, 8);
         assert_ne!(healthy_first.first(), Some(&addr("9.9.9.9:8333")));
+    }
+
+    #[test]
+    fn diversity_degraded_single_netgroup_and_cleared_by_four() {
+        let single: Vec<SocketAddr> = (1..=10u8)
+            .map(|i| addr(&format!("8.8.{i}.1:8333")))
+            .collect();
+        let pool = PeerPool::new(single, MONO, WALL);
+        assert_eq!(pool.eligible_count(MONO, WALL, false), 10);
+        assert_eq!(pool.unique_eligible_netgroups(MONO, WALL), 1);
+        assert!(pool.is_diversity_degraded(MONO, WALL));
+        assert!(pool.needs_reseed(MONO + DNS_RESEED_COOLDOWN_SECS, WALL, false));
+        let diverse = PeerPool::new(
+            vec![
+                addr("8.8.8.8:8333"),
+                addr("9.9.9.9:8333"),
+                addr("1.1.1.1:8333"),
+                addr("2.2.2.2:8333"),
+            ],
+            MONO,
+            WALL,
+        );
+        assert_eq!(diverse.unique_eligible_netgroups(MONO, WALL), 4);
+        assert!(!diverse.is_diversity_degraded(MONO, WALL));
+    }
+
+    #[test]
+    fn save_load_preserves_peers_and_bans_with_shifted_epoch() {
+        let mut pool = pool_with(&["8.8.8.8:8333", "9.9.9.9:8333"]);
+        pool.record_misbehavior(addr("7.7.7.7:8333"), MONO);
+        let dir =
+            std::env::temp_dir().join(format!("subcoin-peers-{}-save-load", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers.txt");
+        pool.save_to_path(&path, MONO, WALL).unwrap();
+        // Shifted monotonic epoch: same wall, mono advanced by 100.
+        let mut fresh = PeerPool::new(vec![], MONO + 100, WALL);
+        assert_eq!(fresh.load_from_path(&path, MONO + 100, WALL).unwrap(), 3);
+        assert_eq!(fresh.known_count(), 2);
+        assert!(fresh.is_banned(addr("7.7.7.7:8333").ip(), MONO + 100));
+        assert!(!fresh.is_banned(addr("7.7.7.7:8333").ip(), MONO + 100 + BAN_DURATION_SECS));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_drops_expired_bans_and_rejects_oversized() {
+        let mut pool = pool_with(&["8.8.8.8:8333"]);
+        pool.record_misbehavior(addr("9.9.9.9:8333"), MONO);
+        let dir =
+            std::env::temp_dir().join(format!("subcoin-peers-{}-expired", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers.txt");
+        pool.save_to_path(&path, MONO, WALL).unwrap();
+        let mut fresh = PeerPool::new(vec![], MONO + BAN_DURATION_SECS, WALL + BAN_DURATION_SECS);
+        fresh
+            .load_from_path(&path, MONO + BAN_DURATION_SECS, WALL + BAN_DURATION_SECS)
+            .unwrap();
+        assert_eq!(fresh.banned_count(MONO + BAN_DURATION_SECS), 0);
+        std::fs::write(&path, vec![b'x'; 512 * 1024 + 1]).unwrap();
+        let mut fresh2 = PeerPool::new(vec![], MONO, WALL);
+        assert!(fresh2.load_from_path(&path, MONO, WALL).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_load_roundtrips_learned_ipv4_ipv6_and_bans() {
+        let mut pool = pool_with(&["8.8.8.8:8333"]);
+        pool.ingest_learned(
+            "5.6.7.8".parse().unwrap(),
+            &[entry(
+                "1.2.3.4:8333",
+                WALL as u32,
+                NODE_NETWORK | NODE_WITNESS,
+            )],
+            MONO,
+            WALL,
+        );
+        pool.ingest_learned(
+            "2606:4700::2".parse().unwrap(),
+            &[entry(
+                "[2606:4700::1]:8333",
+                WALL as u32,
+                NODE_NETWORK | NODE_WITNESS,
+            )],
+            MONO,
+            WALL,
+        );
+        pool.record_misbehavior(addr("7.7.7.7:8333"), MONO);
+        let dir = std::env::temp_dir().join(format!(
+            "subcoin-peers-{}-learned-roundtrip",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peers.json");
+        pool.save_to_path(&path, MONO, WALL).unwrap();
+        let mut fresh = PeerPool::new(vec![], MONO + 50, WALL);
+        let loaded = fresh.load_from_path(&path, MONO + 50, WALL).unwrap();
+        assert_eq!(loaded, 4); // 1 ban + 1 seed + 1 PeerV4 + 1 PeerV6
+        assert_eq!(fresh.known_count(), 3);
+        assert!(fresh.is_banned(addr("7.7.7.7:8333").ip(), MONO + 50));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

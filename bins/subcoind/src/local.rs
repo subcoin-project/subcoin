@@ -4,7 +4,9 @@ use std::{
     net::{Shutdown, TcpStream},
     time::{Duration, Instant},
 };
-use subcoin_rpc::codec::{self, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, PrePinError, Reply, RpcRead};
+#[cfg(test)]
+use subcoin_rpc::codec::RpcRead;
+use subcoin_rpc::codec::{self, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, PrePinError, Reply};
 
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -20,6 +22,7 @@ pub enum FrameError<E> {
     Io(io::Error),
 }
 
+#[cfg(test)]
 pub fn serve_connection<E, F: FnOnce(RpcRead) -> Result<Vec<u8>, E>>(
     stream: TcpStream,
     handle: F,
@@ -27,12 +30,39 @@ pub fn serve_connection<E, F: FnOnce(RpcRead) -> Result<Vec<u8>, E>>(
     serve_with_timeouts(stream, READ_TIMEOUT, WRITE_TIMEOUT, handle)
 }
 
+pub fn serve_request<E, Q, D, F>(
+    stream: TcpStream,
+    decode: D,
+    handle: F,
+) -> Result<(), FrameError<E>>
+where
+    D: FnOnce(&[u8]) -> Result<Q, codec::Malformed>,
+    F: FnOnce(Q) -> Result<Vec<u8>, E>,
+{
+    serve_generic(stream, READ_TIMEOUT, WRITE_TIMEOUT, decode, handle)
+}
+
+#[cfg(test)]
 fn serve_with_timeouts<E, F: FnOnce(RpcRead) -> Result<Vec<u8>, E>>(
-    mut s: TcpStream,
+    stream: TcpStream,
     read_timeout: Duration,
     write_timeout: Duration,
     handle: F,
 ) -> Result<(), FrameError<E>> {
+    serve_generic(stream, read_timeout, write_timeout, codec::decode, handle)
+}
+
+fn serve_generic<E, Q, D, F>(
+    mut s: TcpStream,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    decode: D,
+    handle: F,
+) -> Result<(), FrameError<E>>
+where
+    D: FnOnce(&[u8]) -> Result<Q, codec::Malformed>,
+    F: FnOnce(Q) -> Result<Vec<u8>, E>,
+{
     let res = (|| {
         if !s.peer_addr().map_err(FrameError::Io)?.ip().is_loopback()
             || !s.local_addr().map_err(FrameError::Io)?.ip().is_loopback()
@@ -40,7 +70,7 @@ fn serve_with_timeouts<E, F: FnOnce(RpcRead) -> Result<Vec<u8>, E>>(
             return Err(FrameError::NonLoopback);
         }
         s.set_nonblocking(false).map_err(FrameError::Io)?;
-        let req = match read_request(&mut s, read_timeout) {
+        let req = match read_frame(&mut s, read_timeout, decode) {
             Ok(r) => r,
             Err(e @ (FrameError::Malformed | FrameError::Oversized)) => {
                 if let Ok(b) = codec::encode(&Reply::PrePin(PrePinError::Malformed)) {
@@ -70,7 +100,10 @@ fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
-fn read_request<E>(s: &mut TcpStream, timeout: Duration) -> Result<RpcRead, FrameError<E>> {
+fn read_frame<E, Q, D>(s: &mut TcpStream, timeout: Duration, decode: D) -> Result<Q, FrameError<E>>
+where
+    D: FnOnce(&[u8]) -> Result<Q, codec::Malformed>,
+{
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(FrameError::ReadTimeout)?;
@@ -89,7 +122,7 @@ fn read_request<E>(s: &mut TcpStream, timeout: Duration) -> Result<RpcRead, Fram
             return Err(FrameError::ReadTimeout);
         }
         match result {
-            Ok(0) => return codec::decode(&buf[..len]).map_err(|_| FrameError::Malformed),
+            Ok(0) => return decode(&buf[..len]).map_err(|_| FrameError::Malformed),
             Ok(n) => {
                 let prev = len;
                 len = len.checked_add(n).ok_or(FrameError::Oversized)?;
@@ -104,6 +137,11 @@ fn read_request<E>(s: &mut TcpStream, timeout: Duration) -> Result<RpcRead, Fram
                 }
                 if lf.is_some_and(|p| p < len.saturating_sub(1)) {
                     return Err(FrameError::Malformed);
+                }
+                if let Some(p) = lf
+                    && p == len.saturating_sub(1)
+                {
+                    return decode(&buf[..=p]).map_err(|_| FrameError::Malformed);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -184,13 +222,32 @@ mod tests {
             matches!(run(&[b'a'; MAX_REQUEST_BYTES + 1], false, READ_TIMEOUT, |_| Err(())), (Err(FrameError::Oversized), o) if o == b"{\"status\":\"malformed\"}\n")
         );
         assert!(
-            matches!(run(req, false, Duration::from_millis(30), |_| Err(())), (Err(FrameError::ReadTimeout), o) if o.is_empty())
+            matches!(run(b"{\"id\":\"1\"", false, Duration::from_millis(30), |_| Err(())), (Err(FrameError::ReadTimeout), o) if o.is_empty())
         );
         assert!(
             matches!(run(req, true, READ_TIMEOUT, |_| Ok(vec![b'x'; MAX_REPLY_BYTES + 1])), (Err(FrameError::InvalidReply), o) if o.is_empty())
         );
         assert!(
             matches!(run(req, true, READ_TIMEOUT, |_| Err(())), (Err(FrameError::Service(())), o) if o.is_empty())
+        );
+    }
+
+    #[test]
+    fn newline_terminated_frame_replies_without_half_close() {
+        let req = b"{\"id\":\"1\",\"method\":\"get_tip\"}\n";
+        let ok = codec::encode(&Reply::PrePin(PrePinError::Busy { id: 1 })).expect("enc");
+        // eof=false: write half stays open. A 500ms read timeout proves
+        // the reply arrives on the \n, not on EOF.
+        assert!(
+            matches!(run(req, false, Duration::from_millis(500), |q| { assert_eq!(q, RpcRead { id: 1, method: Method::Tip }); Ok(ok.clone()) }), (Ok(()), o) if o == ok)
+        );
+    }
+
+    #[test]
+    fn two_lines_in_one_write_is_malformed_without_hang() {
+        let two = b"{\"id\":\"1\",\"method\":\"get_tip\"}\n{\"id\":\"2\",\"method\":\"get_tip\"}\n";
+        assert!(
+            matches!(run(two, false, Duration::from_millis(500), |_| Err(())), (Err(FrameError::Malformed), o) if o == b"{\"status\":\"malformed\"}\n")
         );
     }
 }

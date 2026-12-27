@@ -19,6 +19,7 @@ serde_derive@1.0.230 proc-macro serde_derive
 serde_json@1.0.157 custom-build build-script-build
 sha2-asm@0.6.4 build cc@1.16.0
 sha2-asm@0.6.4 custom-build build-script-build
+signal-hook@0.3.18 custom-build build-script-build
 wasm-bindgen-macro@0.2.131 proc-macro wasm_bindgen_macro
 wasm-bindgen-shared@0.2.131 custom-build build-script-build
 wasm-bindgen@0.2.131 build rustversion@1.0.23

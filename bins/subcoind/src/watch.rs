@@ -1,4 +1,4 @@
-//! Supervise local owner work, including teardown, independently of the socket workers.
+//! Supervise local owner work with non-fatal slow-operation diagnostics.
 use std::{
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread,
@@ -7,54 +7,80 @@ use std::{
 use subcoin_node::{Result, direct::Replay};
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(5);
-
-// Cold validation may replay the entire retained history. Progress beats
-// extend this hang budget during recovery; a genuine hang still exits 75.
 pub(super) const BOOT_DEADLINE: Duration = Duration::from_secs(120);
-
-/// Generous hang budget for a buffered `checkpoint_coins()` flush.
 pub(super) const CHECKPOINT_DEADLINE: Duration = Duration::from_secs(120);
 
-fn monitor(rx: Receiver<Option<Instant>>, first: Instant) {
-    let mut until = Some(first);
+const WARN_REPEAT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct WatchItem {
+    op: &'static str,
+    started: Instant,
+    threshold: Duration,
+    next_warn: Instant,
+}
+
+impl WatchItem {
+    fn new(op: &'static str, started: Instant, threshold: Duration) -> Self {
+        Self {
+            op,
+            started,
+            threshold,
+            next_warn: started + threshold,
+        }
+    }
+}
+
+fn monitor(rx: Receiver<Option<WatchItem>>, first: WatchItem) {
+    let mut current = Some(first);
     loop {
-        until = match until {
+        match current {
             None => match rx.recv() {
-                Ok(next) => next,
+                Ok(next) => current = next,
                 Err(_) => return,
             },
-            Some(end) => match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                Ok(next) => next,
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                    std::process::exit(75)
+            Some(mut item) => {
+                let wait = item.next_warn.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(next) => current = next,
+                    Err(RecvTimeoutError::Timeout) => {
+                        eprintln!(
+                            "WARN slow_op op={} elapsed_ms={} threshold_ms={}",
+                            item.op,
+                            item.started.elapsed().as_millis(),
+                            item.threshold.as_millis()
+                        );
+                        item.next_warn = Instant::now() + WARN_REPEAT;
+                        current = Some(item);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-            },
-        };
+            }
+        }
     }
 }
 
 pub(super) struct Guarded {
     chain: Option<Replay>,
-    alarm: SyncSender<Option<Instant>>,
-    until: Option<Instant>,
+    alarm: SyncSender<Option<WatchItem>>,
 }
 
-/// Resets the boot hang timer on recovery progress. Each `beat` extends both
-/// the monitor deadline and the recorded boot deadline; a genuine hang still exits `75`.
+/// Resets the boot slow-operation timer on recovery progress.
 pub(super) struct Heartbeat {
-    alarm: SyncSender<Option<Instant>>,
-    deadline: Duration,
-    latest: std::cell::Cell<Instant>,
+    alarm: SyncSender<Option<WatchItem>>,
+    threshold: Duration,
 }
 
 impl Heartbeat {
     pub(super) fn beat(&self) {
-        let next = Instant::now() + self.deadline;
-        self.latest.set(next);
-        let _ = self.alarm.send(Some(next));
+        let now = Instant::now();
+        let _ = self
+            .alarm
+            .try_send(Some(WatchItem::new("open", now, self.threshold)));
     }
 }
 
+#[cfg(test)]
 pub(super) fn run(
     open: impl FnOnce() -> Result<Replay>,
     use_chain: impl FnOnce(&mut Guarded) -> Result<()>,
@@ -63,63 +89,41 @@ pub(super) fn run(
 }
 
 pub(super) fn run_with_boot(
-    boot_deadline: Duration,
+    boot_threshold: Duration,
     open: impl FnOnce(&Heartbeat) -> Result<Replay>,
     use_chain: impl FnOnce(&mut Guarded) -> Result<()>,
 ) -> Result<()> {
     thread::scope(|scope| {
-        let (alarm, rx) = mpsc::sync_channel(2);
-        let boot = Instant::now() + boot_deadline;
+        let (alarm, rx) = mpsc::sync_channel(4);
+        let first = WatchItem::new("open", Instant::now(), boot_threshold);
         thread::Builder::new()
             .name("subcoind-watch".into())
-            .spawn_scoped(scope, move || monitor(rx, boot))
+            .spawn_scoped(scope, move || monitor(rx, first))
             .map_err(|e| format!("watchdog: {e}"))?;
         let heartbeat = Heartbeat {
             alarm: alarm.clone(),
-            deadline: boot_deadline,
-            latest: std::cell::Cell::new(boot),
+            threshold: boot_threshold,
         };
-        let mut owner = Guarded {
-            chain: None,
-            alarm,
-            until: Some(boot),
-        };
+        let mut owner = Guarded { chain: None, alarm };
         owner.chain = Some(open(&heartbeat)?);
-        owner.until = Some(heartbeat.latest.get());
-        owner.update(None);
+        owner.disarm();
         use_chain(&mut owner)
     })
 }
 
 impl Guarded {
-    fn update(&mut self, next: Option<Instant>) {
-        if self.until.is_some_and(|end| Instant::now() >= end)
-            || next.is_some_and(|end| Instant::now() >= end)
-            || self.alarm.send(next).is_err()
-        {
-            std::process::exit(75);
-        }
-        self.until = next;
+    fn arm(&self, op: &'static str, started: Instant, threshold: Duration) {
+        let _ = self
+            .alarm
+            .try_send(Some(WatchItem::new(op, started, threshold)));
+    }
+
+    fn disarm(&self) {
+        let _ = self.alarm.try_send(None);
     }
 
     pub(super) fn shutdown(&mut self) {
-        if self.until.is_none() {
-            self.update(Some(Instant::now() + DEADLINE));
-        }
-    }
-
-    pub(super) fn supervise<T>(
-        &mut self,
-        deadline: Duration,
-        work: impl FnOnce() -> T,
-    ) -> Result<T> {
-        if self.until.is_some() {
-            return Err("native owner stopping".into());
-        }
-        self.update(Some(Instant::now() + deadline));
-        let value = work();
-        self.update(None);
-        Ok(value)
+        self.arm("shutdown", Instant::now(), DEADLINE);
     }
 
     pub(super) fn call<T>(
@@ -133,16 +137,13 @@ impl Guarded {
     pub(super) fn call_with_deadline<T>(
         &mut self,
         start: Instant,
-        deadline: Duration,
+        threshold: Duration,
         job: impl FnOnce(&mut Replay) -> Result<T>,
     ) -> Result<T> {
-        if self.until.is_some() {
-            return Err("native owner stopping".into());
-        }
-        self.update(Some(start + deadline));
-        let result = job(self.chain.as_mut().ok_or("closed owner")?)?;
-        self.update(None);
-        Ok(result)
+        self.arm("owner_call", start, threshold);
+        let result = job(self.chain.as_mut().ok_or("closed owner")?);
+        self.disarm();
+        result
     }
 }
 
@@ -150,77 +151,40 @@ impl Drop for Guarded {
     fn drop(&mut self) {
         self.shutdown();
         drop(self.chain.take());
-        self.update(None);
+        self.disarm();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        process::{Command, Stdio},
-        thread,
-        time::{Duration, Instant},
-    };
-
-    const CHILD_ENV: &str = "SUBCOIN_WATCH_TEST_CHILD";
 
     #[test]
-    fn watchdog_child() {
-        let Ok(action) = std::env::var(CHILD_ENV) else {
-            return;
-        };
-        thread::scope(|scope| {
-            let (alarm, rx) = mpsc::sync_channel(2);
-            scope.spawn(move || monitor(rx, Instant::now() + BOOT_DEADLINE));
-            alarm.send(None).unwrap();
-            let mut guard = Guarded {
-                chain: None,
-                alarm,
-                until: None,
-            };
-            guard.shutdown();
-            if action == "miss" {
-                // Model a stuck join while keeping the sender alive.
-                thread::sleep(DEADLINE + Duration::from_secs(2));
-                std::process::exit(70);
-            }
-            drop(guard);
-        });
-    }
-
-    fn run_child(action: &str, expected: i32) {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("watch::tests::watchdog_child")
-            .env(CHILD_ENV, action)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let bound = Instant::now() + DEADLINE + Duration::from_secs(5);
-        let status = loop {
-            match child.try_wait().unwrap() {
-                Some(status) => break status,
-                None if Instant::now() >= bound => {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    panic!("watchdog child timed out: {action}")
-                }
-                None => thread::sleep(Duration::from_millis(10)),
-            }
-        };
-        assert_eq!(status.code(), Some(expected), "watchdog child: {action}");
-    }
-
-    #[test]
-    fn watchdog_missed_deadline_exits_75() {
-        run_child("miss", 75);
-    }
-
-    #[test]
-    fn watchdog_disarm_returns() {
-        run_child("disarm", 0);
+    fn slow_op_is_non_fatal_and_completes() {
+        let path = std::env::temp_dir().join(format!(
+            "subcoind-watch-nonfatal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ran = run_with_boot(
+            Duration::from_millis(20),
+            |hb| {
+                thread::sleep(Duration::from_millis(35));
+                hb.beat();
+                Replay::regtest(&path, 1_780_000_000)
+            },
+            |guard| {
+                guard.call_with_deadline(Instant::now(), Duration::from_millis(15), |c| {
+                    thread::sleep(Duration::from_millis(30));
+                    let _ = c.position()?;
+                    Ok(())
+                })
+            },
+        );
+        assert!(ran.is_ok(), "slow op must not abort: {ran:?}");
+        let _ = std::fs::remove_dir_all(path);
     }
 }

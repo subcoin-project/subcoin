@@ -1,11 +1,9 @@
 //! Mainnet DNS seed discovery (Bitcoin Core v31.0 seeds, cited below).
 
 use std::{
+    collections::HashSet,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::{LazyLock, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -159,29 +157,47 @@ pub(crate) fn select_peers_from_seeds(
 /// Resolve the mainnet seeds, tolerating individual DNS failures; error only
 /// if no routable peer is resolved. Total DNS wall time is bounded by
 /// `DNS_TIMEOUT`: a stalled resolver cannot hang discovery indefinitely.
-static IN_FLIGHT_RESOLVERS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) const MAX_IN_FLIGHT_RESOLVERS: usize = 16;
+static IN_FLIGHT_SEEDS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
-struct InFlightGuard;
+fn try_mark_seed_in_flight(seed: &str) -> bool {
+    let Ok(mut set) = IN_FLIGHT_SEEDS.lock() else {
+        return false;
+    };
+    if set.contains(seed) || set.len() >= MAX_IN_FLIGHT_RESOLVERS {
+        return false;
+    }
+    set.insert(seed.to_string());
+    true
+}
 
-impl Drop for InFlightGuard {
+fn unmark_seed_in_flight(seed: &str) {
+    if let Ok(mut set) = IN_FLIGHT_SEEDS.lock() {
+        set.remove(seed);
+    }
+}
+
+struct SeedInFlightGuard(String);
+
+impl Drop for SeedInFlightGuard {
     fn drop(&mut self) {
-        IN_FLIGHT_RESOLVERS.fetch_sub(1, Ordering::Release);
+        unmark_seed_in_flight(&self.0);
     }
 }
 
 pub(crate) fn resolve_mainnet_seeds(max_peers: usize) -> Result<Vec<SocketAddr>, String> {
-    if IN_FLIGHT_RESOLVERS
-        .compare_exchange(0, MAINNET_SEEDS.len(), Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("DNS seed resolution already in progress".into());
-    }
     let (tx, rx) = mpsc::channel::<(usize, Vec<SocketAddr>)>();
+    let mut expected = 0usize;
     for (seed_idx, seed) in MAINNET_SEEDS.iter().enumerate() {
+        if !try_mark_seed_in_flight(seed) {
+            continue;
+        }
+        expected += 1;
         let tx = tx.clone();
         let seed = *seed;
         thread::spawn(move || {
-            let _guard = InFlightGuard;
+            let _guard = SeedInFlightGuard(seed.to_string());
             let addrs = (seed, MAINNET_PORT)
                 .to_socket_addrs()
                 .map(|iter| iter.collect())
@@ -189,11 +205,14 @@ pub(crate) fn resolve_mainnet_seeds(max_peers: usize) -> Result<Vec<SocketAddr>,
             let _ = tx.send((seed_idx, addrs));
         });
     }
+    if expected == 0 {
+        return Err("DNS seed resolution already in progress".into());
+    }
     drop(tx);
     let mut per_seed: Vec<Vec<SocketAddr>> = vec![Vec::new(); MAINNET_SEEDS.len()];
     let mut received = 0usize;
     let deadline = Instant::now() + DNS_TIMEOUT;
-    while received < MAINNET_SEEDS.len() {
+    while received < expected {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -356,6 +375,36 @@ mod tests {
         assert!(peers.contains(&addr("[2606:4700:4700::1111]:8333")));
         assert!(peers.contains(&addr("[2001:4860:4860::8888]:8333")));
         assert!(peers.contains(&addr("8.8.4.4:8333")));
+    }
+
+    #[test]
+    fn per_seed_in_flight_blocks_only_stuck_seed_and_global_cap() {
+        assert!(try_mark_seed_in_flight(MAINNET_SEEDS[0]));
+        assert!(
+            !try_mark_seed_in_flight(MAINNET_SEEDS[0]),
+            "stuck seed blocks itself"
+        );
+        assert!(
+            try_mark_seed_in_flight(MAINNET_SEEDS[1]),
+            "other seed still runs"
+        );
+        unmark_seed_in_flight(MAINNET_SEEDS[0]);
+        assert!(
+            try_mark_seed_in_flight(MAINNET_SEEDS[0]),
+            "released seed runs again"
+        );
+        unmark_seed_in_flight(MAINNET_SEEDS[0]);
+        unmark_seed_in_flight(MAINNET_SEEDS[1]);
+        for i in 0..MAX_IN_FLIGHT_RESOLVERS {
+            assert!(try_mark_seed_in_flight(&format!("cap-{i}")));
+        }
+        assert!(!try_mark_seed_in_flight("cap-overflow"));
+        unmark_seed_in_flight("cap-0");
+        assert!(try_mark_seed_in_flight("cap-overflow"));
+        for i in 0..=MAX_IN_FLIGHT_RESOLVERS {
+            unmark_seed_in_flight(&format!("cap-{i}"));
+        }
+        unmark_seed_in_flight("cap-overflow");
     }
 
     #[test]

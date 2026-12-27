@@ -41,6 +41,7 @@ const MEMBERS: [Member; 17] = [
         dir: "bins/subcoind",
         no_std: false,
         deps: &[
+            Dep::CratesIo("signal-hook", "0.3.18"),
             Dep::Local("subcoin-crypto", "crates/crypto", false),
             Dep::Local("subcoin-node", "crates/node", false),
             Dep::Local("subcoin-p2p", "crates/p2p", false),
@@ -398,6 +399,7 @@ fn check_manifest_deps(p: &Value, m: &Member, root: &Path) -> Result<(), Box<dyn
     for d in deps {
         let name = s(d, "name")?;
         let secp = m.name == "subcoin-crypto" && name == "secp256k1";
+        let no_defaults = secp || (m.name == "subcoind" && name == "signal-hook");
         let exact_features = if secp {
             d.get("features") == Some(&serde_json::json!(["alloc"]))
         } else if name == "sha2" {
@@ -419,7 +421,7 @@ fn check_manifest_deps(p: &Value, m: &Member, root: &Path) -> Result<(), Box<dyn
             Dep::CratesIo(_, ver) => {
                 let good = s(d, "source").ok() == Some(CRATES_IO)
                     && null(d, "path")
-                    && d.get("uses_default_features") == Some(&Value::Bool(!secp))
+                    && d.get("uses_default_features") == Some(&Value::Bool(!no_defaults))
                     && s(d, "req")?.strip_prefix('=') == Some(ver);
                 ok(good, "member registry dep mismatch")?;
             }

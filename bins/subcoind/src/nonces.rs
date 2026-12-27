@@ -3,9 +3,9 @@
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SLOTS: usize = subcoin_p2p::session::MAX_SESSIONS as usize;
+const SLOTS: usize = 16;
 const SEED_MASK: u64 = (1u64 << 48) - 1;
-const _: () = assert!(SLOTS == 8);
+const _: () = assert!(SLOTS == 16);
 
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| Mutex::new(Table::new(seed())));
 

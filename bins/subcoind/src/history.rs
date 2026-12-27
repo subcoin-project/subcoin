@@ -16,37 +16,42 @@ fn btc_network(network: Network) -> subcoin_node::Network {
     }
 }
 
-pub(super) fn open(
-    dir: &Path,
-    addr: SocketAddr,
-    now: u64,
-    network: Network,
-    heartbeat: Option<&crate::watch::Heartbeat>,
-) -> Result<Replay> {
-    let btc = btc_network(network);
-    with_source(addr, now, network, heartbeat, |read| {
-        Replay::recover_network_with_progress(dir, btc, now, read, || {
-            if let Some(hb) = heartbeat {
-                hb.beat();
-            }
-        })
-    })
-}
-
 pub(super) fn fetch(
     addr: SocketAddr,
     now: u64,
     plan: DeepPlan,
     network: Network,
 ) -> Result<DeepBatch> {
-    with_source(addr, now, network, None, |read| plan.fetch(read))
+    with_source(addr, now, network, |read| plan.fetch(read))
+}
+
+pub(super) fn reopen_audited(
+    dir: &Path,
+    addr: SocketAddr,
+    now: u64,
+    network: Network,
+) -> Result<Replay> {
+    let btc = btc_network(network);
+    with_source(addr, now, network, |read| {
+        Replay::reopen_audited(dir, btc, now, read)
+    })
+}
+
+pub(super) fn restore_streaming(
+    chain: &mut Replay,
+    addr: SocketAddr,
+    now: u64,
+    network: Network,
+) -> Result<subcoin_node::direct::Admission<()>> {
+    with_source(addr, now, network, |read| {
+        chain.restore_streaming(read, now)
+    })
 }
 
 fn with_source<T>(
     addr: SocketAddr,
     now: u64,
     network: Network,
-    heartbeat: Option<&crate::watch::Heartbeat>,
     consume: impl FnOnce(&mut dyn FnMut(u32, [u8; 32]) -> Result<Vec<u8>>) -> Result<T>,
 ) -> Result<T> {
     let mut headers = RecoveryHeaders::for_network(btc_network(network))?;
@@ -82,9 +87,6 @@ fn with_source<T>(
             return Err("wrong historical header".into());
         }
         last = height;
-        if let Some(heartbeat) = heartbeat {
-            heartbeat.beat();
-        }
         Ok(body)
     })?;
     if let Some(mut peer) = source {
