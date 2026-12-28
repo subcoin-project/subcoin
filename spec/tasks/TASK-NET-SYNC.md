@@ -72,7 +72,7 @@ Block receipt and dispatch check are distinct steps. Receipt covers framing, mag
 
 - Session cap allows `1..=8` open outbound sessions.
 - Per-peer in-flight cap allows `0..=16` concurrent block requests (`MAX_BLOCKS_IN_TRANSIT_PER_PEER`).
-- Aggregate receive queue cap allows at most `67108864` bytes (64 MiB) across all peers, including framing buffers, partial and unsolicited payloads, dispatch and retained bodies. Keep no orphan body cache for this profile. Unrequested orphans are never cached.
+- Aggregate receive queue cap allows at most `536870912` bytes (512 MiB) across all peers, including framing buffers, partial and unsolicited payloads, dispatch and retained bodies. Keep no orphan body cache for this profile. Unrequested orphans are never cached.
 - Local monotonic deadlines are 10 s for version/verack, 30 s for headers, 120 s per block. After 120 s idle send ping with fresh u64 LE nonce for versions above 60000. Expect matching pong within 60 s. Reply to peer ping with the same nonce. Older versions use empty ping without a pong expectation. On reconnect wait 1, 2, 4, 8, 16, 32 then 60 s capped per peer. Reset after useful delivery.
 - Retire only timed-out, disconnected or explicitly cancelled requests. Free their slots and untransferred bytes once, ignore stale replies and reschedule missing work. Backpressure on admission defers that work without releasing live reservations. A read stall consumes no bytes and preserves the reservation. Scheduling timeouts, disconnects, orphan evictions, and backpressure never mark a block consensus-invalid.
 
@@ -90,7 +90,7 @@ Total input length must be exactly 14 bytes with no trailing bytes.
 | `1` | `network` | `u8` | `0` (mainnet) or `1` (default regtest) |
 | `2` | `openSessions` | `u8` | `1..=8` |
 | `3` | `inFlight` | `u8` | `0..=16` (this peer) |
-| `4..8` | `reservedBytes` | `u32` LE | `0..=67108864` |
+| `4..8` | `reservedBytes` | `u32` LE | `0..=536870912` |
 | `8..12` | `payloadSize` | `u32` LE | `0..=4294967295` |
 | `12` | `ready` | `u8` | `0` or `1` |
 | `13` | `expectedHashRequest` | `u8` | `0` or `1` |
@@ -99,10 +99,10 @@ Total input length must be exactly 14 bytes with no trailing bytes.
 
 Rules execute strictly in the following order. The first matching failure terminates evaluation.
 
-1. Envelope and domain check. If frame length `!= 14`, `contract_version != 1`, `network` not in `{0, 1}`, `openSessions` not in `1..=8`, `inFlight` not in `0..=16`, `reservedBytes > 67108864`, `ready` not in `{0, 1}`, or `expectedHashRequest` not in `{0, 1}`, return `01`.
+1. Envelope and domain check. If frame length `!= 14`, `contract_version != 1`, `network` not in `{0, 1}`, `openSessions` not in `1..=8`, `inFlight` not in `0..=16`, `reservedBytes > 536870912`, `ready` not in `{0, 1}`, or `expectedHashRequest` not in `{0, 1}`, return `01`.
 2. Protocol size gate. If `payloadSize > 4000000`, return `02` (transport discard before allocation).
 3. Readiness and request match gate. If `ready == 0` or `expectedHashRequest == 0`, return `05` (ignore and release).
-4. Capacity gate. If `inFlight == 16` or `u64(reservedBytes) + u64(payloadSize) > 67108864`, return `03` (backpressure).
+4. Capacity gate. If `inFlight == 16` or `u64(reservedBytes) + u64(payloadSize) > 536870912`, return `03` (backpressure).
 5. Admission success. Compute `updatedInFlight = inFlight + 1` (`u8`) and `updatedReserved = reservedBytes + payloadSize` (`u32` LE), then return `00` followed by `updatedInFlight` and `updatedReserved` (6 bytes total).
 
 Tag `04` (future time) is never emitted by `TASK-NET-SYNC`.
@@ -111,11 +111,11 @@ Tag `04` (future time) is never emitted by `TASK-NET-SYNC`.
 
 Positive and negative illustrations annotate field roles only and omit fixture outputs.
 
-- Positive admission fields set `contract_version = 1`, `network = 0` or `1`, `openSessions` within `1..=8`, `inFlight <= 15`, `payloadSize <= 4000000`, `ready = 1`, `expectedHashRequest = 1`, and `reservedBytes + payloadSize <= 67108864`, yielding `00` with incremented `inFlight` and `reservedBytes`.
-- Negative domain fields set wrong length, `network = 2`, `openSessions = 0` or `9`, `inFlight = 17`, `reservedBytes = 67108865`, or boolean byte `>= 2`, yielding `01`.
+- Positive admission fields set `contract_version = 1`, `network = 0` or `1`, `openSessions` within `1..=8`, `inFlight <= 15`, `payloadSize <= 4000000`, `ready = 1`, `expectedHashRequest = 1`, and `reservedBytes + payloadSize <= 536870912`, yielding `00` with incremented `inFlight` and `reservedBytes`.
+- Negative domain fields set wrong length, `network = 2`, `openSessions = 0` or `9`, `inFlight = 17`, `reservedBytes = 536870913`, or boolean byte `>= 2`, yielding `01`.
 - Negative size fields set `payloadSize = 4000001` with valid domains, yielding `02` ahead of readiness or capacity checks.
 - Negative dispatch fields set `ready = 0` (pre-verack) or `expectedHashRequest = 0` (unrequested, stale, or already-joined duplicate) with `payloadSize <= 4000000`, yielding `05` ahead of capacity checks.
-- Negative capacity fields set `inFlight = 16` or `reservedBytes + payloadSize > 67108864` with `ready = 1`, `expectedHashRequest = 1`, and `payloadSize <= 4000000`, yielding `03`.
+- Negative capacity fields set `inFlight = 16` or `reservedBytes + payloadSize > 536870912` with `ready = 1`, `expectedHashRequest = 1`, and `payloadSize <= 4000000`, yielding `03`.
 
 ## Failure Classification
 
@@ -126,10 +126,10 @@ Positive and negative illustrations annotate field roles only and omit fixture o
 ## Normative Clauses
 
 - `R-NET-SYNC-01` Every `FMT-NET-SYNC` input must be exactly 14 bytes with `contract_version = 1` and `network` in `{0, 1}`, else return `01`.
-- `R-NET-SYNC-02` Any `openSessions` outside `1..=8`, `inFlight` outside `0..=16`, `reservedBytes > 67108864`, or non-boolean `ready` or `expectedHashRequest` must return `01`.
+- `R-NET-SYNC-02` Any `openSessions` outside `1..=8`, `inFlight` outside `0..=16`, `reservedBytes > 536870912`, or non-boolean `ready` or `expectedHashRequest` must return `01`.
 - `R-NET-SYNC-03` Any `payloadSize > 4000000` must return `02` before allocation and before readiness or queue capacity checks.
 - `R-NET-SYNC-04` Any `ready == 0` or `expectedHashRequest == 0` after the size check must return `05` and reserve zero bytes or slots.
-- `R-NET-SYNC-05` Either `inFlight == 16` or `u64(reservedBytes) + u64(payloadSize) > 67108864` after dispatch checks must return `03`.
+- `R-NET-SYNC-05` Either `inFlight == 16` or `u64(reservedBytes) + u64(payloadSize) > 536870912` after dispatch checks must return `03`.
 - `R-NET-SYNC-06` Admitted requests must return `00` plus `u8 (inFlight + 1)` and `u32 LE (reservedBytes + payloadSize)` with no side effects.
 - `R-NET-SYNC-07` One reservation covers one new request and a joined job for the same block hash must never be counted twice.
 - `R-NET-SYNC-08` Transport must validate 24-byte v1 headers (`magic`, `command`, `length <= 4000000`, `checksum`) before dispatching any payload.
@@ -138,7 +138,7 @@ Positive and negative illustrations annotate field roles only and omit fixture o
 - `R-NET-SYNC-11` Transport must enforce `MAX_HEADERS_RESULTS = 2000`, `MAX_INV_SZ = 50000`, and outbound `MAX_GETDATA_SZ = 1000`. Inbound getdata uses MAX_INV_SZ.
 - `R-NET-SYNC-12` Transport must match inbound `block` frames using locally computed `SHA256d(header_80B)` and never trust advertised hashes.
 - `R-NET-SYNC-13` Receipt validation and dispatch matching must remain distinct so unmatched or stale blocks release bytes without entering consensus.
-- `R-NET-SYNC-14` The 64 MiB (`67108864` byte) receive cap must account for all requested bytes including any bounded orphan cache.
+- `R-NET-SYNC-14` The 512 MiB (`536870912` byte) receive cap must account for all requested bytes including any bounded orphan cache.
 - `R-NET-SYNC-15` Timeout or disconnect retires affected requests. Backpressure alone retires none. Preserve exact byte ownership, reschedule missing work and never infer consensus invalidity.
 - `R-NET-SYNC-16` The daemon must start offline by default, connect only to explicit configured peers, and defer BIP 152, BIP 155, and BIP 324.
 - `R-NET-SYNC-17` Transport must never issue storage permits, alter durable generation, starve validation or query pools, or claim full historical validity.

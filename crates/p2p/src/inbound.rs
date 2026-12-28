@@ -701,7 +701,7 @@ mod tests {
     use crate::session::MAX_PROTOCOL_MESSAGE_LENGTH;
 
     const MAX_MSG: usize = MAX_PROTOCOL_MESSAGE_LENGTH as usize;
-    const RES_16X4M: usize = 16 * MAX_MSG;
+    const RES_NEAR_CAP: usize = (MAX_RX_CAP / MAX_MSG) * MAX_MSG;
 
     fn sha256(data: &[u8]) -> [u8; 32] {
         const K: [u32; 64] = [
@@ -835,7 +835,7 @@ mod tests {
             };
             let r = f
                 .feed_scheduled(
-                    RES_16X4M,
+                    RES_NEAR_CAP,
                     &wire[split..split.max(110)],
                     &TestCrypto,
                     |_| None,
@@ -844,7 +844,7 @@ mod tests {
                 .unwrap();
             assert_eq!(r.event, FeedEvent::NeedMore);
             assert_eq!((f.allocated_bytes(), f.owned_reservation()), (0, 0));
-            assert!(f.read_allowance(RES_16X4M, usize::MAX) <= DISCARD_CHUNK);
+            assert!(f.read_allowance(RES_NEAR_CAP, usize::MAX) <= DISCARD_CHUNK);
             let tail = &wire[split.max(110)..];
             let blocked = f
                 .feed_scheduled(MAX_RX_CAP, tail, &TestCrypto, |_| panic!(), &mut discard)
@@ -852,7 +852,7 @@ mod tests {
             assert_eq!(blocked.consumed, 0);
             assert!(matches!(blocked.event, FeedEvent::Backpressure(_)));
             let r = f
-                .feed_scheduled(RES_16X4M, tail, &TestCrypto, |_| panic!(), &mut discard)
+                .feed_scheduled(RES_NEAR_CAP, tail, &TestCrypto, |_| panic!(), &mut discard)
                 .unwrap();
             assert_eq!(
                 (r.consumed, r.event),
@@ -915,24 +915,24 @@ mod tests {
     }
 
     #[test]
-    fn split_prefix_matched_4mb_near_16x4m_no_double_charge() {
+    fn split_prefix_matched_4mb_near_cap_no_double_charge() {
         let mut f: InboundFramer<u64> = InboundFramer::new(Network::Regtest);
         let mut payload = vec![0xab; MAX_MSG];
         payload[0] = 0x42;
         let expected_hash = sha256d(&payload[..BLOCK_HEADER_LEN]);
         let mut wire = mk_frame(Network::Regtest, BLOCK_COMMAND, &payload);
         wire.extend_from_slice(&[0xde, 0xad]); // Coalesced next-frame bytes must not be consumed.
-        // Header + split 80B prefix (24 + 30, then 50) at 16 * 4MB reservations.
+        // Header + split 80B prefix (24 + 30, then 50) near MAX_RX_CAP.
         let r1 = f
-            .feed_with(RES_16X4M, &wire[..54], sha256d, |_| {
+            .feed_with(RES_NEAR_CAP, &wire[..54], sha256d, |_| {
                 panic!("early callback")
             })
             .unwrap();
         assert_eq!((r1.consumed, r1.event), (54, FeedEvent::NeedMore));
-        assert_eq!(f.read_allowance(RES_16X4M, 65_536), 50);
+        assert_eq!(f.read_allowance(RES_NEAR_CAP, 65_536), 50);
         let mut matched_calls = 0usize;
         let r2 = f
-            .feed_with(RES_16X4M, &wire[54..104], sha256d, |p| {
+            .feed_with(RES_NEAR_CAP, &wire[54..104], sha256d, |p| {
                 matched_calls += 1;
                 assert_eq!(
                     (p.hash, p.payload_len),
@@ -953,9 +953,9 @@ mod tests {
             ),
             (50, 1, MAX_MSG, 0)
         );
-        assert_eq!(f.read_allowance(RES_16X4M, 65_536), 65_536);
+        assert_eq!(f.read_allowance(RES_NEAR_CAP, 65_536), 65_536);
         let r3 = f
-            .feed_with(RES_16X4M, &wire[104..], sha256d, |_| {
+            .feed_with(RES_NEAR_CAP, &wire[104..], sha256d, |_| {
                 panic!("duplicate callback")
             })
             .unwrap();
@@ -1005,11 +1005,11 @@ mod tests {
     }
 
     #[test]
-    fn unmatched_and_over_limit_near_16x4m() {
+    fn unmatched_and_over_limit_near_cap() {
         let mut f: InboundFramer<u8> = InboundFramer::new(Network::Mainnet);
         let mut hdr = mk_frame(Network::Mainnet, BLOCK_COMMAND, &[0u8; 81]);
         hdr[16..20].copy_from_slice(&MAX_PROTOCOL_MESSAGE_LENGTH.to_le_bytes());
-        let r = f.feed_with(RES_16X4M, &hdr, sha256d, |_| None).unwrap();
+        let r = f.feed_with(RES_NEAR_CAP, &hdr, sha256d, |_| None).unwrap();
         // Consumes only 24B header + 80B prefix; refuses 4MB alloc without using matched slots.
         assert_eq!(
             (r.consumed, r.event),
@@ -1022,7 +1022,7 @@ mod tests {
             (
                 f.allocated_bytes(),
                 f.owned_reservation(),
-                f.read_allowance(RES_16X4M, 65_536)
+                f.read_allowance(RES_NEAR_CAP, 65_536)
             ),
             (0, 0, 0)
         );

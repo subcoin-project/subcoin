@@ -1,13 +1,13 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-pub const CAP: usize = 67_108_864;
+pub const CAP: usize = 536_870_912;
 
 /// Overlapping bytes in a partial message count toward its existing reservation.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok <==> (
-        outside as int + owned as int <= 67108864
-        && outside as int + unread as int + chunk as int <= 67108864
+        outside as int + owned as int <= 536870912
+        && outside as int + unread as int + chunk as int <= 536870912
     )
 ))]
 pub fn can_read(outside: usize, owned: usize, unread: usize, chunk: usize) -> bool {

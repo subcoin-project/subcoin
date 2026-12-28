@@ -445,7 +445,7 @@ impl SyncScheduler {
         self.recent_header_tip = tip;
     }
 
-    /// Accounts for host framing/control buffers inside the 64 MiB global cap.
+    /// Accounts for host framing/control buffers inside the 512 MiB global cap.
     pub fn set_control_bytes(&mut self, bytes: u32) -> Result<(), SyncError> {
         if !reservation::capacity(self.body_reserved_bytes(), bytes) {
             return Err(SyncError::ReceiveCapExceeded);
@@ -2668,17 +2668,20 @@ mod tests {
         assert_eq!(t.actions.len(), usize::from(MAX_SESSIONS));
         assert_eq!(sched.open_session_count(), 0);
 
-        // Test 16-block / 64 MiB minus 1 MiB control reserve backpressure.
+        // Test 16-block / shared receive-cap backpressure with control bytes occupying
+        // all headroom except 16 full blocks + slack.
         let mut sched = online_scheduler(false);
         sched.add_peer(PeerId(1)).expect("p1");
         sched.add_peer(PeerId(2)).expect("p2");
         let s1 = connect_ready_peer(&mut sched, PeerId(1), 0, 1, PROTO_VERSION);
         let s2 = connect_ready_peer(&mut sched, PeerId(2), 0, 2, PROTO_VERSION);
+        let base_control = MAX_RECEIVE_QUEUE_BYTES - 16 * MAX_PROTOCOL_MESSAGE_LENGTH - 2_000_000;
+        assert_eq!(sched.set_control_bytes(base_control), Ok(()));
 
         let headers: Vec<ValidatedHeader> = (1..=20u32).map(|h| header(h, h)).collect();
         assert_eq!(sched.enqueue_validated_headers(&headers), Ok(20));
 
-        // 16 * 4_000_000 = 64_000_000 <= 67_108_864 - 1_048_576; 17th deferred by backpressure.
+        // 16 * 4_000_000 fits in remaining receive cap; 17th deferred by backpressure.
         let acts = sched.schedule_blocks(10).expect("sched");
         assert_eq!(sched.in_flight_target_count(), 16);
         assert_eq!(sched.pending_target_count(), 4);
@@ -2693,7 +2696,7 @@ mod tests {
         assert!(sched.schedule_blocks(11).expect("bp").is_empty());
         assert_eq!(sched.in_flight_target_count(), 16);
 
-        // Control bytes exceeding remaining 64 MiB cap are rejected.
+        // Control bytes exceeding remaining 512 MiB cap are rejected.
         assert_eq!(
             sched.set_control_bytes(MAX_RECEIVE_QUEUE_BYTES - 16 * MAX_PROTOCOL_MESSAGE_LENGTH + 1),
             Err(SyncError::ReceiveCapExceeded)

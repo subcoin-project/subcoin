@@ -73,10 +73,10 @@ fn wire_checks_before_accepting_payload() {
 
 #[test]
 fn shared_budget_backpressures_before_read() {
-    assert!(can_read(62_000_000, 4_000_000, 2_000_000, 2_000_000));
-    assert!(can_read(67_108_860, 0, 3, 1));
-    assert!(!can_read(67_108_860, 0, 3, 2));
-    assert!(!can_read(67_108_860, 5, 0, 1));
+    assert!(can_read(532_000_000, 4_000_000, 2_000_000, 2_000_000));
+    assert!(can_read(536_870_908, 0, 3, 1));
+    assert!(!can_read(536_870_908, 0, 3, 2));
+    assert!(!can_read(536_870_908, 5, 0, 1));
     assert!(!can_read(usize::MAX, 0, 0, 1));
     assert!(!can_read(0, 0, usize::MAX, 1));
 }

@@ -7,7 +7,7 @@ use vstd::prelude::*;
 pub(crate) const MAX_OPEN_SESSIONS: u8 = 8;
 pub(crate) const MAX_PROTOCOL_MESSAGE_LENGTH: u32 = 4_000_000;
 pub const MAX_BLOCKS_IN_TRANSIT_PER_PEER: u8 = 16;
-pub const MAX_RECEIVE_QUEUE_BYTES: u32 = 67_108_864;
+pub const MAX_RECEIVE_QUEUE_BYTES: u32 = 536_870_912;
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 pub enum WireOutcome {
@@ -18,10 +18,10 @@ pub enum WireOutcome {
 /// Include the control reserve before checking the next full block.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures
-        (ok <==> reserved as int + payload as int <= 67_108_864)
-        && (ok ==> (0 <= reserved as int && reserved as int <= 67_108_864
-            && 0 <= payload as int && payload as int <= 67_108_864
-            && reserved as int + payload as int <= 67_108_864))
+        (ok <==> reserved as int + payload as int <= 536_870_912)
+        && (ok ==> (0 <= reserved as int && reserved as int <= 536_870_912
+            && 0 <= payload as int && payload as int <= 536_870_912
+            && reserved as int + payload as int <= 536_870_912))
 ))]
 pub(crate) fn capacity(reserved: u32, payload: u32) -> bool {
     reserved <= MAX_RECEIVE_QUEUE_BYTES && payload <= MAX_RECEIVE_QUEUE_BYTES - reserved
@@ -73,12 +73,12 @@ fn to_le_u32(v: u32) -> [u8; 4] {
         let domain_ok = framing_ok
             && 1 <= input@[2] && input@[2] <= 8
             && input@[3] <= 16
-            && reserved <= 67_108_864;
+            && reserved <= 536_870_912;
         let size_ok = domain_ok && payload <= 4_000_000;
         let dispatch_ok = size_ok && input@[12] == 1 && input@[13] == 1;
         let cap_ok = dispatch_ok
             && input@[3] < 16
-            && reserved + payload <= 67_108_864;
+            && reserved + payload <= 536_870_912;
         match out {
             WireOutcome::Err(b) => (!domain_ok && b@[0] == 0x01)
                 || (domain_ok && !size_ok && b@[0] == 0x02)
@@ -94,7 +94,7 @@ fn to_le_u32(v: u32) -> [u8; 4] {
                     + b@[5] as int * 16_777_216
                     == reserved + payload
                 && 0 <= reserved + payload
-                && reserved + payload <= 67_108_864,
+                && reserved + payload <= 536_870_912,
         }
     }
 ))]
@@ -151,7 +151,7 @@ mod tests {
         for frame in [&[][..], &[1; 13], &[1; 15]] {
             assert_eq!(eval_frame_wire(frame), WireOutcome::Err([1]));
         }
-        let mut frame = [1, 1, 8, 16, 0, 0, 0, 4, 255, 255, 255, 255, 0, 0];
+        let mut frame = [1, 1, 8, 16, 0, 0, 0, 32, 255, 255, 255, 255, 0, 0];
         for (offset, value) in [
             (0, 0),
             (1, 2),

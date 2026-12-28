@@ -57,7 +57,7 @@ fn read_overflow() {
     assert!(!can_read(usize::MAX, 0, 0, 1));
     assert!(!can_read(0, 0, usize::MAX, 1));
     assert!(!can_read(0, 0, 1, usize::MAX));
-    assert!(can_read(67_108_864, 0, 0, 0));
+    assert!(can_read(536_870_912, 0, 0, 0));
 }
 
 #[test]
