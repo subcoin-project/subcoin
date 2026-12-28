@@ -35,12 +35,15 @@ pub(crate) enum PeerError {
     Transport(String),
     Refused(String),
     Misbehavior(String),
+    Local(String),
 }
 
 impl std::fmt::Display for PeerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport(e) | Self::Refused(e) | Self::Misbehavior(e) => f.write_str(e),
+            Self::Transport(e) | Self::Refused(e) | Self::Misbehavior(e) | Self::Local(e) => {
+                f.write_str(e)
+            }
         }
     }
 }
@@ -205,7 +208,7 @@ impl Peer {
                 *in_flight += 1;
                 scope.spawn(move || {
                     if cancel.load(Ordering::Acquire) {
-                        let _ = tx.send((addr, Err(PeerError::Transport("cancelled".into()))));
+                        let _ = tx.send((addr, Err(PeerError::Local("cancelled".into()))));
                         return;
                     }
                     let result = HeaderLocator::new(locator)
@@ -292,7 +295,7 @@ impl Peer {
         } = opts;
         let t = |e: String| PeerError::Transport(e);
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(t("cancelled".into()));
+            return Err(PeerError::Local("cancelled".into()));
         }
         if addr.port() == 0 {
             return Err(t("nonzero port required".into()));
@@ -309,9 +312,14 @@ impl Peer {
         let deadline = started
             .checked_add(hs_timeout)
             .ok_or_else(|| t("clock overflow".to_string()))?;
-        let nonce = crate::nonces::issue().map_err(t)?;
+        // Connect before claiming one of the 16 global nonce slots so dead IPs
+        // never consume nonce capacity during connect timeouts.
         let stream = TcpStream::connect_timeout(&addr, hs_timeout)
             .map_err(|e| t(format!("connect: {e}")))?;
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(PeerError::Local("cancelled".into()));
+        }
+        let nonce = crate::nonces::issue().map_err(PeerError::Local)?;
         let _ = stream.set_nodelay(true);
         let id = PeerId(slot as u64 + 1);
         let mut config = SchedulerConfig::new(network);
@@ -1047,7 +1055,7 @@ impl Peer {
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Acquire))
             {
-                return Err(PeerError::Transport(self.fail("cancelled")));
+                return Err(PeerError::Local(self.fail("cancelled")));
             }
             if !fatal_on_timeout && Instant::now() >= deadline {
                 return Ok(None);

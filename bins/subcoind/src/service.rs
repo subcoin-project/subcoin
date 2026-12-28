@@ -59,6 +59,7 @@ fn record_peer_error(
         peer::PeerError::Transport(_) => pool.record_transport_failure(addr, mono),
         peer::PeerError::Refused(_) => pool.record_refusal(addr, mono),
         peer::PeerError::Misbehavior(_) => pool.record_misbehavior(addr, mono),
+        peer::PeerError::Local(_) => {}
     }
 }
 
@@ -302,7 +303,7 @@ impl PublicPeers {
         self.poll_reseed(mono, wall);
         if ibd
             && self.reseed_rx.is_none()
-            && self.pool.untried_eligible_count(mono, true) < 32
+            && self.pool.untried_eligible_count(mono, true) < 64
             && self.pool.can_reseed(mono)
         {
             self.pool.mark_reseed_attempt(mono);
@@ -705,7 +706,7 @@ impl peer::window::PoolCallbacks for PublicPoolCallbacks<'_> {
                 .public_peers
                 .pool
                 .untried_eligible_count(mono_secs(self.epoch), true)
-                < 256
+                < 1_024
     }
 }
 

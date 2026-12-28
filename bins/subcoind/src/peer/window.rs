@@ -42,6 +42,10 @@ const REFILL_LOW_WATER: usize = 14;
 const PROBE_WINDOW: usize = 4;
 /// Minimum delivered blocks before a peer graduates out of slow-start probing.
 const PROBE_BLOCKS_REQUIRED: usize = 4;
+/// Minimum observed rate after slow-start to graduate to a full 16-block window
+/// (separate from Tier 0 head priority so ramping datacenter peers open TCP cwnd
+/// without stealing `next_admit` from faster incumbents).
+const PROBE_GRADUATE_BPS: u64 = 256 * 1_024;
 /// Pending-queue front offset reserved for fast proven peers when `pending.len() > 32`.
 const PROBE_HEAD_OFFSET: usize = 16;
 /// Maximum height distance ahead of `next_admit` for probe assignments.
@@ -52,13 +56,16 @@ const MAX_OOO_BUFFERED_BLOCKS: usize = 512;
 pub const PIPELINE_STALL_SECS: u64 = 12;
 /// Delay before speculatively hedging a head-of-line block onto a second peer.
 const HEAD_HEDGE_SECS: u64 = 2;
-/// Interval, warmup, active-time gate, and thresholds for top-anchored slow-peer eviction.
+/// Interval, warmup, active-time gate, and thresholds for two-regime slow-peer eviction.
 const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(15);
-const SLOW_WARMUP: Duration = Duration::from_secs(10);
+const SLOW_WARMUP: Duration = Duration::from_secs(20);
 const SLOW_MIN_ACTIVE_MS: u64 = 5_000;
-const SLOW_FLOOR_BPS: u64 = 200 * 1_024;
+const SLOW_FLOOR_BPS: u64 = 256 * 1_024;
 const SLOW_TOP_MIN_BPS: u64 = 512 * 1_024;
 const SLOW_TOP_DIVISOR: u64 = 6;
+/// Ceiling for full-pool relative/exploration eviction so multi-MB/s peers are never churned.
+const SLOW_FULL_EVICT_CAP_BPS: u64 = 1_536 * 1_024;
+const FULL_EXPLORE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_SLOW_EVICTS_PER_TICK: usize = 2;
 /// Coordinator poll interval for ticks, stall checks, and non-blocking consumer pumping.
 const COORD_TICK: Duration = Duration::from_millis(100);
@@ -66,10 +73,13 @@ const COORD_TICK: Duration = Duration::from_millis(100);
 const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const HELPER_HEADERS_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_COOLDOWN: Duration = Duration::from_secs(2);
-const MAX_CONCURRENT_PROBES: usize = 4;
+/// Upper bound on concurrent background probes when slots are empty; actual launches
+/// are strictly bounded by `MAX_CONCURRENT_FRAMERS - total_live` and nonce headroom.
+const MAX_PROBE_BURST: usize = 8;
 const TARGET_TOTAL_PEERS: usize = 1 + MAX_HELPERS;
-/// Worst-case concurrent framers (`8` streaming peers + `4` background probes = `12`).
-const MAX_CONCURRENT_FRAMERS: usize = TARGET_TOTAL_PEERS + MAX_CONCURRENT_PROBES;
+/// Hard ceiling on simultaneous `InboundFramer` instances (active + exiting + probing).
+const MAX_CONCURRENT_FRAMERS: usize = 12;
+const _: () = assert!(MAX_CONCURRENT_FRAMERS >= TARGET_TOTAL_PEERS + 4);
 /// Reserve `1 * FRAME` per other concurrent framer so `STREAM_BODY_CAP_BYTES + 12 * FRAME <= MAX_BODY_RESERVED_BYTES < 512 MiB`.
 const OTHER_FRAMERS_CONTROL_RESERVE: usize = (MAX_CONCURRENT_FRAMERS - 1) * FRAME;
 const STREAM_BODY_CAP_BYTES: usize =
@@ -216,6 +226,8 @@ struct StreamConfig {
     slow_check_interval: Duration,
     slow_warmup: Duration,
     slow_min_active_ms: u64,
+    full_explore_interval: Duration,
+    last_explore_evict: Instant,
     ibd: bool,
     target_peers: usize,
 }
@@ -373,6 +385,7 @@ struct StreamOutcome {
     admit_error: Option<String>,
     helper_successes: Vec<SocketAddr>,
     returned_peers: Vec<(bool, Peer)>,
+    last_explore_evict: Instant,
 }
 
 fn spawn_real_peer<'scope, 'env>(
@@ -385,6 +398,8 @@ fn spawn_real_peer<'scope, 'env>(
 ) -> Result<ActiveWorker<'scope>, Box<(Peer, PeerError)>> {
     let addr = peer.addr;
     let network = peer.network;
+    // Preserve session age across sweeps so retained helpers do not reset slow warmup.
+    let peer_started = peer.started;
     let writer_stream = match peer.clone_stream() {
         Ok(s) => s,
         Err(e) => return Err(Box::new((peer, e))),
@@ -574,7 +589,7 @@ fn spawn_real_peer<'scope, 'env>(
         }),
         assigned: BTreeMap::new(),
         last_block_at: now,
-        joined_at: now,
+        joined_at: peer_started,
         rate: PeerRate::new(),
         is_lead,
         evicted: false,
@@ -657,6 +672,7 @@ where
         admit_error: None,
         helper_successes: Vec::new(),
         returned_peers: Vec::new(),
+        last_explore_evict: cfg.last_explore_evict,
     };
     if count == 0 {
         return outcome;
@@ -680,6 +696,7 @@ where
     let probe_cancel = Arc::new(AtomicBool::new(false));
     let mut last_probe_attempt: Option<Instant> = None;
     let mut last_slow_check = Instant::now();
+    let mut last_explore_evict = cfg.last_explore_evict;
 
     let mut pending: BTreeSet<usize> = (0..count).collect();
     let mut avoid_peer: HashMap<usize, usize> = HashMap::new();
@@ -781,19 +798,21 @@ where
             .map(|w| w.rate.effective_bps(now))
             .max()
             .unwrap_or(0);
-        let fast_cutoff = max_proven_bps / 4;
+        let head_cutoff = max_proven_bps / 4;
+        let window_cutoff = head_cutoff.min(PROBE_GRADUATE_BPS);
 
-        // Tier 0: proven fast peers (desc bps), Tier 1: unproven slow-start, Tier 2: proven slow.
+        // Separate full-window graduation (tier 1) from head priority (tier 0)
+        // so ramping peers open TCP cwnd without blocking `next_admit`.
         let mut order: Vec<(usize, u8, bool, u64, usize)> = active
             .iter()
             .filter(|(_, w)| !w.evicted && w.cmd_tx.is_some())
             .map(|(&slot, w)| {
                 let bps = w.rate.effective_bps(now);
                 let tier = if max_proven_bps == 0
-                    || (w.rate.blocks_delivered >= PROBE_BLOCKS_REQUIRED && bps >= fast_cutoff)
+                    || (w.rate.blocks_delivered >= PROBE_BLOCKS_REQUIRED && bps >= head_cutoff)
                 {
                     0
-                } else if w.rate.blocks_delivered < PROBE_BLOCKS_REQUIRED {
+                } else if w.rate.blocks_delivered >= PROBE_BLOCKS_REQUIRED && bps >= window_cutoff {
                     1
                 } else {
                     2
@@ -835,13 +854,14 @@ where
             let Some(worker) = active.get_mut(&slot) else {
                 continue;
             };
-            let is_probe_tier = max_proven_bps > 0 && tier > 0;
-            let peer_cap = if is_probe_tier {
+            let use_offset_probe = max_proven_bps > 0 && tier > 0;
+            let use_small_window = max_proven_bps > 0 && tier >= 2;
+            let peer_cap = if use_small_window {
                 PROBE_WINDOW.min(cfg.per_peer_max)
             } else {
                 cfg.per_peer_max
             };
-            let low_water = if is_probe_tier {
+            let low_water = if use_small_window {
                 peer_cap / 2
             } else {
                 cfg.refill_low_water.min(peer_cap)
@@ -866,7 +886,7 @@ where
             }
 
             let mut chosen: Vec<usize> = Vec::with_capacity(want);
-            if !is_probe_tier {
+            if !use_offset_probe {
                 let mut skipped: Vec<usize> = Vec::new();
                 while chosen.len() < want {
                     let Some(idx) = pending.pop_first() else {
@@ -968,7 +988,7 @@ where
             let room = MAX_CONCURRENT_FRAMERS.saturating_sub(exiting_slots);
             let need = cfg
                 .target_peers
-                .min(MAX_CONCURRENT_PROBES)
+                .min(MAX_PROBE_BURST)
                 .min(room)
                 .min(crate::nonces::available_slots().saturating_sub(2));
             if need > 0 {
@@ -1249,10 +1269,12 @@ where
             }
         }
 
-        // 3. Top-anchored mid-stream slow-peer eviction during IBD.
+        // 3. Two-regime mid-stream slow-peer eviction during IBD.
         // Only judges peers with >= slow_min_active_ms of active assigned work
-        // (ignoring backpressure-starved windows) and explicitly protects the top 2
-        // sufficiently measured incumbents.
+        // and explicitly protects the top 2 sufficiently measured incumbents.
+        // Under-full pools evict only strictly slow (< SLOW_FLOOR_BPS) peers so
+        // productive ramping peers fill empty slots; full pools also gently rotate
+        // at most 1 sub-ceiling peer to upgrade toward multi-MB/s peers.
         if cfg.ibd && now.duration_since(last_slow_check) >= cfg.slow_check_interval {
             last_slow_check = now;
             let mut measured: Vec<(u64, usize)> = Vec::new();
@@ -1268,18 +1290,30 @@ where
             if measured.len() >= 3 {
                 measured.sort_unstable_by_key(|&(bps, _)| bps);
                 let top_bps = measured.last().map_or(0, |&(bps, _)| bps);
-                let threshold = if top_bps >= SLOW_TOP_MIN_BPS {
-                    (top_bps / SLOW_TOP_DIVISOR).max(SLOW_FLOOR_BPS)
-                } else {
-                    SLOW_FLOOR_BPS
-                };
                 let candidates = &measured[..measured.len() - 2];
-                let to_evict: Vec<(u64, usize)> = candidates
+                let mut to_evict: Vec<(u64, usize)> = candidates
                     .iter()
                     .copied()
-                    .filter(|&(bps, _)| bps < threshold)
+                    .filter(|&(bps, _)| bps < SLOW_FLOOR_BPS)
                     .take(MAX_SLOW_EVICTS_PER_TICK)
                     .collect();
+                if to_evict.is_empty() && active.len() >= cfg.target_peers {
+                    let rel_threshold = if top_bps >= SLOW_TOP_MIN_BPS {
+                        (top_bps / SLOW_TOP_DIVISOR).clamp(SLOW_FLOOR_BPS, SLOW_FULL_EVICT_CAP_BPS)
+                    } else {
+                        SLOW_FLOOR_BPS
+                    };
+                    let slowest = candidates[0];
+                    if slowest.0 < rel_threshold {
+                        to_evict.push(slowest);
+                    } else if top_bps < SLOW_FULL_EVICT_CAP_BPS
+                        && slowest.0 < SLOW_FULL_EVICT_CAP_BPS
+                        && now.duration_since(last_explore_evict) >= cfg.full_explore_interval
+                    {
+                        last_explore_evict = now;
+                        to_evict.push(slowest);
+                    }
+                }
                 for (bps, slow_slot) in to_evict {
                     evict_worker(
                         slow_slot,
@@ -1324,14 +1358,14 @@ where
         if need_peers > 0
             && next_admit < count
             && total_live < MAX_CONCURRENT_FRAMERS
-            && probing.len() < MAX_CONCURRENT_PROBES
+            && probing.len() < MAX_PROBE_BURST
             && crate::nonces::available_slots() > 2
             && cooldown_ok
         {
             let max_launch = need_peers
                 .saturating_mul(2)
                 .min(MAX_CONCURRENT_FRAMERS.saturating_sub(total_live))
-                .min(MAX_CONCURRENT_PROBES.saturating_sub(probing.len()))
+                .min(MAX_PROBE_BURST.saturating_sub(probing.len()))
                 .min(crate::nonces::available_slots().saturating_sub(2));
             if max_launch > 0 {
                 let mut exclude: Vec<SocketAddr> = active.values().map(|w| w.addr).collect();
@@ -1383,7 +1417,14 @@ where
 
     let mut waiting_events = exiting_slots + probing.len();
     let mut clean_handles: HashMap<usize, (Arc<AtomicBool>, ShutdownFn)> = HashMap::new();
+    let teardown_now = Instant::now();
     for (slot, mut worker) in active {
+        if !worker.evicted && worker.rate.blocks_delivered >= PROBE_BLOCKS_REQUIRED {
+            let bps = worker.rate.effective_bps(teardown_now);
+            if bps > 0 {
+                callbacks.on_peer_throughput(worker.addr, bps);
+            }
+        }
         drop(worker.cmd_tx.take());
         if let Some(wh) = worker.writer_handle.take() {
             let _ = wh.join();
@@ -1434,12 +1475,14 @@ where
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    outcome.last_explore_evict = last_explore_evict;
     outcome
 }
 
 /// Reusable pool of persistent helper `Peer` sessions (max `MAX_HELPERS`).
 pub struct DownloadPool {
     helpers: Vec<Peer>,
+    last_explore_evict: Instant,
 }
 
 impl Default for DownloadPool {
@@ -1452,6 +1495,7 @@ impl DownloadPool {
     pub fn new() -> Self {
         Self {
             helpers: Vec::new(),
+            last_explore_evict: Instant::now(),
         }
     }
 
@@ -1805,6 +1849,8 @@ impl DownloadPool {
             slow_check_interval: SLOW_CHECK_INTERVAL,
             slow_warmup: SLOW_WARMUP,
             slow_min_active_ms: SLOW_MIN_ACTIVE_MS,
+            full_explore_interval: FULL_EXPLORE_INTERVAL,
+            last_explore_evict: self.last_explore_evict,
             ibd,
             target_peers: TARGET_TOTAL_PEERS,
         };
@@ -1929,7 +1975,7 @@ impl DownloadPool {
                         if probe_cancel.load(Ordering::Acquire) {
                             let _ = ev_tx.send(WorkerEvent::ProbeErr {
                                 addr,
-                                err: PeerError::Transport("cancelled".into()),
+                                err: PeerError::Local("cancelled".into()),
                             });
                             return;
                         }
@@ -1988,6 +2034,7 @@ impl DownloadPool {
             out
         });
 
+        self.last_explore_evict = pipe_out.last_explore_evict;
         let admit_failed =
             pipe_out.admit_error.is_some() || consumer_err.into_inner().unwrap().is_some();
         result.helper_successes = pipe_out.helper_successes;
@@ -2358,6 +2405,8 @@ mod tests {
             slow_check_interval: Duration::from_secs(30),
             slow_warmup: Duration::from_secs(15),
             slow_min_active_ms: SLOW_MIN_ACTIVE_MS,
+            full_explore_interval: FULL_EXPLORE_INTERVAL,
+            last_explore_evict: Instant::now(),
             ibd: true,
             target_peers: 8,
         }
@@ -3480,5 +3529,376 @@ mod tests {
         let picked = select_probe_indices(&mut dense, 0, false, 1, 2, &avoid, PROBE_WINDOW);
         assert_eq!(picked, vec![17, 18, 19, 20]);
         assert!(picked.iter().all(|&i| i <= PROBE_MAX_DISTANCE));
+    }
+
+    #[test]
+    fn ramping_tier_gets_full_window_without_stealing_head_from_fast_peer() {
+        // Worker 0 (10 MB/s, Tier 0) saturates its 16-block head window (0..16).
+        // Worker 1 (500 KB/s >= PROBE_GRADUATE_BPS, < 2.5 MB/s, Tier 1) must receive
+        // a full 16-block window at offset >= PROBE_HEAD_OFFSET without stealing head 0..16.
+        // Worker 2 (40 KB/s < PROBE_GRADUATE_BPS, Tier 2) must stay capped at PROBE_WINDOW (4).
+        let targets = make_targets(128);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(128);
+        let fast_addr: SocketAddr = "127.0.0.1:9200".parse().unwrap();
+        let ramp_addr: SocketAddr = "127.0.0.1:9201".parse().unwrap();
+        let slow_addr: SocketAddr = "127.0.0.1:9202".parse().unwrap();
+        let ramp_first: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let slow_first: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let ramp_bg = Arc::clone(&ramp_first);
+        let slow_bg = Arc::clone(&slow_first);
+        let stop_bg = Arc::clone(&stop);
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || while rx.recv().is_ok() {});
+            let (ev_tx, ev_rx) = mpsc::channel();
+            // Hold all initial assignments so windows stay saturated during inspection.
+            let mut w0 =
+                spawn_mock_worker(scope, 0, fast_addr, ev_tx.clone(), move |_items, _, sp| {
+                    while !sp.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                });
+            w0.rate.blocks_delivered = 8;
+            w0.rate.smoothed_bps = 10 * 1024 * 1024;
+
+            let mut w1 =
+                spawn_mock_worker(scope, 1, ramp_addr, ev_tx.clone(), move |items, _, sp| {
+                    let mut rec = ramp_bg.lock().unwrap();
+                    if rec.is_empty() {
+                        rec.extend(items.iter().map(|x| x.0));
+                    }
+                    drop(rec);
+                    while !sp.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                });
+            w1.rate.blocks_delivered = PROBE_BLOCKS_REQUIRED;
+            w1.rate.smoothed_bps = 500 * 1024;
+
+            let mut w2 =
+                spawn_mock_worker(scope, 2, slow_addr, ev_tx.clone(), move |items, _, sp| {
+                    let mut rec = slow_bg.lock().unwrap();
+                    if rec.is_empty() {
+                        rec.extend(items.iter().map(|x| x.0));
+                    }
+                    drop(rec);
+                    while !sp.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                });
+            w2.rate.blocks_delivered = PROBE_BLOCKS_REQUIRED;
+            w2.rate.smoothed_bps = 40 * 1024;
+
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                stop_bg.store(true, Ordering::Release);
+            });
+            let mut cb = NoopCallbacks;
+            let _ = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![w0, w1, w2],
+                3,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                test_cfg(),
+                &mut cb,
+                |_, _, _, _, _, _| {},
+            );
+            consumer.join().unwrap();
+        });
+
+        let ramp = ramp_first.lock().unwrap();
+        assert_eq!(
+            ramp.len(),
+            MAX_IN_FLIGHT_PER_PEER,
+            "ramping 500 KB/s peer must graduate to full 16-block window: {ramp:?}"
+        );
+        // Fast worker 0 claims 0..16, leaving pending starting at 16; offset scheduling
+        // must skip PROBE_HEAD_OFFSET (16) further so ramping starts at >= 32.
+        assert!(
+            ramp.iter()
+                .all(|&i| i >= MAX_IN_FLIGHT_PER_PEER + PROBE_HEAD_OFFSET),
+            "ramping peer must skip PROBE_HEAD_OFFSET past head peer's 0..16: {ramp:?}"
+        );
+        let slow = slow_first.lock().unwrap();
+        assert_eq!(
+            slow.len(),
+            PROBE_WINDOW,
+            "slow 40 KB/s peer must stay capped at PROBE_WINDOW: {slow:?}"
+        );
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn two_regime_slow_eviction_keeps_productive_underfull_and_explores_across_short_sweeps() {
+        struct EvictTracker(Vec<(SocketAddr, u64)>);
+        impl PoolCallbacks for EvictTracker {
+            fn select_candidates(&mut self, _: &[SocketAddr], _: usize) -> Vec<SocketAddr> {
+                Vec::new()
+            }
+            fn on_peer_failure(&mut self, _: SocketAddr, _: &PeerError) {}
+            fn on_peer_success(&mut self, _: SocketAddr) {}
+            fn on_connected_count(&mut self, _: u32) {}
+            fn on_peer_slow(&mut self, addr: SocketAddr, bps: u64) {
+                self.0.push((addr, bps));
+            }
+        }
+
+        let run_case = |target_peers: usize,
+                        speeds_kib: &[u64],
+                        age: Duration,
+                        warmup: Duration,
+                        explore_interval: Duration,
+                        last_explore_evict: Instant|
+         -> (Vec<SocketAddr>, Instant) {
+            let targets = make_targets(32);
+            let global_reserved = Arc::new(AtomicUsize::new(0));
+            let consumer_stopped = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(32);
+            let mut cfg = test_cfg();
+            cfg.target_peers = target_peers;
+            cfg.slow_check_interval = Duration::from_millis(60);
+            cfg.slow_warmup = warmup;
+            cfg.slow_min_active_ms = 50;
+            cfg.full_explore_interval = explore_interval;
+            cfg.last_explore_evict = last_explore_evict;
+            cfg.stall_timeout = Duration::from_secs(5);
+            cfg.hedge_timeout = Duration::from_secs(5);
+            let mut cb = EvictTracker(Vec::new());
+            let stop_bg = Arc::clone(&stop);
+
+            let out_explore = thread::scope(|scope| {
+                let consumer = scope.spawn(move || while rx.recv().is_ok() {});
+                let (ev_tx, ev_rx) = mpsc::channel();
+                let mut workers = Vec::new();
+                for (slot, &kib) in speeds_kib.iter().enumerate() {
+                    let addr: SocketAddr = format!("127.0.0.1:{}", 9300 + slot).parse().unwrap();
+                    let mut w = spawn_mock_worker(
+                        scope,
+                        slot,
+                        addr,
+                        ev_tx.clone(),
+                        move |_items, _, sp| {
+                            while !sp.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Ok(())
+                        },
+                    );
+                    w.joined_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                    w.rate.smoothed_bps = kib * 1024;
+                    w.rate.window_bytes = ((kib * 1024 * 16) / 100) as usize;
+                    w.rate.window_active_ms = 100;
+                    workers.push(w);
+                }
+                scope.spawn(move || {
+                    thread::sleep(Duration::from_millis(100));
+                    stop_bg.store(true, Ordering::Release);
+                });
+                let out = run_streaming_coordinator(
+                    scope,
+                    &targets,
+                    workers,
+                    speeds_kib.len(),
+                    ev_tx,
+                    ev_rx,
+                    Arc::clone(&global_reserved),
+                    tx,
+                    &consumer_stopped,
+                    &stop,
+                    cfg,
+                    &mut cb,
+                    |_, _, _, _, _, _| {},
+                );
+                consumer.join().unwrap();
+                out.last_explore_evict
+            });
+            assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+            (cb.0.into_iter().map(|(a, _)| a).collect(), out_explore)
+        };
+
+        // Case A: Under-full pool (3 active < target_peers 8) keeps productive 500 KiB/s peer.
+        let (evicted_underfull, _) = run_case(
+            8,
+            &[10_240, 3_072, 500],
+            Duration::from_secs(30),
+            Duration::from_secs(20),
+            Duration::from_secs(60),
+            Instant::now(),
+        );
+        assert!(
+            evicted_underfull.is_empty(),
+            "under-full pool must not evict productive 500 KiB/s peer: {evicted_underfull:?}"
+        );
+
+        // Case B: Full moderate-speed pool across two short sweeps (each 100 ms < 140 ms interval).
+        // Sweep 1 does not explore yet; preserving `last_explore_evict` into sweep 2 triggers
+        // rotation of only the slowest peer once cumulative elapsed time crosses 140 ms.
+        let t0 = Instant::now();
+        let (ev1, carried) = run_case(
+            4,
+            &[700, 600, 500, 400],
+            Duration::from_secs(30),
+            Duration::from_secs(20),
+            Duration::from_millis(140),
+            t0,
+        );
+        assert!(
+            ev1.is_empty(),
+            "sweep 1 must not explore before interval: {ev1:?}"
+        );
+        assert_eq!(carried, t0);
+        let (ev2, updated) = run_case(
+            4,
+            &[700, 600, 500, 400],
+            Duration::from_secs(30),
+            Duration::from_secs(20),
+            Duration::from_millis(140),
+            carried,
+        );
+        assert_eq!(
+            ev2,
+            vec!["127.0.0.1:9303".parse::<SocketAddr>().unwrap()],
+            "sweep 2 must rotate only the slowest peer across short sweeps: {ev2:?}"
+        );
+        assert!(updated > carried);
+    }
+
+    #[test]
+    fn post_connect_cancel_returns_local_error_and_spawn_real_peer_preserves_started_age() {
+        use std::net::TcpListener;
+
+        let regtest_frame = |cmd: [u8; 12], payload: &[u8]| -> Vec<u8> {
+            let chk = subcoin_crypto::sha256d(payload);
+            let mut out = Vec::with_capacity(24 + payload.len());
+            out.extend_from_slice(&Network::Regtest.magic());
+            out.extend_from_slice(&cmd);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&chk[..4]);
+            out.extend_from_slice(payload);
+            out
+        };
+
+        // 1. Post-connect cancellation during handshake read returns PeerError::Local
+        // (never penalizing the remote peer as a transport failure).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                // Wait until the client sends `version`, guaranteeing it passed
+                // post-connect checks and entered `read_frame_until` before cancel.
+                let mut buf = [0u8; 256];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                accepted_bg.store(true, Ordering::Release);
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let canceller = thread::spawn(move || {
+            while !accepted.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let loc = HeaderLocator::new(vec![[0u8; 32]]).unwrap();
+        let err = Peer::connect_slot(
+            addr,
+            0,
+            1_700_000_000,
+            loc,
+            Network::Regtest,
+            crate::peer::ConnectOpts {
+                slot: 1,
+                ibd: true,
+                learn_addrs: false,
+                connect_timeout: Some(Duration::from_secs(2)),
+                cancel: Some(cancel),
+            },
+        )
+        .err()
+        .expect("cancelled handshake must fail");
+        let _ = canceller.join();
+        let _ = srv.join();
+        assert!(
+            matches!(err, PeerError::Local(_)),
+            "post-connect cancellation must return PeerError::Local, got: {err:?}"
+        );
+
+        // 2. Production `spawn_real_peer` preserves `peer.started` on `ActiveWorker::joined_at`.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+            let lo = subcoin_p2p::message::NetAddr::ipv4(0, [127, 0, 0, 1], 8333);
+            let ver = subcoin_p2p::message::encode_version(
+                subcoin_p2p::session::OutboundVersion {
+                    version: 70016,
+                    services: subcoin_p2p::session::NODE_NETWORK
+                        | subcoin_p2p::session::NODE_WITNESS,
+                    timestamp: 1_700_000_000,
+                    nonce: 0xfeed_beef_u64,
+                    start_height: 100,
+                    relay: false,
+                },
+                lo,
+                lo,
+                b"/test/",
+            )
+            .unwrap();
+            let _ = std::io::Write::write_all(&mut s, &regtest_frame(*b"version\0\0\0\0\0", &ver));
+            let _ = std::io::Write::write_all(&mut s, &regtest_frame(*b"verack\0\0\0\0\0\0", &[]));
+            thread::sleep(Duration::from_millis(300));
+        });
+        let loc2 = HeaderLocator::new(vec![[0u8; 32]]).unwrap();
+        let mut peer = Peer::connect_slot(
+            addr2,
+            0,
+            1_700_000_000,
+            loc2,
+            Network::Regtest,
+            crate::peer::ConnectOpts {
+                slot: 1,
+                ibd: true,
+                learn_addrs: false,
+                connect_timeout: Some(Duration::from_secs(2)),
+                cancel: None,
+            },
+        )
+        .expect("handshake succeeds");
+        let aged = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
+        peer.started = aged;
+        thread::scope(|scope| {
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let reserved = Arc::new(AtomicUsize::new(0));
+            let mut w = spawn_real_peer(scope, 0, peer, false, ev_tx, reserved)
+                .map_err(|b| b.1)
+                .expect("spawn_real_peer succeeds");
+            assert_eq!(w.joined_at, aged);
+            w.stop_peer.store(true, Ordering::Release);
+            (w.shutdown)();
+            drop(w.cmd_tx.take());
+            if let Some(wh) = w.writer_handle.take() {
+                let _ = wh.join();
+            }
+            let _ = ev_rx.recv_timeout(Duration::from_secs(2));
+        });
+        let _ = srv2.join();
     }
 }
