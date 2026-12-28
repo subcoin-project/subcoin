@@ -486,25 +486,32 @@ impl PeerPool {
         chosen
     }
 
-    pub(crate) fn select_helpers(
+    /// Returns up to `max_candidates` eligible helper addresses excluding `lead`
+    /// and `existing`, prioritizing distinct netgroups so parallel racing can
+    /// fill `DownloadPool` up to `MAX_HELPERS` on the first page.
+    pub(crate) fn select_helper_candidates(
         &mut self,
         lead: SocketAddr,
+        existing: &[SocketAddr],
         now_mono: u64,
         now_wall: u64,
         require_full_history: bool,
-        max_helpers: usize,
+        max_candidates: usize,
     ) -> Vec<SocketAddr> {
         self.purge(now_mono, now_wall);
-        let max_total = max_helpers.saturating_add(1).min(TARGET_ACTIVE);
-        let mut result = vec![lead];
-        if max_total <= 1 {
-            return result;
+        if max_candidates == 0 {
+            return Vec::new();
         }
-        let lead_group = discovery::netgroup(lead.ip());
+        let mut used_ips: BTreeSet<IpAddr> = BTreeSet::from([lead.ip()]);
+        let mut used_groups: BTreeSet<NetGroup> = BTreeSet::from([discovery::netgroup(lead.ip())]);
+        for addr in existing {
+            used_ips.insert(addr.ip());
+            used_groups.insert(discovery::netgroup(addr.ip()));
+        }
         let mut items: Vec<_> = self
             .eligible(now_mono, require_full_history)
             .into_iter()
-            .filter(|(addr, _)| addr.ip() != lead.ip())
+            .filter(|(addr, _)| !used_ips.contains(&addr.ip()))
             .collect();
         items.sort_by(|(a_addr, a), (b_addr, b)| {
             let a_healthy = a.last_success_mono.is_some();
@@ -524,29 +531,26 @@ impl PeerPool {
                 .then_with(|| b.last_seen_wall.cmp(&a.last_seen_wall))
                 .then_with(|| a_addr.cmp(b_addr))
         });
-        // Pass 1: distinct netgroups, excluding lead's netgroup.
-        let mut used_ips: BTreeSet<IpAddr> = BTreeSet::from([lead.ip()]);
-        let mut used_groups: BTreeSet<NetGroup> = BTreeSet::from([lead_group]);
+        let mut chosen = Vec::with_capacity(max_candidates);
         Self::take_pass(
             &items,
-            &mut result,
-            max_total,
+            &mut chosen,
+            max_candidates,
             &mut used_ips,
             &mut used_groups,
             true,
         );
-        // Pass 2: distinct IPs only.
-        if result.len() < max_total {
+        if chosen.len() < max_candidates {
             Self::take_pass(
                 &items,
-                &mut result,
-                max_total,
+                &mut chosen,
+                max_candidates,
                 &mut used_ips,
                 &mut used_groups,
                 false,
             );
         }
-        result
+        chosen
     }
 
     pub(crate) fn record_success(&mut self, addr: SocketAddr, now_mono: u64, now_wall: u64) {
@@ -1048,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn select_helpers_starts_with_lead_and_bounded() {
+    fn select_helper_candidates_excludes_lead_and_existing_with_netgroup_diversity() {
         let mut pool = pool_with(&[
             "8.8.8.8:8333",
             "8.8.4.4:8333",
@@ -1062,12 +1066,14 @@ mod tests {
             "7.7.7.7:8333",
         ]);
         let lead = addr("8.8.8.8:8333");
-        let helpers = pool.select_helpers(lead, MONO, WALL, false, 99);
-        assert_eq!(helpers[0], lead);
-        assert!(helpers.len() <= TARGET_ACTIVE);
-        assert_eq!(helpers.iter().filter(|a| a.ip() == lead.ip()).count(), 1);
-        // Distinct netgroups preferred: 8.8.4.4 (same /16 as lead) is last resort.
-        assert_ne!(helpers.get(1), Some(&addr("8.8.4.4:8333")));
+        let existing = [addr("9.9.9.9:8333"), addr("1.1.1.1:8333")];
+        let helpers = pool.select_helper_candidates(lead, &existing, MONO, WALL, false, 6);
+        assert_eq!(helpers.len(), 6);
+        assert!(!helpers.contains(&lead));
+        assert!(!helpers.contains(&existing[0]));
+        assert!(!helpers.contains(&existing[1]));
+        // Distinct netgroups preferred: 8.8.4.4 (same /16 as lead) is excluded while 6 distinct /16s exist.
+        assert!(!helpers.contains(&addr("8.8.4.4:8333")));
     }
 
     #[test]

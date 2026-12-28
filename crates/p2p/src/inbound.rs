@@ -144,6 +144,10 @@ impl<M> InboundFramer<M> {
     pub const fn is_closed(&self) -> bool {
         matches!(self.state, State::Closed)
     }
+    /// True iff the framer is at a clean frame boundary with zero buffered or discarded state.
+    pub const fn is_idle(&self) -> bool {
+        matches!(self.state, State::Header { len: 0, .. })
+    }
     pub fn close(&mut self) {
         self.state = State::Closed;
     }

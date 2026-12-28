@@ -3,24 +3,27 @@
 
 pub(crate) mod window;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use subcoin_crypto::{ScriptVerifier, StreamChecksum};
 use subcoin_node::direct::{Query, Replay, Value};
-use subcoin_p2p::inbound::{CompleteFrame, FeedEvent, InboundError, InboundFramer};
+use subcoin_p2p::inbound::{CompleteFrame, FeedEvent, InboundError, InboundFramer, Reservation};
 use subcoin_p2p::message::{self, NetAddr};
 use subcoin_p2p::packets;
 use subcoin_p2p::session::{
-    FatalError, HANDSHAKE_TIMEOUT_SECS, InboundMessage, NODE_NONE, Network, Phase,
+    FatalError, HANDSHAKE_TIMEOUT_SECS, InboundMessage, MAX_PROTOCOL_MESSAGE_LENGTH, NODE_NONE,
+    Network, Phase,
 };
 use subcoin_p2p::sync::{
     BLOCK_TIMEOUT_SECS, BlockHash, BlockReceipt, DisconnectReason, HEADERS_TIMEOUT_SECS,
-    HeaderAdmission, HeaderLocator, InvReceipt, MSG_BLOCK, MSG_WITNESS_BLOCK, OrderedBody,
-    OutboundAction, PeerId, ReleaseOutcome, SchedulerConfig, SessionId, SyncScheduler,
-    ValidatedHeader,
+    HeaderAdmission, HeaderLocator, InvReceipt, InvVector, MIN_BLOCK_LEN, MSG_BLOCK,
+    MSG_WITNESS_BLOCK, OrderedBody, OutboundAction, PeerId, ReleaseOutcome, SchedulerConfig,
+    SessionId, SyncScheduler, ValidatedHeader,
 };
 use subcoin_p2p::wire;
 
@@ -42,12 +45,13 @@ impl std::fmt::Display for PeerError {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct ConnectOpts {
     pub(super) slot: usize,
     pub(super) ibd: bool,
     pub(super) learn_addrs: bool,
     pub(super) connect_timeout: Option<Duration>,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +62,7 @@ pub(crate) enum TipEvent {
     Headers,
 }
 
-const READ_CHUNK_LEN: usize = 8192;
+const READ_CHUNK_LEN: usize = 65_536;
 const TICK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const USER_AGENT: &[u8] = b"/subcoind:0.1/";
 
@@ -117,6 +121,7 @@ pub(crate) struct Peer {
     learned_addrs: Vec<subcoin_p2p::addr::AddrEntry>,
     addr_msgs_seen: usize,
     addr_entries_total: usize,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Peer {
@@ -151,15 +156,16 @@ impl Peer {
                 ibd,
                 learn_addrs,
                 connect_timeout: None,
+                cancel: None,
             },
         )
     }
 
-    /// Race up to `max_parallel.clamp(1, 4)` candidates concurrently and return
-    /// on the first clean handshake. Losing threads are detached: their
-    /// `Peer` (and nonce slot) is dropped when their handshake deadline ends.
-    /// `prefer_addrv2` maps to `learn_addrs` (sendaddrv2 before verack).
-    #[allow(clippy::type_complexity)]
+    /// Race up to `max_parallel.clamp(1, 4)` candidates concurrently in a scoped
+    /// thread group, returning on the first clean handshake or `stop` cancellation.
+    /// All losing workers are signalled and joined before returning so no nonce
+    /// leases outlive the call.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn connect_first_parallel(
         candidates: &[SocketAddr],
         height: u32,
@@ -168,19 +174,25 @@ impl Peer {
         network: Network,
         prefer_addrv2: bool,
         max_parallel: usize,
+        stop: &AtomicBool,
     ) -> (Option<(SocketAddr, Peer)>, Vec<(SocketAddr, PeerError)>) {
         let limit = max_parallel.clamp(1, 4);
-        if candidates.is_empty() {
+        if candidates.is_empty() || stop.load(Ordering::Acquire) {
             return (None, Vec::new());
         }
-        let (tx, rx) = std::sync::mpsc::channel::<(SocketAddr, Result<Peer, PeerError>)>();
-        let mut launched = 0usize;
-        let mut in_flight = 0usize;
+        let race_cancel = Arc::new(AtomicBool::new(false));
+        let mut winner: Option<(SocketAddr, Peer)> = None;
         let mut failures = Vec::new();
-        let spawn_next =
-            |launched: &mut usize,
-             in_flight: &mut usize,
-             tx: &std::sync::mpsc::Sender<(SocketAddr, Result<Peer, PeerError>)>| {
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<(SocketAddr, Result<Peer, PeerError>)>();
+            let mut launched = 0usize;
+            let mut in_flight = 0usize;
+            let spawn_next = |launched: &mut usize,
+                              in_flight: &mut usize,
+                              tx: &std::sync::mpsc::Sender<(
+                SocketAddr,
+                Result<Peer, PeerError>,
+            )>| {
                 if *launched >= candidates.len() || *in_flight >= limit {
                     return;
                 }
@@ -188,9 +200,14 @@ impl Peer {
                 let addr = candidates[idx];
                 let locator = locator.clone();
                 let tx = tx.clone();
+                let cancel = Arc::clone(&race_cancel);
                 *launched += 1;
                 *in_flight += 1;
-                std::thread::spawn(move || {
+                scope.spawn(move || {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = tx.send((addr, Err(PeerError::Transport("cancelled".into()))));
+                        return;
+                    }
                     let result = HeaderLocator::new(locator)
                         .map_err(|e| PeerError::Transport(format!("locator: {e:?}")))
                         .and_then(|loc| {
@@ -204,33 +221,58 @@ impl Peer {
                                     slot: idx,
                                     ibd: true,
                                     learn_addrs: prefer_addrv2,
-                                    connect_timeout: None,
+                                    connect_timeout: Some(Duration::from_secs(2)),
+                                    cancel: Some(cancel),
                                 },
                             )
                         });
                     let _ = tx.send((addr, result));
                 });
             };
-        for _ in 0..limit {
-            spawn_next(&mut launched, &mut in_flight, &tx);
-        }
-        while in_flight > 0 {
-            let Ok((addr, result)) = rx.recv() else { break };
-            in_flight -= 1;
-            match result {
-                Ok(peer) => {
-                    while let Ok((a, Err(e))) = rx.try_recv() {
-                        failures.push((a, e));
-                    }
-                    return (Some((addr, peer)), failures);
+            for _ in 0..limit {
+                spawn_next(&mut launched, &mut in_flight, &tx);
+            }
+            while in_flight > 0 {
+                if stop.load(Ordering::Acquire) {
+                    race_cancel.store(true, Ordering::Release);
+                    break;
                 }
-                Err(e) => {
-                    failures.push((addr, e));
-                    spawn_next(&mut launched, &mut in_flight, &tx);
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok((addr, result)) => {
+                        in_flight -= 1;
+                        match result {
+                            Ok(mut peer) => {
+                                peer.cancel = None;
+                                race_cancel.store(true, Ordering::Release);
+                                winner = Some((addr, peer));
+                                break;
+                            }
+                            Err(e) => {
+                                failures.push((addr, e));
+                                spawn_next(&mut launched, &mut in_flight, &tx);
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        }
-        (None, failures)
+            race_cancel.store(true, Ordering::Release);
+            drop(tx);
+            while let Ok((addr, res)) = rx.try_recv() {
+                match res {
+                    Ok(mut p) => {
+                        let _ = p.fail("race cancelled");
+                    }
+                    Err(e) => failures.push((addr, e)),
+                }
+            }
+        });
+        (winner, failures)
+    }
+
+    pub(crate) fn set_cancel(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.cancel = cancel;
     }
 
     fn connect_slot(
@@ -246,8 +288,12 @@ impl Peer {
             ibd,
             learn_addrs,
             connect_timeout,
+            cancel,
         } = opts;
         let t = |e: String| PeerError::Transport(e);
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(t("cancelled".into()));
+        }
         if addr.port() == 0 {
             return Err(t("nonzero port required".into()));
         }
@@ -312,6 +358,7 @@ impl Peer {
             learned_addrs: Vec::new(),
             addr_msgs_seen: 0,
             addr_entries_total: 0,
+            cancel,
         };
         peer.execute_action_err(connect_action, deadline)?;
         while peer.scheduler.peer_phase(id) != Some(Phase::Ready) {
@@ -989,7 +1036,19 @@ impl Peer {
         fatal_on_timeout: bool,
     ) -> Result<Option<CompleteFrame<SessionId>>, PeerError> {
         let mut buf = [0; READ_CHUNK_LEN];
+        let poll_slice = if self.cancel.is_some() {
+            Duration::from_millis(250)
+        } else {
+            TICK_POLL_INTERVAL
+        };
         loop {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                return Err(PeerError::Transport(self.fail("cancelled")));
+            }
             if !fatal_on_timeout && Instant::now() >= deadline {
                 return Ok(None);
             }
@@ -1000,7 +1059,7 @@ impl Peer {
                 Err(e) => return Err(PeerError::Transport(self.fail(e))),
             };
             self.stream
-                .set_read_timeout(Some(rem.min(TICK_POLL_INTERVAL)))
+                .set_read_timeout(Some(rem.min(poll_slice)))
                 .map_err(|e| PeerError::Transport(self.fail(format!("read timeout: {e}"))))?;
             // Stop at the next framing boundary, including the block prefix before allocation.
             let outside = self.scheduler.effective_reserved_bytes() as usize;
@@ -1082,6 +1141,285 @@ impl Peer {
             PeerError::Misbehavior(self.fail(format!("inbound frame error: {err:?}")))
         } else {
             PeerError::Transport(self.fail(format!("inbound frame error: {err:?}")))
+        }
+    }
+
+    pub(super) fn is_witness_block_eligible(
+        &mut self,
+        recent_header_tip: Option<u32>,
+        min_height: u32,
+    ) -> bool {
+        if let Some(tip) = recent_header_tip {
+            self.scheduler.set_recent_header_tip(Some(tip));
+        }
+        self.scheduler.is_peer_witness_eligible(self.id, min_height)
+    }
+
+    pub(super) fn clone_stream(&self) -> Result<TcpStream, PeerError> {
+        self.stream
+            .try_clone()
+            .map_err(|e| PeerError::Transport(format!("clone stream: {e}")))
+    }
+
+    pub(super) fn encode_getdata_frame(
+        network: Network,
+        hashes: &[BlockHash],
+    ) -> Result<Vec<u8>, PeerError> {
+        let items: Vec<InvVector> = hashes
+            .iter()
+            .map(|&hash| InvVector {
+                inv_type: MSG_WITNESS_BLOCK,
+                hash,
+            })
+            .collect();
+        let payload = packets::encode_getdata(&items)
+            .map_err(|e| PeerError::Transport(format!("encode getdata: {e:?}")))?;
+        let crypto = ScriptVerifier::new();
+        wire::encode_frame(network, CMD_GETDATA, &payload, &crypto)
+            .map_err(|e| PeerError::Transport(format!("encode frame: {e:?}")))
+    }
+
+    pub(super) fn write_all_stream(
+        stream: &Mutex<TcpStream>,
+        mut buf: &[u8],
+        timeout: Duration,
+    ) -> Result<(), PeerError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = stream
+            .lock()
+            .map_err(|_| PeerError::Transport("writer mutex poisoned".into()))?;
+        while !buf.is_empty() {
+            let rem = remaining(deadline).map_err(PeerError::Transport)?;
+            guard
+                .set_write_timeout(Some(rem))
+                .map_err(|e| PeerError::Transport(format!("write timeout: {e}")))?;
+            match guard.write(buf) {
+                Ok(0) => return Err(PeerError::Transport("peer disconnected".into())),
+                Ok(n) => {
+                    buf = buf
+                        .get(n..)
+                        .ok_or_else(|| PeerError::Transport("write length overflow".into()))?;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    return Err(PeerError::Transport("write timed out".into()));
+                }
+                Err(e) => return Err(PeerError::Transport(format!("write failed: {e}"))),
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_action_via_writer(
+        &mut self,
+        action: OutboundAction,
+        writer: &Mutex<TcpStream>,
+    ) -> Result<(), PeerError> {
+        let write_timeout = Duration::from_secs(5);
+        match action {
+            OutboundAction::Disconnect { reason, .. } => Err(classify_disconnect(
+                reason,
+                self.fail(format!("session disconnected: {reason:?}")),
+            )),
+            OutboundAction::SendPing { nonce, .. } => {
+                let payload = message::encode_ping(nonce);
+                let frame = wire::encode_frame(self.network, CMD_PING, &payload, &self.crypto)
+                    .map_err(|e| PeerError::Transport(self.fail(format!("encode ping: {e:?}"))))?;
+                Self::write_all_stream(writer, &frame, write_timeout)
+                    .map_err(|e| PeerError::Transport(self.fail(e.to_string())))
+            }
+            OutboundAction::SendPong { nonce, .. } => {
+                let payload = message::encode_pong(nonce);
+                let frame = wire::encode_frame(self.network, CMD_PONG, &payload, &self.crypto)
+                    .map_err(|e| PeerError::Transport(self.fail(format!("encode pong: {e:?}"))))?;
+                Self::write_all_stream(writer, &frame, write_timeout)
+                    .map_err(|e| PeerError::Transport(self.fail(e.to_string())))
+            }
+            other => {
+                let deadline = Instant::now() + write_timeout;
+                self.execute_action_err(other, deadline)
+            }
+        }
+    }
+
+    /// Reads the next streaming `block` or `notfound` frame using a synchronized
+    /// snapshot of `(global_reserved + control_reserve, allowed_hashes)` from `in_flight`
+    /// so `outside` covers every matched reservation plus worst-case peer/probe control
+    /// buffers within the 512 MiB aggregate cap. Returns `Ok(None)` on clean/requested stop.
+    pub(super) fn next_streaming_frame<T>(
+        &mut self,
+        global_reserved: &AtomicUsize,
+        control_reserve: usize,
+        in_flight: &Mutex<HashMap<BlockHash, T>>,
+        writer: &Mutex<TcpStream>,
+        stop_peer: &AtomicBool,
+        clean_stop: &AtomicBool,
+    ) -> Result<Option<CompleteFrame<SessionId>>, PeerError> {
+        const STREAM_POLL: Duration = Duration::from_millis(250);
+        let frame_cap = MAX_PROTOCOL_MESSAGE_LENGTH as usize;
+        let mut buf = [0u8; READ_CHUNK_LEN];
+        loop {
+            if stop_peer.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let (outside, allowed_hashes): (usize, Vec<BlockHash>) = {
+                let map = in_flight
+                    .lock()
+                    .map_err(|_| PeerError::Transport(self.fail("in_flight mutex poisoned")))?;
+                if clean_stop.load(Ordering::Acquire) && map.is_empty() {
+                    if self.framer.is_idle() {
+                        return Ok(None);
+                    }
+                    // Do not wait on a partial or discarding inbound frame during teardown; close the socket.
+                    return Err(PeerError::Transport(
+                        self.fail("partial frame buffered during teardown"),
+                    ));
+                }
+                let hashes = map.keys().copied().collect();
+                let reserved = global_reserved
+                    .load(Ordering::Acquire)
+                    .saturating_add(control_reserve);
+                (reserved, hashes)
+            };
+            let tick = self.scheduler.on_tick(self.elapsed_secs());
+            for action in tick.actions {
+                self.execute_action_via_writer(action, writer)?;
+            }
+            if let Some(event) = tick.events.first() {
+                return Err(PeerError::Transport(
+                    self.fail(format!("timeout: {event:?}")),
+                ));
+            }
+            self.stream
+                .set_read_timeout(Some(STREAM_POLL))
+                .map_err(|e| PeerError::Transport(self.fail(format!("read timeout: {e}"))))?;
+            let take = self.framer.read_allowance(outside, buf.len());
+            if take == 0 {
+                return Err(PeerError::Transport(
+                    self.fail("inbound read allowance exhausted"),
+                ));
+            }
+            let n = match self.stream.read(&mut buf[..take]) {
+                Ok(0) => return Err(PeerError::Transport(self.fail("peer disconnected"))),
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted | ErrorKind::TimedOut | ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(PeerError::Transport(self.fail(format!("read failed: {e}")))),
+            };
+            let now = self.elapsed_secs();
+            let sid = self.session_id;
+            let fed = self
+                .framer
+                .feed_scheduled(
+                    outside,
+                    &buf[..n],
+                    &self.crypto,
+                    |prefix| {
+                        if prefix.payload_len >= MIN_BLOCK_LEN
+                            && prefix.payload_len <= MAX_PROTOCOL_MESSAGE_LENGTH
+                            && allowed_hashes.contains(&prefix.hash)
+                        {
+                            Some(Reservation {
+                                reserved_bytes: frame_cap,
+                                meta: sid,
+                            })
+                        } else {
+                            None
+                        }
+                    },
+                    |chunk, last| self.discard_checksum.update(chunk, last),
+                )
+                .map_err(|err| self.handle_inbound_error_err(err, now))?;
+            if fed.consumed != n {
+                return Err(PeerError::Transport(self.fail("partial frame consumption")));
+            }
+            match fed.event {
+                FeedEvent::Frame(frame) => {
+                    if self.learn_addrs
+                        && (frame.command == CMD_ADDR || frame.command == CMD_ADDRV2)
+                    {
+                        self.handle_addr_frame(&frame)?;
+                        continue;
+                    }
+                    if frame.command == CMD_BLOCK || frame.command == CMD_NOTFOUND {
+                        if frame.command == CMD_BLOCK {
+                            self.scheduler.record_peer_activity(self.id, sid, now);
+                        }
+                        return Ok(Some(frame));
+                    }
+                    let action = match frame.command {
+                        CMD_PING => {
+                            self.scheduler
+                                .on_ping_payload(self.id, sid, now, &frame.payload)
+                        }
+                        CMD_PONG => {
+                            self.scheduler
+                                .on_pong_payload(self.id, sid, now, &frame.payload)
+                        }
+                        CMD_VERSION => {
+                            self.scheduler
+                                .on_version_payload(self.id, sid, now, &frame.payload)
+                        }
+                        CMD_VERACK => self.scheduler.on_deferred_or_unknown(
+                            self.id,
+                            sid,
+                            now,
+                            InboundMessage::Verack {
+                                payload_len: frame.payload.len(),
+                            },
+                        ),
+                        CMD_INV => {
+                            let items = packets::decode_inv(&frame.payload).map_err(|e| {
+                                PeerError::Misbehavior(
+                                    self.fail(format!("invalid inventory: {e:?}")),
+                                )
+                            })?;
+                            match self.scheduler.on_inv(self.id, sid, now, &items) {
+                                InvReceipt::Disconnected { action } => Some(action),
+                                _ => None,
+                            }
+                        }
+                        CMD_HEADERS => self.scheduler.on_headers_payload(
+                            self.id,
+                            sid,
+                            now,
+                            &frame.payload,
+                            |_| HeaderAdmission::Deferred,
+                        ),
+                        other => self.scheduler.on_deferred_or_unknown(
+                            self.id,
+                            sid,
+                            now,
+                            classify_non_session(other),
+                        ),
+                    };
+                    if let Some(a) = action {
+                        self.execute_action_via_writer(a, writer)?;
+                    }
+                }
+                FeedEvent::DiscardedBlock => {
+                    if let Some(action) = self.scheduler.on_deferred_or_unknown(
+                        self.id,
+                        sid,
+                        now,
+                        InboundMessage::Block,
+                    ) {
+                        self.execute_action_via_writer(action, writer)?;
+                    }
+                }
+                FeedEvent::Backpressure(reason) => {
+                    return Err(PeerError::Transport(
+                        self.fail(format!("inbound backpressure: {reason:?}")),
+                    ));
+                }
+                FeedEvent::NeedMore => {}
+            }
         }
     }
 
@@ -2258,14 +2596,15 @@ mod tests {
             dead.push(l.local_addr().unwrap());
             drop(l);
         }
-        // Slow: accepts, sleeps 2s, then handshakes.
+        // Slow: accepts, sleeps 2s, then drains until client cancels/closes.
         let slow_l = TcpListener::bind("127.0.0.1:0").unwrap();
         let slow_addr = slow_l.local_addr().unwrap();
         let slow_srv = thread::spawn(move || {
             let (mut s, _) = slow_l.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
             thread::sleep(Duration::from_secs(2));
-            server_handshake(&mut s, NODE_NETWORK | NODE_WITNESS, &ScriptVerifier::new());
-            let _ = s.read(&mut [0u8; 1]);
+            let mut buf = [0u8; 256];
+            while s.read(&mut buf).unwrap_or(0) > 0 {}
         });
         // Fast loopback mock.
         let fast_l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2279,6 +2618,7 @@ mod tests {
         candidates.push(slow_addr);
         candidates.push(fast_addr);
         let start = Instant::now();
+        let stop = AtomicBool::new(false);
         let (winner, failures) = Peer::connect_first_parallel(
             &candidates,
             0,
@@ -2287,6 +2627,7 @@ mod tests {
             Network::Regtest,
             false,
             4,
+            &stop,
         );
         assert!(
             start.elapsed() < Duration::from_secs(2),

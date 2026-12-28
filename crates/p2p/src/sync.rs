@@ -1291,6 +1291,38 @@ impl SyncScheduler {
         }
     }
 
+    /// Refreshes a ready peer's idle-ping deadline after validated streaming activity
+    /// without clearing any already-outstanding `pending_ping` deadline.
+    pub fn record_peer_activity(&mut self, peer_id: PeerId, session_id: SessionId, now: u64) {
+        if let Some(p_idx) = self.active_peer_index(peer_id, session_id)
+            && let Some(peer) = self.peers.get_mut(p_idx)
+            && peer.session.is_ready()
+        {
+            peer.idle_deadline = now.saturating_add(IDLE_PING_SECS);
+        }
+    }
+
+    /// True iff `peer_id` is `Ready` and passes the verified witness/history eligibility
+    /// predicate (`crate::budget::eligible`) for block `height`.
+    pub fn is_peer_witness_eligible(&self, peer_id: PeerId, height: u32) -> bool {
+        let Some(peer) = self.peers.iter().find(|p| p.id == peer_id) else {
+            return false;
+        };
+        let Some(ready) = peer.session.as_ready() else {
+            return false;
+        };
+        let services = ready.peer_services();
+        crate::budget::eligible(
+            witness_request(services, true, true)
+                == WitnessRequestDecision::RequestInvType(MSG_WITNESS_BLOCK),
+            services & NODE_NETWORK != 0,
+            services & NODE_NETWORK_LIMITED != 0,
+            self.config.ibd,
+            self.recent_header_tip,
+            height,
+        )
+    }
+
     /// One token per consumer. The last matching release frees the shared payload.
     pub fn release_body(&mut self, token: Token, bytes: u32) -> ReleaseOutcome {
         self.transfers.release(token, bytes)
@@ -2857,5 +2889,43 @@ mod tests {
         assert_eq!(sched.body_reserved_bytes(), 0);
         assert_eq!(sched.pending_target_count(), 2);
         assert_invariants(&sched);
+    }
+
+    #[test]
+    fn record_peer_activity_prevents_idle_ping_during_sustained_stream_without_clearing_pong() {
+        let mut sched = online_scheduler(true);
+        let p = PeerId(1);
+        sched.add_peer(p).unwrap();
+        let now = 1_000;
+        let sid = connect_ready_peer(&mut sched, p, now, 10, PROTO_VERSION);
+
+        // Sustained activity every 30s past 240s (> 2 * IDLE_PING_SECS) must not trigger ping.
+        for step in 1..=8 {
+            let t = now + step * 30;
+            sched.record_peer_activity(p, sid, t);
+            let tick = sched.on_tick(t);
+            assert!(
+                tick.actions.is_empty(),
+                "unexpected idle ping during active stream at t={t}: {:?}",
+                tick.actions
+            );
+        }
+
+        // Once genuinely idle past IDLE_PING_SECS, ping fires and later activity does NOT clear pending_ping.
+        let idle_at = now + 240 + IDLE_PING_SECS;
+        let ping_tick = sched.on_tick(idle_at);
+        assert!(matches!(
+            ping_tick.actions.as_slice(),
+            [OutboundAction::SendPing { .. }]
+        ));
+        sched.record_peer_activity(p, sid, idle_at + 10);
+        let timeout_tick = sched.on_tick(idle_at + PONG_TIMEOUT_SECS);
+        assert!(matches!(
+            timeout_tick.actions.as_slice(),
+            [OutboundAction::Disconnect {
+                reason: DisconnectReason::PongTimeout,
+                ..
+            }]
+        ));
     }
 }

@@ -1,6 +1,7 @@
 //! Refill a missing prefix from one explicitly configured peer:
 //! loopback-only on regtest, explicit address on mainnet.
 use crate::peer::Peer;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{net::SocketAddr, path::Path};
 use subcoin_node::Result;
 use subcoin_node::direct::{
@@ -42,9 +43,18 @@ pub(super) fn restore_streaming(
     addr: SocketAddr,
     now: u64,
     network: Network,
+    stop: &AtomicBool,
 ) -> Result<subcoin_node::direct::Admission<()>> {
     with_source(addr, now, network, |read| {
-        chain.restore_streaming(read, now)
+        chain.restore_streaming(
+            |height, hash| {
+                if stop.load(Ordering::Acquire) {
+                    return Err("stopping".into());
+                }
+                read(height, hash)
+            },
+            now,
+        )
     })
 }
 

@@ -1,22 +1,26 @@
-//! Bounded parallel downloads of one locally admitted header page.
+//! Continuous streaming multi-peer block downloader over a validated header sweep.
 //!
-//! `DownloadPool` keeps helper sessions alive across pages. Its pipelined
-//! downloader shares one global in-flight window instead of a wave barrier:
-//! per-peer workers prefetch while the consumer admits consecutive blocks.
+//! `DownloadPool` keeps clean helper sessions alive across sweeps. During download,
+//! each live peer runs full-duplex (separate writer and reader threads) with a
+//! sliding `getdata` window (`<= 16` in flight), delivering each block as soon as
+//! its frame finishes while replacing dead or slow peers mid-stream.
 
 use super::{
     BLOCK_TIMEOUT_SECS, BlockHash, BlockReceipt, CMD_NOTFOUND, Duration, HeaderAdmission,
     HeaderLocator, MSG_BLOCK, MSG_WITNESS_BLOCK, Network, OrderedBody, Peer, PeerError, Phase,
     ReleaseOutcome, SocketAddr, Target, ValidatedHeader, packets,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 use subcoin_p2p::session::{MAX_PROTOCOL_MESSAGE_LENGTH, MAX_SESSIONS};
-use subcoin_p2p::sync::{InvVector, MAX_BODY_RESERVED_BYTES, MAX_INV_SZ, MIN_BLOCK_LEN};
+use subcoin_p2p::sync::{
+    InvVector, MAX_BODY_RESERVED_BYTES, MAX_HEADERS_RESULTS, MAX_INV_SZ, MIN_BLOCK_LEN,
+};
 
 const FRAME: usize = MAX_PROTOCOL_MESSAGE_LENGTH as usize;
 const SERVE_OVERHEAD: usize =
@@ -32,16 +36,72 @@ pub const MAX_HELPERS: usize = 7;
 pub const MAX_IN_FLIGHT_BLOCKS: usize = 128;
 /// Per-peer in-flight cap matching `MAX_BLOCKS_IN_TRANSIT_PER_PEER`.
 pub const MAX_IN_FLIGHT_PER_PEER: usize = 16;
-/// Default per-block stall timeout for `download_pipelined`.
+/// Refill threshold per peer so active sockets maintain `12..=16` in-flight blocks.
+const REFILL_LOW_WATER: usize = 12;
+/// Out-of-order received block cap (jointly bounded with `MAX_BODY_RESERVED_BYTES`).
+const MAX_OOO_BUFFERED_BLOCKS: usize = 512;
+/// Default peer idle-stall timeout before eviction and mid-stream replacement.
 pub const PIPELINE_STALL_SECS: u64 = 10;
-/// Bounded connect + header-check budget for helper sessions so dead DNS-seed
-/// IPs do not stall page transitions.
-const HELPER_ATTACH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Delay before speculatively hedging a head-of-line block onto a second peer.
+const HEAD_HEDGE_SECS: u64 = 4;
+/// Interval and warmup for mid-stream slow-peer eviction during IBD.
+const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const SLOW_WARMUP: Duration = Duration::from_secs(15);
+const SLOW_MEDIAN_MIN_BYTES: usize = 512 * 1024;
+/// Coordinator poll interval for ticks, stall checks, and non-blocking consumer pumping.
+const COORD_TICK: Duration = Duration::from_millis(100);
+/// Bounded connect and header-check budgets for helper probes.
+const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const HELPER_HEADERS_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_COOLDOWN: Duration = Duration::from_secs(2);
+const MAX_CONCURRENT_PROBES: usize = 4;
+const TARGET_TOTAL_PEERS: usize = 1 + MAX_HELPERS;
+/// Worst-case concurrent framers (`8` streaming peers + `4` background probes = `12`).
+const MAX_CONCURRENT_FRAMERS: usize = TARGET_TOTAL_PEERS + MAX_CONCURRENT_PROBES;
+/// Reserve `1 * FRAME` per other concurrent framer so `STREAM_BODY_CAP_BYTES + 12 * FRAME <= MAX_BODY_RESERVED_BYTES < 512 MiB`.
+const OTHER_FRAMERS_CONTROL_RESERVE: usize = (MAX_CONCURRENT_FRAMERS - 1) * FRAME;
+const STREAM_BODY_CAP_BYTES: usize =
+    (MAX_BODY_RESERVED_BYTES as usize) - MAX_CONCURRENT_FRAMERS * FRAME;
+const _: () = assert!(
+    STREAM_BODY_CAP_BYTES + MAX_CONCURRENT_FRAMERS * FRAME <= MAX_BODY_RESERVED_BYTES as usize
+);
 
 type Batch = Vec<(OrderedBody, Vec<u8>)>;
+type BlockItem = (SocketAddr, [u8; 80], BlockHash, u32, Vec<u8>);
+type QueuedBlock = (SocketAddr, [u8; 80], BlockHash, u32, Vec<u8>, ByteCharge);
+type AssignItem = (usize, BlockHash, usize, ByteCharge);
+type InFlightMap = Arc<Mutex<HashMap<BlockHash, (usize, usize, ByteCharge)>>>;
+type ShutdownFn = Box<dyn Fn() + Send>;
+
+/// Validated contiguous header sweep produced by `HeaderChain` (independent of `Peer::admitted`).
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedSweep {
+    pub targets: Vec<Target>,
+    pub tip_height: u32,
+    pub parent: BlockHash,
+}
+
+/// Live pool integration callbacks invoked by the streaming coordinator mid-sweep.
+pub(crate) trait PoolCallbacks {
+    fn select_candidates(&mut self, exclude: &[SocketAddr], need: usize) -> Vec<SocketAddr>;
+    fn on_peer_failure(&mut self, addr: SocketAddr, err: &PeerError);
+    fn on_peer_success(&mut self, addr: SocketAddr);
+    fn on_connected_count(&mut self, count: u32);
+}
+
+pub(crate) struct NoopCallbacks;
+
+impl PoolCallbacks for NoopCallbacks {
+    fn select_candidates(&mut self, _exclude: &[SocketAddr], _need: usize) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+    fn on_peer_failure(&mut self, _addr: SocketAddr, _err: &PeerError) {}
+    fn on_peer_success(&mut self, _addr: SocketAddr) {}
+    fn on_connected_count(&mut self, _count: u32) {}
+}
 
 /// In-flight blocks that fit in the remaining body reservation, capped at
-/// `MAX_IN_FLIGHT_BLOCKS`. At 4,000,000 bytes each: 128 * 4,000,000 < 511 MiB body cap.
+/// `MAX_IN_FLIGHT_BLOCKS`.
 pub fn credit_bounded_max_in_flight(reserved_bytes: u32) -> usize {
     let cap = MAX_BODY_RESERVED_BYTES as usize;
     if reserved_bytes as usize >= cap {
@@ -70,40 +130,51 @@ fn record_peer_failure(result: &mut DownloadOutcome, addr: SocketAddr, err: Peer
     }
 }
 
-pub(crate) type FetchFn<'a> =
-    Box<dyn FnMut(&[usize]) -> Result<Vec<(usize, Vec<u8>)>, PeerError> + Send + 'a>;
-
-pub(crate) struct Source<'a> {
-    addr: SocketAddr,
-    fetch: FetchFn<'a>,
-}
-
-pub(crate) struct PipelineOutcome {
-    failures: Vec<(SocketAddr, PeerError)>,
-    failed_source: Option<(SocketAddr, PeerError)>,
-    admit_error: Option<String>,
-}
-
-/// RAII byte charge against the shared `external_queued_bytes` counter so
-/// every queued block releases its exact reservation on commit, error, or drop.
-struct CreditGuard {
-    queued: Arc<AtomicUsize>,
+/// Single-owner RAII charge against the global `MAX_BODY_RESERVED_BYTES` receive budget.
+///
+/// Created on assignment, shrunk from `FRAME` to `payload.len()` on block completion,
+/// moved through the OOO buffer and consumer handoff, and released only on commit or
+/// after the owning peer's socket and `InboundFramer` are dropped.
+pub(crate) struct ByteCharge {
+    global: Arc<AtomicUsize>,
     bytes: usize,
 }
 
-impl CreditGuard {
-    fn new(queued: &Arc<AtomicUsize>, bytes: usize) -> Self {
-        queued.fetch_add(bytes, Ordering::AcqRel);
-        Self {
-            queued: Arc::clone(queued),
-            bytes,
+impl ByteCharge {
+    fn try_new(global: &Arc<AtomicUsize>, bytes: usize, cap: usize) -> Option<Self> {
+        let mut cur = global.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > cap {
+                return None;
+            }
+            match global.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        global: Arc::clone(global),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn shrink_to(&mut self, new_bytes: usize) {
+        if new_bytes < self.bytes {
+            let freed = self.bytes - new_bytes;
+            self.bytes = new_bytes;
+            self.global.fetch_sub(freed, Ordering::AcqRel);
         }
     }
 }
 
-impl Drop for CreditGuard {
+impl Drop for ByteCharge {
     fn drop(&mut self) {
-        self.queued.fetch_sub(self.bytes, Ordering::AcqRel);
+        if self.bytes > 0 {
+            self.global.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.bytes = 0;
+        }
     }
 }
 
@@ -115,366 +186,1008 @@ impl Drop for ConsumerExitGuard {
     }
 }
 
-/// Continuous, credit-bounded pipelined downloader over `sources` (indices `0..count`).
-/// Workers fetch assigned mini-batches (`1..=per_peer_max` blocks per `getdata` RTT) while
-/// the consumer admits consecutive completions from the ordered `BTreeMap` buffer concurrently.
-/// Stalled or failed blocks are reassigned to healthy peers without blocking fast peers.
-/// Enforces BOTH the global slot cap (`max_in_flight`) AND the shared `MAX_BODY_RESERVED_BYTES`
-/// cap including `external_queued_bytes` held by any downstream decoupled validation queue.
-#[cfg(test)]
-fn run_continuous_pipeline<'a, A>(
-    sources: Vec<Source<'a>>,
-    count: usize,
+#[derive(Clone, Copy)]
+struct StreamConfig {
     max_in_flight: usize,
     per_peer_max: usize,
-    stall: Duration,
-    admit: A,
-) -> (Vec<Source<'a>>, PipelineOutcome)
-where
-    A: FnMut(SocketAddr, usize, Vec<u8>) -> Result<(), String>,
-{
-    let zero_queue = Arc::new(AtomicUsize::new(0));
-    let never_stopped = Arc::new(AtomicBool::new(false));
-    run_continuous_pipeline_bounded(
-        sources,
-        count,
-        max_in_flight,
-        per_peer_max,
-        stall,
-        &zero_queue,
-        &never_stopped,
-        admit,
-    )
+    refill_low_water: usize,
+    max_ooo_buffered: usize,
+    cap_bytes: usize,
+    stall_timeout: Duration,
+    hedge_timeout: Duration,
+    slow_check_interval: Duration,
+    slow_warmup: Duration,
+    ibd: bool,
+    target_peers: usize,
+}
+
+struct ActiveWorker<'scope> {
+    slot: usize,
+    addr: SocketAddr,
+    cmd_tx: Option<mpsc::Sender<Vec<AssignItem>>>,
+    writer_handle: Option<thread::ScopedJoinHandle<'scope, ()>>,
+    stop_peer: Arc<AtomicBool>,
+    clean_stop: Arc<AtomicBool>,
+    shutdown: ShutdownFn,
+    assigned: BTreeMap<usize, (usize, Instant)>,
+    last_block_at: Instant,
+    joined_at: Instant,
+    window_bytes: usize,
+    total_bytes: usize,
+    is_lead: bool,
+    evicted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InFlightAttempt {
+    slot: usize,
+    attempt: usize,
+    sent_at: Instant,
+}
+
+enum WorkerEvent {
+    Block {
+        slot: usize,
+        idx: usize,
+        attempt: usize,
+        addr: SocketAddr,
+        payload: Vec<u8>,
+        charge: ByteCharge,
+    },
+    Dead {
+        slot: usize,
+        addr: SocketAddr,
+        err: Option<PeerError>,
+    },
+    Stopped {
+        slot: usize,
+        peer: Box<Peer>,
+    },
+    ProbeOk {
+        addr: SocketAddr,
+        peer: Box<Peer>,
+    },
+    ProbeErr {
+        addr: SocketAddr,
+        err: PeerError,
+    },
+}
+
+struct StreamOutcome {
+    failures: Vec<(SocketAddr, PeerError)>,
+    failed_source: Option<(SocketAddr, PeerError)>,
+    admit_error: Option<String>,
+    helper_successes: Vec<SocketAddr>,
+    returned_peers: Vec<(bool, Peer)>,
+}
+
+fn spawn_real_peer<'scope, 'env>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    slot: usize,
+    peer: Peer,
+    is_lead: bool,
+    ev_tx: mpsc::Sender<WorkerEvent>,
+    global_reserved: Arc<AtomicUsize>,
+) -> Result<ActiveWorker<'scope>, Box<(Peer, PeerError)>> {
+    let addr = peer.addr;
+    let network = peer.network;
+    let writer_stream = match peer.clone_stream() {
+        Ok(s) => s,
+        Err(e) => return Err(Box::new((peer, e))),
+    };
+    let shutdown_stream = match peer.clone_stream() {
+        Ok(s) => s,
+        Err(e) => return Err(Box::new((peer, e))),
+    };
+    let shutdown_for_writer = match peer.clone_stream() {
+        Ok(s) => s,
+        Err(e) => return Err(Box::new((peer, e))),
+    };
+
+    let writer_arc = Arc::new(Mutex::new(writer_stream));
+    let writer_for_reader = Arc::clone(&writer_arc);
+    let in_flight: InFlightMap = Arc::new(Mutex::new(HashMap::new()));
+    let in_flight_writer = Arc::clone(&in_flight);
+    let stop_peer = Arc::new(AtomicBool::new(false));
+    let stop_writer = Arc::clone(&stop_peer);
+    let stop_reader = Arc::clone(&stop_peer);
+    let clean_stop = Arc::new(AtomicBool::new(false));
+    let clean_reader = Arc::clone(&clean_stop);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<AssignItem>>();
+
+    let writer_handle = scope.spawn(move || {
+        while let Ok(items) = cmd_rx.recv() {
+            if stop_writer.load(Ordering::Acquire) {
+                drop(items);
+                break;
+            }
+            if items.is_empty() {
+                continue;
+            }
+            let mut hashes = Vec::with_capacity(items.len());
+            {
+                let Ok(mut map) = in_flight_writer.lock() else {
+                    break;
+                };
+                for (idx, hash, attempt, charge) in items {
+                    hashes.push(hash);
+                    map.insert(hash, (idx, attempt, charge));
+                }
+            }
+            let frame = match Peer::encode_getdata_frame(network, &hashes) {
+                Ok(f) => f,
+                Err(_) => {
+                    stop_writer.store(true, Ordering::Release);
+                    let _ = shutdown_for_writer.shutdown(Shutdown::Both);
+                    break;
+                }
+            };
+            if Peer::write_all_stream(&writer_arc, &frame, Duration::from_secs(5)).is_err() {
+                stop_writer.store(true, Ordering::Release);
+                let _ = shutdown_for_writer.shutdown(Shutdown::Both);
+                break;
+            }
+        }
+    });
+
+    scope.spawn(move || {
+        let mut peer = peer;
+        let exit_err: Option<PeerError>;
+        loop {
+            match peer.next_streaming_frame(
+                &global_reserved,
+                OTHER_FRAMERS_CONTROL_RESERVE,
+                &in_flight,
+                &writer_for_reader,
+                &stop_reader,
+                &clean_reader,
+            ) {
+                Ok(Some(frame)) => {
+                    if frame.command == CMD_NOTFOUND {
+                        match packets::decode_inv(&frame.payload) {
+                            Ok(items) => {
+                                let matched = {
+                                    let Ok(map) = in_flight.lock() else {
+                                        exit_err =
+                                            Some(PeerError::Transport("in_flight poisoned".into()));
+                                        break;
+                                    };
+                                    items.iter().any(|v| {
+                                        matches!(v.inv_type, MSG_WITNESS_BLOCK | MSG_BLOCK)
+                                            && map.contains_key(&v.hash)
+                                    })
+                                };
+                                if matched {
+                                    exit_err =
+                                        Some(PeerError::Transport(peer.fail("block not found")));
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                exit_err = Some(PeerError::Misbehavior(
+                                    peer.fail(format!("invalid notfound: {e:?}")),
+                                ));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(info) = frame.block else {
+                        exit_err = Some(PeerError::Transport(peer.fail("missing block metadata")));
+                        break;
+                    };
+                    let entry = {
+                        let Ok(mut map) = in_flight.lock() else {
+                            exit_err = Some(PeerError::Transport("in_flight poisoned".into()));
+                            break;
+                        };
+                        map.remove(&info.hash)
+                    };
+                    if let Some((idx, attempt, mut charge)) = entry {
+                        charge.shrink_to(frame.payload.len());
+                        if ev_tx
+                            .send(WorkerEvent::Block {
+                                slot,
+                                idx,
+                                attempt,
+                                addr,
+                                payload: frame.payload,
+                                charge,
+                            })
+                            .is_err()
+                        {
+                            exit_err = None;
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    exit_err = None;
+                    break;
+                }
+                Err(e) => {
+                    exit_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let is_clean = exit_err.is_none()
+            && clean_reader.load(Ordering::Acquire)
+            && !stop_reader.load(Ordering::Acquire)
+            && in_flight.lock().is_ok_and(|m| m.is_empty())
+            && peer.scheduler.peer_phase(peer.id) == Some(Phase::Ready);
+        if is_clean {
+            let _ = ev_tx.send(WorkerEvent::Stopped {
+                slot,
+                peer: Box::new(peer),
+            });
+        } else {
+            stop_reader.store(true, Ordering::Release);
+            let _ = peer.fail("streaming worker closed");
+            // Drop socket, framer, and in-flight charges BEFORE reporting Dead so
+            // freed nonces and receive credits reflect actual resource destruction.
+            drop(peer);
+            if let Ok(mut map) = in_flight.lock() {
+                map.clear();
+            }
+            drop(in_flight);
+            let _ = ev_tx.send(WorkerEvent::Dead {
+                slot,
+                addr,
+                err: exit_err,
+            });
+        }
+    });
+
+    let now = Instant::now();
+    Ok(ActiveWorker {
+        slot,
+        addr,
+        cmd_tx: Some(cmd_tx),
+        writer_handle: Some(writer_handle),
+        stop_peer,
+        clean_stop,
+        shutdown: Box::new(move || {
+            let _ = shutdown_stream.shutdown(Shutdown::Both);
+        }),
+        assigned: BTreeMap::new(),
+        last_block_at: now,
+        joined_at: now,
+        window_bytes: 0,
+        total_bytes: 0,
+        is_lead,
+        evicted: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_continuous_pipeline_bounded<'a, A>(
-    mut sources: Vec<Source<'a>>,
-    count: usize,
-    max_in_flight: usize,
-    per_peer_max: usize,
-    stall: Duration,
-    external_queued_bytes: &Arc<AtomicUsize>,
+fn run_streaming_coordinator<'scope, 'env, C, F>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    targets: &'env [Target],
+    initial_workers: Vec<ActiveWorker<'scope>>,
+    initial_next_slot: usize,
+    ev_tx: mpsc::Sender<WorkerEvent>,
+    ev_rx: mpsc::Receiver<WorkerEvent>,
+    global_reserved: Arc<AtomicUsize>,
+    consumer_tx: mpsc::SyncSender<QueuedBlock>,
     consumer_stopped: &Arc<AtomicBool>,
-    mut admit: A,
-) -> (Vec<Source<'a>>, PipelineOutcome)
+    stop: &AtomicBool,
+    cfg: StreamConfig,
+    callbacks: &mut C,
+    mut spawn_probe: F,
+) -> StreamOutcome
 where
-    A: FnMut(SocketAddr, usize, Vec<u8>) -> Result<(), String>,
+    C: PoolCallbacks,
+    F: FnMut(
+        &'scope thread::Scope<'scope, 'env>,
+        SocketAddr,
+        usize,
+        mpsc::Sender<WorkerEvent>,
+        Arc<AtomicBool>,
+    ),
 {
-    let mut outcome = PipelineOutcome {
+    let count = targets.len();
+    let mut outcome = StreamOutcome {
         failures: Vec::new(),
         failed_source: None,
         admit_error: None,
+        helper_successes: Vec::new(),
+        returned_peers: Vec::new(),
     };
-    if count == 0 || sources.is_empty() || max_in_flight == 0 || per_peer_max == 0 {
-        return (sources, outcome);
+    if count == 0 {
+        return outcome;
     }
-    let num_sources = sources.len();
-    let first_addr = sources[0].addr;
-    thread::scope(|scope| {
-        let (comp_tx, comp_rx) = mpsc::channel::<(
-            usize,
-            usize,
-            Vec<usize>,
-            SocketAddr,
-            Result<Vec<(usize, Vec<u8>)>, PeerError>,
-        )>();
-        let mut assign_txs = Vec::new();
-        for (src_idx, source) in sources.iter_mut().enumerate() {
-            let (tx, rx) = mpsc::channel::<(usize, Vec<usize>)>();
-            assign_txs.push(tx);
-            let comp_tx = comp_tx.clone();
-            let fetch = &mut source.fetch;
-            let addr = source.addr;
-            scope.spawn(move || {
-                while let Ok((attempt, idxs)) = rx.recv() {
-                    let result = fetch(&idxs);
-                    if comp_tx
-                        .send((src_idx, attempt, idxs, addr, result))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(comp_tx);
 
-        let mut buffer: BTreeMap<usize, (SocketAddr, Vec<u8>)> = BTreeMap::new();
-        let mut buffered_bytes: usize = 0;
-        // idx -> (attempt, deadline, src_idx)
-        let mut in_flight: BTreeMap<usize, (usize, Instant, usize)> = BTreeMap::new();
-        let mut gens: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut pending: Vec<usize> = (0..count).collect();
-        let mut busy_src = vec![false; num_sources];
-        let mut worker_in_flight = vec![0usize; num_sources];
-        let mut dead = vec![false; num_sources];
-        let mut next_admit = 0usize;
-        let mut rr = 0usize;
+    let first_addr = initial_workers
+        .first()
+        .map(|w| w.addr)
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let lead_slot = initial_workers.iter().find(|w| w.is_lead).map(|w| w.slot);
+    let max_seen_slot = initial_workers
+        .iter()
+        .map(|w| w.slot.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let mut next_slot = initial_next_slot.max(max_seen_slot);
+    let mut active: BTreeMap<usize, ActiveWorker<'scope>> =
+        initial_workers.into_iter().map(|w| (w.slot, w)).collect();
+    let mut exiting_slots = 0usize;
+    let mut probing: BTreeSet<SocketAddr> = BTreeSet::new();
+    let probe_cancel = Arc::new(AtomicBool::new(false));
+    let mut last_probe_attempt: Option<Instant> = None;
+    let mut last_slow_check = Instant::now();
 
-        let pick_idle = |rr: &mut usize,
-                         dead: &[bool],
-                         busy: &[bool],
-                         exclude: Option<usize>|
-         -> Option<usize> {
-            for step in 0..num_sources {
-                let i = (*rr + step) % num_sources;
-                if Some(i) == exclude || dead[i] || busy[i] {
-                    continue;
-                }
-                *rr = (i + 1) % num_sources;
-                return Some(i);
-            }
-            None
-        };
+    let mut pending: BTreeSet<usize> = (0..count).collect();
+    let mut avoid_peer: HashMap<usize, usize> = HashMap::new();
+    let mut in_flight_global: HashMap<usize, Vec<InFlightAttempt>> = HashMap::new();
+    let mut gens: HashMap<usize, usize> = HashMap::new();
+    let mut buffer: BTreeMap<usize, (SocketAddr, Vec<u8>, ByteCharge)> = BTreeMap::new();
+    let mut pending_handoff: VecDeque<QueuedBlock> = VecDeque::new();
+    let mut next_admit = 0usize;
 
-        let dispatch = |pending: &mut Vec<usize>,
-                        in_flight: &mut BTreeMap<usize, (usize, Instant, usize)>,
-                        gens: &mut BTreeMap<usize, usize>,
-                        busy_src: &mut [bool],
-                        worker_in_flight: &mut [usize],
-                        buffered_count: usize,
-                        buffered_bytes: usize,
-                        dead: &[bool],
-                        rr: &mut usize,
-                        assign_txs: &[mpsc::Sender<(usize, Vec<usize>)>]| {
-            let cap_bytes = MAX_BODY_RESERVED_BYTES as usize;
-            loop {
-                // Enforce both slot cap AND shared byte cap across all peers,
-                // out-of-order retained bodies, and downstream queued batches.
-                let active_in_flight = worker_in_flight.iter().sum::<usize>();
-                let active_credits = active_in_flight + buffered_count;
-                let reserved_bytes = active_in_flight
-                    .saturating_mul(FRAME)
-                    .saturating_add(buffered_bytes)
-                    .saturating_add(external_queued_bytes.load(Ordering::Acquire));
-                let byte_slots = cap_bytes.saturating_sub(reserved_bytes) / FRAME;
-                if active_credits >= max_in_flight || byte_slots == 0 || pending.is_empty() {
+    callbacks.on_connected_count(active.len() as u32);
+
+    let pump_handoff = |pending_handoff: &mut VecDeque<QueuedBlock>,
+                        consumer_tx: &mpsc::SyncSender<QueuedBlock>,
+                        consumer_stopped: &Arc<AtomicBool>|
+     -> Result<(), String> {
+        while let Some(item) = pending_handoff.pop_front() {
+            match consumer_tx.try_send(item) {
+                Ok(()) => {}
+                Err(TrySendError::Full(item)) => {
+                    pending_handoff.push_front(item);
                     break;
                 }
-                let Some(src) = pick_idle(rr, dead, busy_src, None) else {
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err("batch consumer stopped".into());
+                }
+            }
+        }
+        if consumer_stopped.load(Ordering::Acquire) {
+            return Err("batch consumer stopped".into());
+        }
+        Ok(())
+    };
+
+    let evict_worker = |slot: usize,
+                        reason: PeerError,
+                        active: &mut BTreeMap<usize, ActiveWorker<'scope>>,
+                        exiting_slots: &mut usize,
+                        in_flight_global: &mut HashMap<usize, Vec<InFlightAttempt>>,
+                        pending: &mut BTreeSet<usize>,
+                        avoid_peer: &mut HashMap<usize, usize>,
+                        buffer: &BTreeMap<usize, (SocketAddr, Vec<u8>, ByteCharge)>,
+                        next_admit: usize,
+                        outcome: &mut StreamOutcome,
+                        callbacks: &mut C| {
+        let Some(mut worker) = active.remove(&slot) else {
+            return;
+        };
+        worker.evicted = true;
+        worker.stop_peer.store(true, Ordering::Release);
+        (worker.shutdown)();
+        // Drop cmd_tx immediately so writer thread wakes and exits.
+        drop(worker.cmd_tx.take());
+        if let Some(wh) = worker.writer_handle.take() {
+            let _ = wh.join();
+        }
+        *exiting_slots += 1;
+        outcome.failures.push((worker.addr, reason.clone()));
+        callbacks.on_peer_failure(worker.addr, &reason);
+        callbacks.on_connected_count(active.len() as u32);
+        for &idx in worker.assigned.keys() {
+            if let Some(attempts) = in_flight_global.get_mut(&idx) {
+                attempts.retain(|a| a.slot != slot);
+                if attempts.is_empty() {
+                    in_flight_global.remove(&idx);
+                }
+            }
+            if idx >= next_admit
+                && !buffer.contains_key(&idx)
+                && !in_flight_global.contains_key(&idx)
+            {
+                avoid_peer.insert(idx, slot);
+                pending.insert(idx);
+            }
+        }
+    };
+
+    let dispatch = |active: &mut BTreeMap<usize, ActiveWorker<'scope>>,
+                    pending: &mut BTreeSet<usize>,
+                    avoid_peer: &mut HashMap<usize, usize>,
+                    in_flight_global: &mut HashMap<usize, Vec<InFlightAttempt>>,
+                    gens: &mut HashMap<usize, usize>,
+                    buffer_len: usize,
+                    next_admit: usize,
+                    global_reserved: &Arc<AtomicUsize>| {
+        if pending.is_empty() || active.is_empty() || buffer_len >= cfg.max_ooo_buffered {
+            return;
+        }
+        let now = Instant::now();
+        let mut order: Vec<(usize, bool, u128, usize)> = active
+            .iter()
+            .filter(|(_, w)| !w.evicted && w.cmd_tx.is_some())
+            .map(|(&slot, w)| {
+                let elapsed_ms = now.duration_since(w.joined_at).as_millis().max(1);
+                let rate = (w.total_bytes as u128 * 1_000) / elapsed_ms;
+                (slot, w.assigned.is_empty(), rate, w.assigned.len())
+            })
+            .collect();
+        // Prioritize idle peers first, then highest measured byte rate, then lowest in-flight.
+        order.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut remaining_idle = order.iter().filter(|x| x.1).count().max(1);
+        let active_count = order.len();
+        let head_pending = pending.first() == Some(&next_admit);
+
+        for (slot, was_idle, _, _) in order {
+            if pending.is_empty() {
+                break;
+            }
+            let global_in_flight: usize = active.values().map(|w| w.assigned.len()).sum();
+            let slot_room = cfg.max_in_flight.saturating_sub(global_in_flight);
+            let reserved = global_reserved.load(Ordering::Acquire);
+            let byte_slots = cfg.cap_bytes.saturating_sub(reserved) / FRAME;
+            if slot_room == 0 || byte_slots == 0 {
+                break;
+            }
+            let Some(worker) = active.get_mut(&slot) else {
+                continue;
+            };
+            let need_refill = worker.assigned.is_empty()
+                || worker.assigned.len() <= cfg.refill_low_water
+                || (head_pending && worker.assigned.len() < cfg.per_peer_max);
+            if !need_refill {
+                continue;
+            }
+            let peer_room = cfg.per_peer_max.saturating_sub(worker.assigned.len());
+            if peer_room == 0 {
+                continue;
+            }
+            let mut want = peer_room.min(slot_room).min(byte_slots).min(pending.len());
+            if was_idle {
+                if pending.len() < cfg.per_peer_max.saturating_mul(remaining_idle) {
+                    want = want.min(pending.len().div_ceil(remaining_idle)).max(1);
+                }
+                remaining_idle = remaining_idle.saturating_sub(1).max(1);
+            }
+
+            let mut chosen: Vec<usize> = Vec::with_capacity(want);
+            let mut skipped: Vec<usize> = Vec::new();
+            while chosen.len() < want {
+                let Some(idx) = pending.pop_first() else {
                     break;
                 };
-                let room = (max_in_flight - active_credits)
-                    .min(per_peer_max)
-                    .min(byte_slots);
-                let idle_peers = dead
-                    .iter()
-                    .zip(busy_src.iter())
-                    .filter(|&(&d, &b)| !d && !b)
-                    .count()
-                    .max(1);
-                let chunk_len = room
-                    .min(pending.len().div_ceil(idle_peers))
-                    .min(pending.len())
-                    .max(1);
-                let batch: Vec<usize> = pending.drain(..chunk_len).collect();
-                let mut batch_attempt = 0usize;
-                let deadline = Instant::now() + stall;
-                for &idx in &batch {
-                    let g = *gens.get(&idx).unwrap_or(&0);
-                    batch_attempt = batch_attempt.max(g);
-                    gens.insert(idx, g);
-                    in_flight.insert(idx, (g, deadline, src));
+                if active_count > 1 && avoid_peer.get(&idx) == Some(&slot) {
+                    skipped.push(idx);
+                    continue;
                 }
-                if assign_txs[src].send((batch_attempt, batch.clone())).is_ok() {
-                    busy_src[src] = true;
-                    worker_in_flight[src] = batch.len();
-                } else {
-                    for idx in batch {
-                        in_flight.remove(&idx);
-                        pending.insert(0, idx);
-                    }
+                chosen.push(idx);
+            }
+            for idx in skipped {
+                pending.insert(idx);
+            }
+            if chosen.is_empty() {
+                continue;
+            }
+            let mut assign_items: Vec<AssignItem> = Vec::with_capacity(chosen.len());
+            let mut committed: Vec<(usize, usize)> = Vec::with_capacity(chosen.len());
+            for idx in chosen {
+                let Some(charge) = ByteCharge::try_new(global_reserved, FRAME, cfg.cap_bytes)
+                else {
+                    pending.insert(idx);
                     break;
-                }
+                };
+                let g = gens.get(&idx).copied().unwrap_or(0);
+                gens.insert(idx, g);
+                assign_items.push((idx, targets[idx].1, g, charge));
+                committed.push((idx, g));
             }
-        };
-
-        dispatch(
-            &mut pending,
-            &mut in_flight,
-            &mut gens,
-            &mut busy_src,
-            &mut worker_in_flight,
-            buffer.len(),
-            buffered_bytes,
-            &dead,
-            &mut rr,
-            &assign_txs,
-        );
-
-        'outer: loop {
-            if next_admit >= count {
-                break;
+            if assign_items.is_empty() {
+                continue;
             }
-            if consumer_stopped.load(Ordering::Acquire) {
-                outcome.admit_error = Some("batch consumer stopped".into());
-                break;
-            }
-            if in_flight.is_empty() {
-                if !pending.is_empty() {
-                    dispatch(
-                        &mut pending,
-                        &mut in_flight,
-                        &mut gens,
-                        &mut busy_src,
-                        &mut worker_in_flight,
-                        buffer.len(),
-                        buffered_bytes,
-                        &dead,
-                        &mut rr,
-                        &assign_txs,
-                    );
-                    if in_flight.is_empty() {
-                        if worker_in_flight.iter().sum::<usize>() == 0 {
-                            if consumer_stopped.load(Ordering::Acquire) {
-                                outcome.admit_error = Some("batch consumer stopped".into());
-                                break;
-                            }
-                            if external_queued_bytes.load(Ordering::Acquire) > 0 {
-                                thread::sleep(Duration::from_millis(5));
-                                continue;
-                            }
-                            outcome.failed_source =
-                                Some((first_addr, PeerError::Transport("no healthy peer".into())));
-                            break;
-                        }
-                    } else {
-                        continue;
-                    }
-                } else {
-                    break;
+            if worker
+                .cmd_tx
+                .as_ref()
+                .is_some_and(|tx| tx.send(assign_items).is_ok())
+            {
+                if worker.assigned.is_empty() {
+                    worker.last_block_at = now;
                 }
-            }
-            let wait = in_flight
-                .values()
-                .map(|(_, deadline, _)| deadline.saturating_duration_since(Instant::now()))
-                .min()
-                .unwrap_or(stall);
-            match comp_rx.recv_timeout(wait.max(Duration::from_micros(1))) {
-                Ok((src, attempt, idxs, addr, result)) => {
-                    busy_src[src] = false;
-                    worker_in_flight[src] = 0;
-                    match result {
-                        Ok(items) => {
-                            let mut delivered = BTreeSet::new();
-                            for (idx, payload) in items {
-                                if let Some(&(cur_g, _, cur_src)) = in_flight.get(&idx)
-                                    && cur_src == src
-                                    && cur_g <= attempt
-                                {
-                                    in_flight.remove(&idx);
-                                    let len = payload.len();
-                                    if let Some((_, prev)) = buffer.insert(idx, (addr, payload)) {
-                                        buffered_bytes = buffered_bytes.saturating_sub(prev.len());
-                                    }
-                                    buffered_bytes = buffered_bytes.saturating_add(len);
-                                    delivered.insert(idx);
-                                }
-                            }
-                            for idx in idxs {
-                                if !delivered.contains(&idx)
-                                    && in_flight.get(&idx).is_some_and(|&(_, _, s)| s == src)
-                                {
-                                    in_flight.remove(&idx);
-                                    let ng = gens.get(&idx).copied().unwrap_or(0) + 1;
-                                    gens.insert(idx, ng);
-                                    pending.push(idx);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            dead[src] = true;
-                            outcome.failures.push((addr, e.clone()));
-                            let mut requeued = Vec::new();
-                            for idx in idxs {
-                                if in_flight.get(&idx).is_some_and(|&(_, _, s)| s == src) {
-                                    in_flight.remove(&idx);
-                                    let ng = gens.get(&idx).copied().unwrap_or(0) + 1;
-                                    gens.insert(idx, ng);
-                                    requeued.push(idx);
-                                }
-                            }
-                            requeued.extend(std::mem::take(&mut pending));
-                            pending = requeued;
-                            pending.sort_unstable();
-                            pending.dedup();
-                            if dead.iter().all(|&d| d) {
-                                outcome.failed_source = Some((addr, e));
-                                break;
-                            }
-                        }
-                    }
-                    // Admit contiguous buffered items BEFORE dispatching so freed slots re-arm credits.
-                    while let Some((src_addr, payload)) = buffer.remove(&next_admit) {
-                        buffered_bytes = buffered_bytes.saturating_sub(payload.len());
-                        if let Err(e) = admit(src_addr, next_admit, payload) {
-                            outcome.admit_error = Some(e);
-                            break 'outer;
-                        }
-                        next_admit += 1;
-                    }
-                    pending.sort_unstable();
-                    dispatch(
-                        &mut pending,
-                        &mut in_flight,
-                        &mut gens,
-                        &mut busy_src,
-                        &mut worker_in_flight,
-                        buffer.len(),
-                        buffered_bytes,
-                        &dead,
-                        &mut rr,
-                        &assign_txs,
-                    );
+                for (idx, g) in committed {
+                    avoid_peer.remove(&idx);
+                    worker.assigned.insert(idx, (g, now));
+                    in_flight_global
+                        .entry(idx)
+                        .or_default()
+                        .push(InFlightAttempt {
+                            slot,
+                            attempt: g,
+                            sent_at: now,
+                        });
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let now = Instant::now();
-                    let expired: Vec<usize> = in_flight
-                        .iter()
-                        .filter(|(_, (_, deadline, _))| *deadline <= now)
-                        .map(|(&idx, _)| idx)
-                        .collect();
-                    for idx in expired {
-                        if let Some((cur_g, _, _old_src)) = in_flight.remove(&idx) {
-                            gens.insert(idx, cur_g + 1);
-                            pending.push(idx);
-                        }
-                    }
-                    pending.sort_unstable();
-                    pending.dedup();
-                    // If the head-of-line index is waiting for reassignment while the
-                    // global credit window is saturated by out-of-order buffered blocks,
-                    // evict highest-index buffered blocks back to pending so `next_admit`
-                    // can progress without exceeding `max_in_flight`.
-                    while pending.first() == Some(&next_admit)
-                        && worker_in_flight.iter().sum::<usize>() + buffer.len() >= max_in_flight
-                        && let Some((evicted_idx, (_, evicted_payload))) = buffer.pop_last()
-                    {
-                        buffered_bytes = buffered_bytes.saturating_sub(evicted_payload.len());
-                        pending.push(evicted_idx);
-                    }
-                    pending.sort_unstable();
-                    pending.dedup();
-                    dispatch(
-                        &mut pending,
-                        &mut in_flight,
-                        &mut gens,
-                        &mut busy_src,
-                        &mut worker_in_flight,
-                        buffer.len(),
-                        buffered_bytes,
-                        &dead,
-                        &mut rr,
-                        &assign_txs,
-                    );
+            } else {
+                for (idx, _) in committed {
+                    pending.insert(idx);
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        drop(assign_txs);
-    });
-    (sources, outcome)
+    };
+
+    dispatch(
+        &mut active,
+        &mut pending,
+        &mut avoid_peer,
+        &mut in_flight_global,
+        &mut gens,
+        buffer.len(),
+        next_admit,
+        &global_reserved,
+    );
+
+    'coord: loop {
+        if let Err(e) = pump_handoff(&mut pending_handoff, &consumer_tx, consumer_stopped) {
+            outcome.admit_error = Some(e);
+            break;
+        }
+        if next_admit >= count && pending_handoff.is_empty() {
+            break;
+        }
+        if stop.load(Ordering::Acquire) {
+            outcome.admit_error = Some("stopping".into());
+            break;
+        }
+        if active.is_empty() && probing.is_empty() && next_admit < count {
+            // Try one refill before declaring total peer loss (staying within MAX_CONCURRENT_FRAMERS).
+            let room = MAX_CONCURRENT_FRAMERS.saturating_sub(exiting_slots);
+            let need = cfg
+                .target_peers
+                .min(MAX_CONCURRENT_PROBES)
+                .min(room)
+                .min(crate::nonces::available_slots().saturating_sub(2));
+            if need > 0 {
+                let candidates = callbacks.select_candidates(&[], need * 2);
+                for addr in candidates.into_iter().take(need) {
+                    if probing.insert(addr) {
+                        spawn_probe(
+                            scope,
+                            addr,
+                            next_admit,
+                            ev_tx.clone(),
+                            Arc::clone(&probe_cancel),
+                        );
+                    }
+                }
+            }
+            if active.is_empty() && probing.is_empty() {
+                if outcome.failed_source.is_none() {
+                    let err = outcome
+                        .failures
+                        .last()
+                        .map(|(a, e)| (*a, e.clone()))
+                        .unwrap_or_else(|| {
+                            (first_addr, PeerError::Transport("no healthy peer".into()))
+                        });
+                    outcome.failed_source = Some(err);
+                }
+                break;
+            }
+        }
+
+        match ev_rx.recv_timeout(COORD_TICK) {
+            Ok(WorkerEvent::Block {
+                slot,
+                idx,
+                attempt,
+                addr,
+                payload,
+                charge,
+            }) => {
+                let now = Instant::now();
+                let len = payload.len();
+                if let Some(worker) = active.get_mut(&slot) {
+                    worker.assigned.remove(&idx);
+                    worker.last_block_at = now;
+                    worker.window_bytes = worker.window_bytes.saturating_add(len);
+                    worker.total_bytes = worker.total_bytes.saturating_add(len);
+                    if !worker.is_lead {
+                        push_unique(&mut outcome.helper_successes, addr);
+                        callbacks.on_peer_success(addr);
+                    }
+                }
+                if let Some(attempts) = in_flight_global.get_mut(&idx) {
+                    attempts.retain(|a| !(a.slot == slot && a.attempt == attempt));
+                    if attempts.is_empty() {
+                        in_flight_global.remove(&idx);
+                    }
+                }
+                if idx >= next_admit && !buffer.contains_key(&idx) {
+                    buffer.insert(idx, (addr, payload, charge));
+                } else {
+                    drop((payload, charge));
+                }
+
+                // Drain all newly contiguous blocks into non-blocking pending_handoff.
+                while let Some((src_addr, bytes, ch)) = buffer.remove(&next_admit) {
+                    let (hdr, hash, height) = targets[next_admit];
+                    pending_handoff.push_back((src_addr, hdr, hash, height, bytes, ch));
+                    next_admit += 1;
+                }
+                if let Err(e) = pump_handoff(&mut pending_handoff, &consumer_tx, consumer_stopped) {
+                    outcome.admit_error = Some(e);
+                    break 'coord;
+                }
+                dispatch(
+                    &mut active,
+                    &mut pending,
+                    &mut avoid_peer,
+                    &mut in_flight_global,
+                    &mut gens,
+                    buffer.len(),
+                    next_admit,
+                    &global_reserved,
+                );
+            }
+            Ok(WorkerEvent::Dead { slot, addr, err }) => {
+                if let Some(mut worker) = active.remove(&slot) {
+                    drop(worker.cmd_tx.take());
+                    if let Some(wh) = worker.writer_handle.take() {
+                        let _ = wh.join();
+                    }
+                    let peer_err =
+                        err.unwrap_or_else(|| PeerError::Transport("peer disconnected".into()));
+                    outcome.failures.push((addr, peer_err.clone()));
+                    callbacks.on_peer_failure(addr, &peer_err);
+                    callbacks.on_connected_count(active.len() as u32);
+                    for &idx in worker.assigned.keys() {
+                        if let Some(attempts) = in_flight_global.get_mut(&idx) {
+                            attempts.retain(|a| a.slot != slot);
+                            if attempts.is_empty() {
+                                in_flight_global.remove(&idx);
+                            }
+                        }
+                        if idx >= next_admit
+                            && !buffer.contains_key(&idx)
+                            && !in_flight_global.contains_key(&idx)
+                        {
+                            avoid_peer.insert(idx, slot);
+                            pending.insert(idx);
+                        }
+                    }
+                } else {
+                    exiting_slots = exiting_slots.saturating_sub(1);
+                }
+                dispatch(
+                    &mut active,
+                    &mut pending,
+                    &mut avoid_peer,
+                    &mut in_flight_global,
+                    &mut gens,
+                    buffer.len(),
+                    next_admit,
+                    &global_reserved,
+                );
+            }
+            Ok(WorkerEvent::Stopped { slot, peer }) => {
+                exiting_slots = exiting_slots.saturating_sub(1);
+                outcome
+                    .returned_peers
+                    .push((Some(slot) == lead_slot, *peer));
+            }
+            Ok(WorkerEvent::ProbeOk { addr, mut peer }) => {
+                probing.remove(&addr);
+                if next_admit >= count
+                    || stop.load(Ordering::Acquire)
+                    || active.len() >= cfg.target_peers
+                    || active.values().any(|w| w.addr == addr)
+                {
+                    let _ = peer.fail("probe unneeded");
+                    continue;
+                }
+                peer.cancel = None;
+                let slot = next_slot;
+                next_slot += 1;
+                match spawn_real_peer(
+                    scope,
+                    slot,
+                    *peer,
+                    false,
+                    ev_tx.clone(),
+                    Arc::clone(&global_reserved),
+                ) {
+                    Ok(worker) => {
+                        active.insert(slot, worker);
+                        callbacks.on_connected_count(active.len() as u32);
+                        dispatch(
+                            &mut active,
+                            &mut pending,
+                            &mut avoid_peer,
+                            &mut in_flight_global,
+                            &mut gens,
+                            buffer.len(),
+                            next_admit,
+                            &global_reserved,
+                        );
+                    }
+                    Err(boxed) => {
+                        let (mut p, err) = *boxed;
+                        let _ = p.fail("spawn failed");
+                        outcome.failures.push((addr, err.clone()));
+                        callbacks.on_peer_failure(addr, &err);
+                    }
+                }
+            }
+            Ok(WorkerEvent::ProbeErr { addr, err }) => {
+                probing.remove(&addr);
+                outcome.failures.push((addr, err.clone()));
+                callbacks.on_peer_failure(addr, &err);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        // Periodic tick: stalls, head-of-line hedge, slow-peer eviction, OOO valve, refill.
+        let now = Instant::now();
+
+        // 1. Peer idle-stall eviction.
+        let stalled: Vec<usize> = active
+            .iter()
+            .filter(|(_, w)| {
+                !w.assigned.is_empty() && now.duration_since(w.last_block_at) >= cfg.stall_timeout
+            })
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in stalled {
+            evict_worker(
+                slot,
+                PeerError::Transport("peer stalled".into()),
+                &mut active,
+                &mut exiting_slots,
+                &mut in_flight_global,
+                &mut pending,
+                &mut avoid_peer,
+                &buffer,
+                next_admit,
+                &mut outcome,
+                callbacks,
+            );
+        }
+
+        // 2. Head-of-line speculative hedge onto a second peer without killing the first yet.
+        if next_admit < count
+            && !buffer.contains_key(&next_admit)
+            && !pending.contains(&next_admit)
+            && let Some(attempts) = in_flight_global.get(&next_admit)
+            && attempts.len() == 1
+        {
+            let orig = attempts[0];
+            if now.duration_since(orig.sent_at) >= cfg.hedge_timeout {
+                let best_other = active
+                    .iter()
+                    .filter(|&(&slot, w)| {
+                        slot != orig.slot
+                            && !w.evicted
+                            && w.cmd_tx.is_some()
+                            && w.assigned.len() < cfg.per_peer_max
+                    })
+                    .max_by_key(|(_, w)| {
+                        let ms = now.duration_since(w.joined_at).as_millis().max(1);
+                        (w.total_bytes as u128 * 1_000) / ms
+                    })
+                    .map(|(&slot, _)| slot);
+                if let Some(hedge_slot) = best_other {
+                    if global_reserved
+                        .load(Ordering::Acquire)
+                        .saturating_add(FRAME)
+                        > cfg.cap_bytes
+                        && let Some((ev_idx, _)) = buffer.pop_last()
+                    {
+                        pending.insert(ev_idx);
+                    }
+                    if let Some(charge) =
+                        ByteCharge::try_new(&global_reserved, FRAME, cfg.cap_bytes)
+                    {
+                        let next_g = gens.get(&next_admit).copied().unwrap_or(0) + 1;
+                        gens.insert(next_admit, next_g);
+                        if let Some(w) = active.get_mut(&hedge_slot)
+                            && w.cmd_tx.as_ref().is_some_and(|tx| {
+                                tx.send(vec![(next_admit, targets[next_admit].1, next_g, charge)])
+                                    .is_ok()
+                            })
+                        {
+                            if w.assigned.is_empty() {
+                                w.last_block_at = now;
+                            }
+                            w.assigned.insert(next_admit, (next_g, now));
+                            in_flight_global
+                                .entry(next_admit)
+                                .or_default()
+                                .push(InFlightAttempt {
+                                    slot: hedge_slot,
+                                    attempt: next_g,
+                                    sent_at: now,
+                                });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Periodic mid-stream slow-peer eviction during IBD.
+        if cfg.ibd
+            && active.len() >= 5
+            && now.duration_since(last_slow_check) >= cfg.slow_check_interval
+        {
+            last_slow_check = now;
+            let mut seasoned: Vec<(usize, usize)> = active
+                .iter()
+                .filter(|(_, w)| now.duration_since(w.joined_at) >= cfg.slow_warmup)
+                .map(|(&slot, w)| (w.window_bytes, slot))
+                .collect();
+            if seasoned.len() >= 5 {
+                seasoned.sort_unstable_by_key(|&(b, _)| b);
+                let median = seasoned[seasoned.len() / 2].0;
+                let (slow_bytes, slow_slot) = seasoned[0];
+                if median >= SLOW_MEDIAN_MIN_BYTES && slow_bytes < median / 4 {
+                    evict_worker(
+                        slow_slot,
+                        PeerError::Transport("slow peer evicted".into()),
+                        &mut active,
+                        &mut exiting_slots,
+                        &mut in_flight_global,
+                        &mut pending,
+                        &mut avoid_peer,
+                        &buffer,
+                        next_admit,
+                        &mut outcome,
+                        callbacks,
+                    );
+                }
+            }
+            for w in active.values_mut() {
+                w.window_bytes = 0;
+            }
+        }
+
+        // 4. OOO buffer eviction valve if head-of-line is pending under credit pressure.
+        while pending.first() == Some(&next_admit)
+            && (global_reserved
+                .load(Ordering::Acquire)
+                .saturating_add(FRAME)
+                > cfg.cap_bytes
+                || buffer.len() >= cfg.max_ooo_buffered)
+            && let Some((evicted_idx, _)) = buffer.pop_last()
+        {
+            pending.insert(evicted_idx);
+        }
+
+        // 5. Mid-stream background peer replacement (process-wide nonce-safe).
+        let need_peers = cfg
+            .target_peers
+            .saturating_sub(active.len().saturating_add(probing.len()));
+        let total_live = active
+            .len()
+            .saturating_add(exiting_slots)
+            .saturating_add(probing.len());
+        let cooldown_ok =
+            last_probe_attempt.is_none_or(|t| now.duration_since(t) >= PROBE_COOLDOWN);
+        if need_peers > 0
+            && next_admit < count
+            && total_live < MAX_CONCURRENT_FRAMERS
+            && probing.len() < MAX_CONCURRENT_PROBES
+            && crate::nonces::available_slots() > 2
+            && cooldown_ok
+        {
+            let max_launch = need_peers
+                .saturating_mul(2)
+                .min(MAX_CONCURRENT_FRAMERS.saturating_sub(total_live))
+                .min(MAX_CONCURRENT_PROBES.saturating_sub(probing.len()))
+                .min(crate::nonces::available_slots().saturating_sub(2));
+            if max_launch > 0 {
+                let mut exclude: Vec<SocketAddr> = active.values().map(|w| w.addr).collect();
+                exclude.extend(probing.iter().copied());
+                let candidates = callbacks.select_candidates(&exclude, max_launch);
+                if candidates.is_empty() {
+                    last_probe_attempt = Some(now);
+                } else {
+                    for addr in candidates.into_iter().take(max_launch) {
+                        if probing.insert(addr) {
+                            spawn_probe(
+                                scope,
+                                addr,
+                                next_admit,
+                                ev_tx.clone(),
+                                Arc::clone(&probe_cancel),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        dispatch(
+            &mut active,
+            &mut pending,
+            &mut avoid_peer,
+            &mut in_flight_global,
+            &mut gens,
+            buffer.len(),
+            next_admit,
+            &global_reserved,
+        );
+    }
+
+    // Teardown: cancel in-flight probes, cleanly return idle ready peers or close dirty ones.
+    probe_cancel.store(true, Ordering::Release);
+    let clean_exit = outcome.admit_error.is_none()
+        && outcome.failed_source.is_none()
+        && next_admit >= count
+        && pending_handoff.is_empty()
+        && !stop.load(Ordering::Acquire);
+
+    // Drop any unconsumed local charges first.
+    buffer.clear();
+    pending_handoff.clear();
+
+    let mut waiting_events = exiting_slots + probing.len();
+    let mut clean_handles: HashMap<usize, (Arc<AtomicBool>, ShutdownFn)> = HashMap::new();
+    for (slot, mut worker) in active {
+        drop(worker.cmd_tx.take());
+        if let Some(wh) = worker.writer_handle.take() {
+            let _ = wh.join();
+        }
+        if clean_exit && worker.assigned.is_empty() {
+            worker.clean_stop.store(true, Ordering::Release);
+            clean_handles.insert(slot, (worker.stop_peer, worker.shutdown));
+        } else {
+            worker.stop_peer.store(true, Ordering::Release);
+            (worker.shutdown)();
+        }
+        waiting_events += 1;
+    }
+    drop(ev_tx);
+    let teardown_start = Instant::now();
+    let mut forced_teardown = false;
+    while waiting_events > 0 {
+        if !forced_teardown
+            && (stop.load(Ordering::Acquire) || teardown_start.elapsed() >= Duration::from_secs(2))
+        {
+            forced_teardown = true;
+            for (_, (flag, shutdown)) in clean_handles.drain() {
+                flag.store(true, Ordering::Release);
+                shutdown();
+            }
+        }
+        match ev_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(WorkerEvent::Stopped { slot, peer }) => {
+                clean_handles.remove(&slot);
+                waiting_events = waiting_events.saturating_sub(1);
+                outcome
+                    .returned_peers
+                    .push((Some(slot) == lead_slot, *peer));
+            }
+            Ok(WorkerEvent::Dead { slot, .. }) => {
+                clean_handles.remove(&slot);
+                waiting_events = waiting_events.saturating_sub(1);
+            }
+            Ok(WorkerEvent::ProbeOk { mut peer, .. }) => {
+                waiting_events = waiting_events.saturating_sub(1);
+                let _ = peer.fail("shutdown");
+            }
+            Ok(WorkerEvent::ProbeErr { .. }) => {
+                waiting_events = waiting_events.saturating_sub(1);
+            }
+            Ok(WorkerEvent::Block { .. }) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    outcome
 }
 
 /// Reusable pool of persistent helper `Peer` sessions (max `MAX_HELPERS`).
@@ -499,10 +1212,11 @@ impl DownloadPool {
         self.helpers.iter().map(|p| p.addr).collect()
     }
 
-    /// Connect new helpers (parallel, capped at `MAX_HELPERS`) and re-prepare
-    /// retained ones for `targets`. Returns failures; successes stay pooled.
+    /// Race up to `min(need * 2, 14 - self.helpers.len())` helper candidates in parallel
+    /// (staying strictly below `nonces::SLOTS = 16`) and keep up to `need` clean helpers
+    /// (full-history helpers when `ibd` is true, capped at `MAX_HELPERS`).
     #[allow(clippy::too_many_arguments)]
-    pub fn attach(
+    pub fn attach_candidates(
         &mut self,
         addrs: &[SocketAddr],
         tip_height: u32,
@@ -511,75 +1225,152 @@ impl DownloadPool {
         network: Network,
         ibd: bool,
         targets: &[Target],
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Vec<(SocketAddr, PeerError)> {
+        self.helpers
+            .retain(|p| p.scheduler.peer_phase(p.id) == Some(Phase::Ready));
+        let need = MAX_HELPERS.saturating_sub(self.helpers.len());
+        if need == 0 || stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Vec::new();
+        }
+        let mut candidate_addrs: Vec<SocketAddr> = Vec::new();
+        for &addr in addrs {
+            if self.helpers.iter().any(|p| p.addr == addr) || candidate_addrs.contains(&addr) {
+                continue;
+            }
+            candidate_addrs.push(addr);
+        }
+        let avail = crate::nonces::available_slots().saturating_sub(2);
+        let max_race = need
+            .saturating_mul(2)
+            .min(14usize.saturating_sub(self.helpers.len()))
+            .min(avail);
+        candidate_addrs.truncate(max_race);
+        self.connect_helpers(
+            candidate_addrs,
+            tip_height,
+            now,
+            locator,
+            network,
+            ibd,
+            targets,
+            stop,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach(
+        &mut self,
+        addrs: &[SocketAddr],
+        tip_height: u32,
+        now: u64,
+        locator: HeaderLocator,
+        network: Network,
+        ibd: bool,
+        targets: &[Target],
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Vec<(SocketAddr, PeerError)> {
+        self.helpers
+            .retain(|p| p.scheduler.peer_phase(p.id) == Some(Phase::Ready));
+        let need = MAX_HELPERS.saturating_sub(self.helpers.len());
+        if need == 0 || stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Vec::new();
+        }
+        let mut missing: Vec<SocketAddr> = Vec::new();
+        for &addr in addrs {
+            if missing.len() >= need {
+                break;
+            }
+            if self.helpers.iter().any(|p| p.addr == addr) || missing.contains(&addr) {
+                continue;
+            }
+            missing.push(addr);
+        }
+        self.connect_helpers(
+            missing, tip_height, now, locator, network, ibd, targets, stop,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_helpers(
+        &mut self,
+        addrs: Vec<SocketAddr>,
+        tip_height: u32,
+        now: u64,
+        locator: HeaderLocator,
+        network: Network,
+        ibd: bool,
+        targets: &[Target],
+        stop: Option<Arc<AtomicBool>>,
     ) -> Vec<(SocketAddr, PeerError)> {
         let mut failures = Vec::new();
-        let mut retained = Vec::new();
-        for peer in self.helpers.drain(..) {
-            // Retained Ready helpers skip redundant per-page header re-fetches.
-            if peer.scheduler.peer_phase(peer.id) == Some(Phase::Ready) {
-                retained.push(peer);
-            }
+        if addrs.is_empty() {
+            return failures;
         }
-        self.helpers = retained;
-        let mut new_addrs: Vec<SocketAddr> = addrs
-            .iter()
-            .copied()
-            .filter(|a| !self.helpers.iter().any(|p| p.addr == *a))
-            .collect();
-        new_addrs.truncate(MAX_HELPERS.saturating_sub(self.helpers.len()));
-        if !new_addrs.is_empty() {
-            let joined = thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (index, &addr) in new_addrs.iter().enumerate() {
-                    let locator = locator.clone();
-                    handles.push((
-                        addr,
-                        scope.spawn(move || {
-                            let mut peer = Peer::connect_slot(
-                                addr,
-                                tip_height,
-                                now,
-                                locator,
-                                network,
-                                super::ConnectOpts {
-                                    slot: index + 1,
-                                    ibd,
-                                    learn_addrs: false,
-                                    connect_timeout: Some(HELPER_ATTACH_TIMEOUT),
-                                },
-                            )?;
-                            let saved_timeout = peer.headers_timeout;
-                            peer.headers_timeout = HELPER_ATTACH_TIMEOUT;
-                            peer.require_page(targets)?;
-                            peer.headers_timeout = saved_timeout;
-                            Ok::<_, PeerError>(peer)
-                        }),
-                    ));
-                }
-                handles
-                    .into_iter()
-                    .map(|(addr, h)| {
-                        (
+        let check_slice = &targets[..targets.len().min(MAX_HEADERS_RESULTS)];
+        let header_tip = targets.last().map(|t| t.2);
+        let min_height = targets.first().map_or(tip_height, |t| t.2);
+        let joined = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(addrs.len());
+            for (index, addr) in addrs.into_iter().enumerate() {
+                let locator = locator.clone();
+                let cancel = stop.clone();
+                handles.push((
+                    addr,
+                    scope.spawn(move || {
+                        let mut peer = Peer::connect_slot(
                             addr,
-                            h.join().unwrap_or_else(|_| {
-                                Err(PeerError::Transport("reader failed".into()))
-                            }),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            });
-            for (addr, result) in joined {
-                match result {
-                    Ok(peer) => self.helpers.push(peer),
-                    Err(e) => failures.push((addr, e)),
+                            tip_height,
+                            now,
+                            locator,
+                            network,
+                            super::ConnectOpts {
+                                slot: index + 1,
+                                ibd,
+                                learn_addrs: false,
+                                connect_timeout: Some(HELPER_CONNECT_TIMEOUT),
+                                cancel,
+                            },
+                        )?;
+                        let saved_timeout = peer.headers_timeout;
+                        peer.headers_timeout = HELPER_HEADERS_TIMEOUT;
+                        peer.require_page(check_slice)?;
+                        peer.headers_timeout = saved_timeout;
+                        peer.set_cancel(None);
+                        if !peer.is_witness_block_eligible(header_tip, min_height) {
+                            return Err(PeerError::Refused(
+                                peer.fail("peer not eligible for witness block download"),
+                            ));
+                        }
+                        Ok::<_, PeerError>(peer)
+                    }),
+                ));
+            }
+            handles
+                .into_iter()
+                .map(|(addr, h)| {
+                    (
+                        addr,
+                        h.join()
+                            .unwrap_or_else(|_| Err(PeerError::Transport("reader failed".into()))),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        for (addr, result) in joined {
+            match result {
+                Ok(peer) if self.helpers.len() < MAX_HELPERS => self.helpers.push(peer),
+                Ok(mut peer) => {
+                    let _ = peer.fail("helper pool full");
                 }
+                Err(e) => failures.push((addr, e)),
             }
         }
         failures
     }
 
-    /// Download `targets` with the lead plus pooled helpers via the production
-    /// batched pipeline, adapting each block to the per-block callback.
+    /// Download `targets` via the production streaming pipeline, adapting each block
+    /// to the per-block callback (used by unit/protocol tests).
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn download_pipelined<A>(
@@ -595,13 +1386,58 @@ impl DownloadPool {
     where
         A: FnMut(SocketAddr, BlockHash, u32, Vec<u8>) -> Result<(), String> + Send,
     {
-        self.download_pipelined_batched(
+        let mut parent = [0u8; 32];
+        if let Some(first) = targets.first() {
+            parent.copy_from_slice(&first.0[4..36]);
+        }
+        let sweep = ValidatedSweep {
+            targets: targets.to_vec(),
+            tip_height: targets.last().map_or(tip_height, |t| t.2),
+            parent,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut callbacks = NoopCallbacks;
+        let lead_addr = lead.addr;
+        let network = lead.network;
+        let mut result = DownloadOutcome::default();
+        if let Err(e) = validate_addrs(addrs, network) {
+            result.failed_source = Some((lead_addr, PeerError::Transport(e)));
+            return result;
+        }
+        if !addrs.contains(&lead_addr) {
+            result.failed_source =
+                Some((lead_addr, PeerError::Transport("missing lead peer".into())));
+            return result;
+        }
+        if let Err(e) = lead.ensure_ready() {
+            result.failed_source = Some((lead_addr, PeerError::Transport(e)));
+            return result;
+        }
+        let headers: Vec<_> = targets
+            .iter()
+            .map(|&(_, hash, height)| ValidatedHeader { height, hash })
+            .collect();
+        if targets.len() > lead.admitted.len()
+            || !lead.admitted.make_contiguous().ends_with(&headers)
+        {
+            result.failed_source = Some((
+                lead_addr,
+                PeerError::Transport("targets must be the admitted suffix".into()),
+            ));
+            return result;
+        }
+        lead.admitted.clear();
+        let helper_addrs: Vec<SocketAddr> =
+            addrs.iter().copied().filter(|a| *a != lead_addr).collect();
+        self.download_streaming_lead_ref(
             lead,
-            addrs,
+            &helper_addrs,
             tip_height,
             now,
-            targets,
+            &sweep,
             stall_timeout,
+            &stop,
+            &mut callbacks,
             move |batch| {
                 for (src, _hdr, hash, height, payload) in batch {
                     admit(src, hash, height, payload)?;
@@ -611,157 +1447,179 @@ impl DownloadPool {
         )
     }
 
-    /// Decoupled streaming download + batched admission: P2P workers fill the shared
-    /// `512 MiB`-bounded window continuously while a concurrent consumer thread drains
-    /// ready contiguous batches (`1..=256` blocks / `<= 32 MiB`) into `admit_batch`.
+    /// Production streaming downloader accepting an optional owned `lead` peer (returned
+    /// if it finishes cleanly with empty in-flight) plus live `PoolCallbacks` for
+    /// mid-stream dead/slow peer replacement.
     #[allow(clippy::too_many_arguments)]
-    pub fn download_pipelined_batched<A>(
+    pub fn download_streaming_batched<C, A>(
         &mut self,
-        lead: &mut Peer,
-        addrs: &[SocketAddr],
+        lead: Option<Peer>,
+        explicit_helpers: &[SocketAddr],
         tip_height: u32,
         now: u64,
-        targets: &[Target],
+        sweep: &ValidatedSweep,
+        network: Network,
+        ibd: bool,
         stall_timeout: Duration,
+        stop: &Arc<AtomicBool>,
+        callbacks: &mut C,
         mut admit_batch: A,
-    ) -> DownloadOutcome
+    ) -> (Option<Peer>, DownloadOutcome)
     where
-        A: FnMut(Vec<(SocketAddr, [u8; 80], BlockHash, u32, Vec<u8>)>) -> Result<(), String> + Send,
+        C: PoolCallbacks,
+        A: FnMut(Vec<BlockItem>) -> Result<(), String> + Send,
     {
         let mut result = DownloadOutcome::default();
-        let network = lead.network;
-        let lead_addr = lead.addr;
-        let ibd = lead.ibd;
-        let fail = |result: &mut DownloadOutcome, err: String| {
-            result.failed_source = Some((lead_addr, PeerError::Transport(err)));
-        };
-        if let Err(e) = validate_addrs(addrs, network) {
-            fail(&mut result, e);
-            return result;
-        }
-        if !addrs.contains(&lead_addr) {
-            fail(&mut result, "missing lead peer".into());
-            return result;
-        }
-        if let Err(e) = lead.ensure_ready() {
-            fail(&mut result, e);
-            return result;
-        }
-        if targets.len() > lead.admitted.len() {
-            fail(&mut result, "unadmitted targets".into());
-            return result;
-        }
-        let headers: Vec<_> = targets
-            .iter()
-            .map(|&(_, hash, height)| ValidatedHeader { height, hash })
-            .collect();
-        if !lead.admitted.make_contiguous().ends_with(&headers) {
-            fail(&mut result, "targets must be the admitted suffix".into());
-            return result;
+        let targets = &sweep.targets;
+        if targets.is_empty() {
+            return (lead, result);
         }
         if let Err(e) = validate_targets(targets) {
-            fail(&mut result, e);
-            return result;
-        }
-        lead.admitted.clear();
-        if headers.is_empty() {
-            return result;
-        }
-        let header_tip = targets.last().map(|t| t.2).unwrap_or(tip_height);
-        lead.scheduler.set_recent_header_tip(Some(header_tip));
-        let mut parent = [0; 32];
-        parent.copy_from_slice(&targets[0].0[4..36]);
-        let Ok(start) = HeaderLocator::new(vec![parent]) else {
-            fail(&mut result, "page start".into());
-            return result;
-        };
-        let helper_addrs: Vec<SocketAddr> =
-            addrs.iter().copied().filter(|a| *a != lead_addr).collect();
-        for (addr, e) in self.attach(&helper_addrs, tip_height, now, start, network, ibd, targets) {
-            record_peer_failure(&mut result, addr, e);
-        }
-
-        let mut sources: Vec<Source> = Vec::new();
-        let lead_headers = headers.clone();
-        let lead_peer: &mut Peer = lead;
-        sources.push(Source {
-            addr: lead_addr,
-            fetch: Box::new(move |idxs: &[usize]| {
-                fetch_many_timeout(lead_peer, &lead_headers, idxs, stall_timeout)
-            }),
-        });
-        let mut cells: Vec<Arc<Mutex<Option<Peer>>>> = Vec::new();
-        for peer in std::mem::take(&mut self.helpers) {
-            let cell: Arc<Mutex<Option<Peer>>> = Arc::new(Mutex::new(Some(peer)));
-            let shared = cell.clone();
-            let addr = cell
-                .lock()
-                .unwrap()
+            let addr = lead
                 .as_ref()
                 .map(|p| p.addr)
-                .unwrap_or(lead_addr);
-            let h = headers.clone();
-            cells.push(cell);
-            sources.push(Source {
-                addr,
-                fetch: Box::new(move |idxs: &[usize]| {
-                    let mut guard = shared.lock().unwrap();
-                    match guard.as_mut() {
-                        Some(p) => fetch_many_timeout(p, &h, idxs, stall_timeout),
-                        None => Err(PeerError::Transport("helper closed".into())),
-                    }
-                }),
-            });
+                .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+            result.failed_source = Some((addr, PeerError::Transport(e)));
+            return (lead, result);
+        }
+        if !explicit_helpers.is_empty()
+            && let Err(e) = validate_addrs(explicit_helpers, network)
+        {
+            let addr = lead.as_ref().map(|p| p.addr).unwrap_or(explicit_helpers[0]);
+            result.failed_source = Some((addr, PeerError::Transport(e)));
+            return (lead, result);
         }
 
-        let max_in_flight = credit_bounded_max_in_flight(0);
-        let per_peer_max =
-            MAX_IN_FLIGHT_PER_PEER.min(subcoin_p2p::sync::MAX_BLOCKS_IN_TRANSIT_PER_PEER as usize);
-        let count = headers.len();
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let consumer_stopped = Arc::new(AtomicBool::new(false));
-        let mut helper_successes: Vec<SocketAddr> = Vec::new();
-        let mut helper_bytes: BTreeMap<SocketAddr, usize> = BTreeMap::new();
+        let header_tip = sweep.tip_height;
+        let min_height = targets[0].2;
 
-        type QueuedBlock = (SocketAddr, [u8; 80], BlockHash, u32, Vec<u8>, CreditGuard);
+        // Attach any explicit helpers (used by `--peer` mode and tests).
+        if !explicit_helpers.is_empty()
+            && let Ok(start) = HeaderLocator::new(vec![sweep.parent])
+        {
+            for (addr, e) in self.attach(
+                explicit_helpers,
+                tip_height,
+                now,
+                start,
+                network,
+                ibd,
+                targets,
+                Some(Arc::clone(stop)),
+            ) {
+                record_peer_failure(&mut result, addr, e);
+            }
+        }
+
+        // Gather initial ready, witness-eligible peers: lead (if present) + pooled helpers.
+        let mut initial_peers: Vec<(bool, Peer)> = Vec::new();
+        if let Some(mut lead_peer) = lead {
+            lead_peer.scheduler.set_recent_header_tip(Some(header_tip));
+            if lead_peer.ensure_ready().is_ok()
+                && lead_peer.is_witness_block_eligible(Some(header_tip), min_height)
+            {
+                initial_peers.push((true, lead_peer));
+            } else {
+                let addr = lead_peer.addr;
+                let err = PeerError::Refused(
+                    lead_peer.fail("lead peer not eligible for witness block download"),
+                );
+                record_peer_failure(&mut result, addr, err.clone());
+                callbacks.on_peer_failure(addr, &err);
+            }
+        }
+        for mut helper in std::mem::take(&mut self.helpers) {
+            helper.scheduler.set_recent_header_tip(Some(header_tip));
+            if helper.ensure_ready().is_ok()
+                && helper.is_witness_block_eligible(Some(header_tip), min_height)
+                && !initial_peers.iter().any(|(_, p)| p.addr == helper.addr)
+            {
+                initial_peers.push((false, helper));
+            } else {
+                let _ = helper.fail("helper not ready");
+            }
+        }
+
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(512);
         let consumer_stopped_flag = Arc::clone(&consumer_stopped);
         let consumer_err: Mutex<Option<String>> = Mutex::new(None);
 
-        let pipeline = thread::scope(|scope| {
+        let stream_cfg = StreamConfig {
+            max_in_flight: credit_bounded_max_in_flight((MAX_CONCURRENT_FRAMERS * FRAME) as u32),
+            per_peer_max: MAX_IN_FLIGHT_PER_PEER
+                .min(subcoin_p2p::sync::MAX_BLOCKS_IN_TRANSIT_PER_PEER as usize),
+            refill_low_water: REFILL_LOW_WATER,
+            max_ooo_buffered: MAX_OOO_BUFFERED_BLOCKS,
+            cap_bytes: STREAM_BODY_CAP_BYTES,
+            stall_timeout,
+            hedge_timeout: Duration::from_secs(HEAD_HEDGE_SECS).min(stall_timeout),
+            slow_check_interval: SLOW_CHECK_INTERVAL,
+            slow_warmup: SLOW_WARMUP,
+            ibd,
+            target_peers: TARGET_TOTAL_PEERS,
+        };
+
+        let pipe_out = thread::scope(|scope| {
             let consumer_err_ref = &consumer_err;
             let consumer = scope.spawn(move || {
                 let _exit_guard = ConsumerExitGuard(consumer_stopped_flag);
                 const MAX_BATCH_BLKS: usize = 256;
                 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+                const COALESCE_TARGET_BLKS: usize = 128;
+                const COALESCE_TARGET_BYTES: usize = 4 * 1024 * 1024;
+                const COALESCE_WINDOW: Duration = Duration::from_millis(25);
                 while let Ok((s, h, hash, ht, body, guard)) = rx.recv() {
                     let mut batch = Vec::with_capacity(64);
                     let mut guards = Vec::with_capacity(64);
                     let mut batch_bytes = body.len();
                     batch.push((s, h, hash, ht, body));
                     guards.push(guard);
+                    let coalesce_deadline = Instant::now() + COALESCE_WINDOW;
                     while batch.len() < MAX_BATCH_BLKS && batch_bytes < MAX_BATCH_BYTES {
-                        match rx.try_recv() {
-                            Ok((s, h, hash, ht, body, guard)) => {
-                                let len = body.len();
-                                if batch_bytes + len > MAX_BATCH_BYTES {
-                                    let res = admit_batch(std::mem::take(&mut batch));
-                                    guards.clear();
-                                    if let Err(e) = res {
-                                        *consumer_err_ref.lock().unwrap() = Some(e);
-                                        return;
+                        let next_item = match rx.try_recv() {
+                            Ok(item) => Some(item),
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                if batch.len() < COALESCE_TARGET_BLKS
+                                    && batch_bytes < COALESCE_TARGET_BYTES
+                                {
+                                    let rem =
+                                        coalesce_deadline.saturating_duration_since(Instant::now());
+                                    if rem.is_zero() {
+                                        break;
                                     }
-                                    batch_bytes = len;
-                                    batch.push((s, h, hash, ht, body));
-                                    guards.push(guard);
+                                    match rx.recv_timeout(rem) {
+                                        Ok(item) => Some(item),
+                                        Err(
+                                            mpsc::RecvTimeoutError::Timeout
+                                            | mpsc::RecvTimeoutError::Disconnected,
+                                        ) => break,
+                                    }
                                 } else {
-                                    batch_bytes += len;
-                                    batch.push((s, h, hash, ht, body));
-                                    guards.push(guard);
+                                    break;
                                 }
                             }
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        };
+                        let Some((s, h, hash, ht, body, guard)) = next_item else {
+                            break;
+                        };
+                        let len = body.len();
+                        if batch_bytes + len > MAX_BATCH_BYTES {
+                            let res = admit_batch(std::mem::take(&mut batch));
+                            guards.clear();
+                            if let Err(e) = res {
+                                *consumer_err_ref.lock().unwrap() = Some(e);
+                                return;
+                            }
+                            batch_bytes = len;
+                            batch.push((s, h, hash, ht, body));
+                            guards.push(guard);
+                        } else {
+                            batch_bytes += len;
+                            batch.push((s, h, hash, ht, body));
+                            guards.push(guard);
                         }
                     }
                     let res = admit_batch(batch);
@@ -773,82 +1631,210 @@ impl DownloadPool {
                 }
             });
 
-            let (_, pipe_out) = run_continuous_pipeline_bounded(
-                sources,
-                count,
-                max_in_flight,
-                per_peer_max,
-                stall_timeout,
-                &queued_bytes,
+            let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+            let initial_next_slot = initial_peers.len();
+            let mut initial_workers = Vec::with_capacity(initial_peers.len());
+            for (slot, (is_lead, peer)) in initial_peers.into_iter().enumerate() {
+                match spawn_real_peer(
+                    scope,
+                    slot,
+                    peer,
+                    is_lead,
+                    ev_tx.clone(),
+                    Arc::clone(&global_reserved),
+                ) {
+                    Ok(w) => initial_workers.push(w),
+                    Err(boxed) => {
+                        let (mut p, e) = *boxed;
+                        let addr = p.addr;
+                        let _ = p.fail("spawn failed");
+                        record_peer_failure(&mut result, addr, e.clone());
+                        callbacks.on_peer_failure(addr, &e);
+                    }
+                }
+            }
+
+            let out = run_streaming_coordinator(
+                scope,
+                targets,
+                initial_workers,
+                initial_next_slot,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
                 &consumer_stopped,
-                |src, idx, payload| {
-                    let len = payload.len();
-                    if src != lead_addr {
-                        push_unique(&mut helper_successes, src);
-                        *helper_bytes.entry(src).or_insert(0) += len;
+                stop,
+                stream_cfg,
+                callbacks,
+                |scope, addr, frontier_idx, ev_tx, probe_cancel| {
+                    let check_end = frontier_idx
+                        .saturating_add(MAX_HEADERS_RESULTS)
+                        .min(targets.len());
+                    let check_slice: Vec<Target> = targets[frontier_idx..check_end].to_vec();
+                    let frontier_height = check_slice.first().map_or(tip_height, |t| t.2);
+                    let mut parent = [0u8; 32];
+                    if let Some(first) = check_slice.first() {
+                        parent.copy_from_slice(&first.0[4..36]);
                     }
-                    let (hdr, hash, height) = targets[idx];
-                    let guard = CreditGuard::new(&queued_bytes, len);
-                    if tx.send((src, hdr, hash, height, payload, guard)).is_err() {
-                        return Err("batch consumer stopped".into());
-                    }
-                    Ok(())
+                    scope.spawn(move || {
+                        if probe_cancel.load(Ordering::Acquire) {
+                            let _ = ev_tx.send(WorkerEvent::ProbeErr {
+                                addr,
+                                err: PeerError::Transport("cancelled".into()),
+                            });
+                            return;
+                        }
+                        let loc = match HeaderLocator::new(vec![parent]) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                let _ = ev_tx.send(WorkerEvent::ProbeErr {
+                                    addr,
+                                    err: PeerError::Transport(format!("locator: {e:?}")),
+                                });
+                                return;
+                            }
+                        };
+                        let res = Peer::connect_slot(
+                            addr,
+                            tip_height,
+                            now,
+                            loc,
+                            network,
+                            super::ConnectOpts {
+                                slot: 1,
+                                ibd,
+                                learn_addrs: false,
+                                connect_timeout: Some(HELPER_CONNECT_TIMEOUT),
+                                cancel: Some(probe_cancel),
+                            },
+                        )
+                        .and_then(|mut peer| {
+                            let saved = peer.headers_timeout;
+                            peer.headers_timeout = HELPER_HEADERS_TIMEOUT;
+                            peer.require_page(&check_slice)?;
+                            peer.headers_timeout = saved;
+                            peer.scheduler.set_recent_header_tip(Some(header_tip));
+                            if !peer.is_witness_block_eligible(Some(header_tip), frontier_height) {
+                                return Err(PeerError::Refused(
+                                    peer.fail("peer not eligible for witness block download"),
+                                ));
+                            }
+                            Ok(peer)
+                        });
+                        match res {
+                            Ok(peer) => {
+                                let _ = ev_tx.send(WorkerEvent::ProbeOk {
+                                    addr,
+                                    peer: Box::new(peer),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = ev_tx.send(WorkerEvent::ProbeErr { addr, err });
+                            }
+                        }
+                    });
                 },
             );
-            drop(tx);
             let _ = consumer.join();
-            pipe_out
+            out
         });
 
         let admit_failed =
-            pipeline.admit_error.is_some() || consumer_err.into_inner().unwrap().is_some();
-        result.helper_successes = helper_successes;
-        for (addr, e) in pipeline.failures {
+            pipe_out.admit_error.is_some() || consumer_err.into_inner().unwrap().is_some();
+        result.helper_successes = pipe_out.helper_successes;
+        for (addr, e) in pipe_out.failures {
             record_peer_failure(&mut result, addr, e);
         }
-        let mut surviving: Vec<Peer> = Vec::new();
-        for cell in cells {
-            if let Some(peer) = cell.lock().unwrap().take()
-                && peer.scheduler.peer_phase(peer.id) == Some(Phase::Ready)
-                && !result.peer_failures.iter().any(|(a, _)| *a == peer.addr)
-            {
-                surviving.push(peer);
+        let mut returned_lead: Option<Peer> = None;
+        for (is_lead, peer) in pipe_out.returned_peers {
+            if is_lead && returned_lead.is_none() {
+                returned_lead = Some(peer);
+            } else if self.helpers.len() < MAX_HELPERS {
+                self.helpers.push(peer);
             }
         }
-        if ibd && count >= 256 && surviving.len() >= 5 {
-            let mut totals: Vec<(usize, SocketAddr)> = surviving
-                .iter()
-                .map(|p| (*helper_bytes.get(&p.addr).unwrap_or(&0), p.addr))
-                .collect();
-            totals.sort_unstable_by_key(|&(b, _)| b);
-            let median = totals[totals.len() / 2].0;
-            let (slow_bytes, slow_addr) = totals[0];
-            if median > 0 && slow_bytes < median / 4 {
-                surviving.retain(|p| p.addr != slow_addr);
-            }
-        }
-        self.helpers = surviving;
-        if !admit_failed && let Some(f) = pipeline.failed_source {
+        if !admit_failed && let Some(f) = pipe_out.failed_source {
             result.failed_source = Some(f);
         }
-        result
+        (returned_lead, result)
     }
-}
 
-fn fetch_many_timeout(
-    peer: &mut Peer,
-    headers: &[ValidatedHeader],
-    idxs: &[usize],
-    timeout: Duration,
-) -> Result<Vec<(usize, Vec<u8>)>, PeerError> {
-    let slice: Vec<ValidatedHeader> = idxs.iter().map(|&i| headers[i]).collect();
-    let batch = peer.fetch_batch_timeout(&slice, timeout)?;
-    let mut out = Vec::with_capacity(batch.len());
-    for (&idx, (body, payload)) in idxs.iter().zip(batch) {
-        peer.release_ordered_body(body)?;
-        out.push((idx, payload));
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn download_streaming_lead_ref<C, A>(
+        &mut self,
+        lead: &mut Peer,
+        explicit_helpers: &[SocketAddr],
+        tip_height: u32,
+        now: u64,
+        sweep: &ValidatedSweep,
+        stall_timeout: Duration,
+        stop: &Arc<AtomicBool>,
+        callbacks: &mut C,
+        admit_batch: A,
+    ) -> DownloadOutcome
+    where
+        C: PoolCallbacks,
+        A: FnMut(Vec<BlockItem>) -> Result<(), String> + Send,
+    {
+        let network = lead.network;
+        let ibd = lead.ibd;
+        // Temporarily swap `lead` out with a closed placeholder so tests passing `&mut Peer`
+        // exercise the owned-peer production pipeline.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let dummy_stream = std::net::TcpStream::connect(laddr).unwrap();
+        drop(listener);
+        let dummy_nonce = crate::nonces::issue().unwrap();
+        let mut dummy_sched =
+            subcoin_p2p::sync::SyncScheduler::new(subcoin_p2p::sync::SchedulerConfig::new(network))
+                .unwrap();
+        let _ = dummy_sched.add_peer(lead.id);
+        let dummy = Peer {
+            network,
+            id: lead.id,
+            _nonce: dummy_nonce,
+            stream: dummy_stream,
+            addr: lead.addr,
+            start_height: lead.start_height,
+            scheduler: dummy_sched,
+            session_id: lead.session_id,
+            framer: subcoin_p2p::inbound::InboundFramer::new(network),
+            discard_checksum: subcoin_crypto::StreamChecksum::default(),
+            active_body: None,
+            locator: lead.locator.clone(),
+            initial: lead.initial,
+            admitted: std::collections::VecDeque::new(),
+            crypto: subcoin_crypto::ScriptVerifier::new(),
+            started: lead.started,
+            headers_timeout: lead.headers_timeout,
+            ibd,
+            learn_addrs: false,
+            learned_addrs: Vec::new(),
+            addr_msgs_seen: 0,
+            addr_entries_total: 0,
+            cancel: None,
+        };
+        let owned_lead = std::mem::replace(lead, dummy);
+        let (ret, outcome) = self.download_streaming_batched(
+            Some(owned_lead),
+            explicit_helpers,
+            tip_height,
+            now,
+            sweep,
+            network,
+            ibd,
+            stall_timeout,
+            stop,
+            callbacks,
+            admit_batch,
+        );
+        if let Some(p) = ret {
+            *lead = p;
+        }
+        outcome
     }
-    Ok(out)
 }
 
 impl Peer {
@@ -896,6 +1882,7 @@ impl Peer {
     }
 
     fn require_page(&mut self, targets: &[Target]) -> Result<(), PeerError> {
+        let check = &targets[..targets.len().min(MAX_HEADERS_RESULTS)];
         let deadline = self
             .request_deadline(self.headers_timeout)
             .map_err(PeerError::Transport)?;
@@ -907,8 +1894,7 @@ impl Peer {
             self.elapsed_secs(),
             &frame.payload,
             |raw| {
-                matched =
-                    raw.len() >= targets.len() && raw.iter().zip(targets).all(|(h, t)| *h == t.0);
+                matched = raw.len() >= check.len() && raw.iter().zip(check).all(|(h, t)| *h == t.0);
                 HeaderAdmission::Deferred
             },
         ) {
@@ -965,9 +1951,13 @@ impl Peer {
         ordered: &mut Vec<OrderedBody>,
         payloads: &mut BTreeMap<BlockHash, Vec<u8>>,
     ) -> Result<(), PeerError> {
-        let deadline = self
-            .request_deadline(timeout)
+        let max_deadline = self
+            .request_deadline(timeout.saturating_mul(4))
             .map_err(PeerError::Transport)?;
+        let mut deadline = self
+            .request_deadline(timeout)
+            .map_err(PeerError::Transport)?
+            .min(max_deadline);
         self.drive_tick_err(deadline)?;
         self.scheduler
             .enqueue_validated_headers(headers)
@@ -1022,6 +2012,10 @@ impl Peer {
             };
             ordered.extend(ordered_ready);
             payloads.insert(info.hash, frame.payload);
+            deadline = self
+                .request_deadline(timeout)
+                .map_err(PeerError::Transport)?
+                .min(max_deadline);
         }
         if ordered.len() != headers.len()
             || ordered.iter().zip(headers).any(|(body, header)| {
@@ -1089,7 +2083,89 @@ fn validate_targets(targets: &[Target]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_targets(n: usize) -> Vec<Target> {
+        (0..n)
+            .map(|i| {
+                let mut hdr = [0u8; 80];
+                hdr[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+                let mut hash = [0u8; 32];
+                hash[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+                hash[31] = 0x5a;
+                (hdr, hash, (i + 1) as u32)
+            })
+            .collect()
+    }
+
+    fn test_cfg() -> StreamConfig {
+        StreamConfig {
+            max_in_flight: MAX_IN_FLIGHT_BLOCKS,
+            per_peer_max: MAX_IN_FLIGHT_PER_PEER,
+            refill_low_water: REFILL_LOW_WATER,
+            max_ooo_buffered: MAX_OOO_BUFFERED_BLOCKS,
+            cap_bytes: MAX_BODY_RESERVED_BYTES as usize,
+            stall_timeout: Duration::from_secs(2),
+            hedge_timeout: Duration::from_millis(120),
+            slow_check_interval: Duration::from_secs(30),
+            slow_warmup: Duration::from_secs(15),
+            ibd: true,
+            target_peers: 8,
+        }
+    }
+
+    fn spawn_mock_worker<'scope, 'env, F>(
+        scope: &'scope thread::Scope<'scope, 'env>,
+        slot: usize,
+        addr: SocketAddr,
+        ev_tx: mpsc::Sender<WorkerEvent>,
+        mut handler: F,
+    ) -> ActiveWorker<'scope>
+    where
+        F: FnMut(Vec<AssignItem>, &mpsc::Sender<WorkerEvent>, &AtomicBool) -> Result<(), PeerError>
+            + Send
+            + 'scope,
+    {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<AssignItem>>();
+        let stop_peer = Arc::new(AtomicBool::new(false));
+        let clean_stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_peer);
+        scope.spawn(move || {
+            let mut exit_err = None;
+            while let Ok(items) = cmd_rx.recv() {
+                if stop_bg.load(Ordering::Acquire) {
+                    drop(items);
+                    break;
+                }
+                if let Err(e) = handler(items, &ev_tx, &stop_bg) {
+                    exit_err = Some(e);
+                    break;
+                }
+            }
+            let _ = ev_tx.send(WorkerEvent::Dead {
+                slot,
+                addr,
+                err: exit_err,
+            });
+        });
+        let now = Instant::now();
+        ActiveWorker {
+            slot,
+            addr,
+            cmd_tx: Some(cmd_tx),
+            writer_handle: None,
+            stop_peer,
+            clean_stop,
+            shutdown: Box::new(|| {}),
+            assigned: BTreeMap::new(),
+            last_block_at: now,
+            joined_at: now,
+            window_bytes: 0,
+            total_bytes: 0,
+            is_lead: slot == 0,
+            evicted: false,
+        }
+    }
 
     #[test]
     fn record_peer_failure_removes_prior_wave_success() {
@@ -1121,45 +2197,329 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_reassigns_stalled_index_to_fast_peer() {
-        let slow: SocketAddr = "127.0.0.1:1111".parse().unwrap();
-        let fast: SocketAddr = "127.0.0.1:2222".parse().unwrap();
-        let sources = vec![
-            Source {
-                addr: slow,
-                fetch: Box::new(|idxs| {
-                    thread::sleep(Duration::from_millis(350));
-                    Ok(idxs.iter().map(|&i| (i, vec![i as u8])).collect())
-                }),
-            },
-            Source {
-                addr: fast,
-                fetch: Box::new(|idxs| Ok(idxs.iter().map(|&i| (i, vec![i as u8])).collect())),
-            },
-        ];
-        let mut admitted = Vec::new();
+    fn streaming_delivers_block_zero_without_waiting_for_full_16_block_batch() {
+        let targets = make_targets(16);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(32);
+        let first_delivered = Arc::new(Mutex::new(None::<Instant>));
+        let first_delivered_bg = Arc::clone(&first_delivered);
         let start = Instant::now();
-        let mut delivered_elapsed = Duration::ZERO;
-        let (_, outcome) = run_continuous_pipeline(
-            sources,
-            2,
-            2,
-            1,
-            Duration::from_millis(80),
-            |_src, idx, payload| {
-                admitted.push((idx, payload));
-                if admitted.len() == 2 {
-                    delivered_elapsed = start.elapsed();
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || {
+                let mut count = 0usize;
+                while let Ok((_, _, _, ht, _, _guard)) = rx.recv() {
+                    if ht == 1 {
+                        *first_delivered_bg.lock().unwrap() = Some(Instant::now());
+                    }
+                    count += 1;
+                }
+                count
+            });
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let addr: SocketAddr = "127.0.0.1:1111".parse().unwrap();
+            let worker = spawn_mock_worker(scope, 0, addr, ev_tx.clone(), move |items, ev, _| {
+                for (idx, _hash, attempt, mut charge) in items {
+                    if idx > 0 {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    let payload = vec![idx as u8; 64];
+                    charge.shrink_to(payload.len());
+                    let _ = ev.send(WorkerEvent::Block {
+                        slot: 0,
+                        idx,
+                        attempt,
+                        addr,
+                        payload,
+                        charge,
+                    });
                 }
                 Ok(())
-            },
-        );
+            });
+            let mut cb = NoopCallbacks;
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![worker],
+                1,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                test_cfg(),
+                &mut cb,
+                |_, _, _, _, _| {},
+            );
+            assert!(out.admit_error.is_none());
+            assert!(out.failed_source.is_none());
+            assert_eq!(consumer.join().unwrap(), 16);
+        });
+        let block0_latency = first_delivered
+            .lock()
+            .unwrap()
+            .unwrap()
+            .duration_since(start);
         assert!(
-            delivered_elapsed < Duration::from_millis(300),
-            "stalled peer blocked delivery: {delivered_elapsed:?}"
+            block0_latency < Duration::from_millis(200),
+            "block 0 waited for the 16-block batch: {block0_latency:?}"
         );
-        assert_eq!(admitted, vec![(0usize, vec![0u8]), (1, vec![1])]);
-        assert!(outcome.admit_error.is_none());
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn sliding_window_refills_peer_before_all_16_blocks_drain() {
+        let targets = make_targets(32);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(64);
+        let refilled_while_in_flight = Arc::new(AtomicBool::new(false));
+        let refilled_bg = Arc::clone(&refilled_while_in_flight);
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || {
+                let mut got = Vec::new();
+                while let Ok((_, _, _, ht, _, _g)) = rx.recv() {
+                    got.push(ht);
+                }
+                got
+            });
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let addr: SocketAddr = "127.0.0.1:1112".parse().unwrap();
+            let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<AssignItem>>();
+            let stop_peer = Arc::new(AtomicBool::new(false));
+            let clean_stop = Arc::new(AtomicBool::new(false));
+            let ev_bg = ev_tx.clone();
+            scope.spawn(move || {
+                let mut queue: VecDeque<AssignItem> = VecDeque::new();
+                while let Ok(first_batch) = cmd_rx.recv() {
+                    queue.extend(first_batch);
+                    while let Some((idx, _hash, attempt, mut charge)) = queue.pop_front() {
+                        let payload = vec![idx as u8; 64];
+                        charge.shrink_to(payload.len());
+                        let _ = ev_bg.send(WorkerEvent::Block {
+                            slot: 0,
+                            idx,
+                            attempt,
+                            addr,
+                            payload,
+                            charge,
+                        });
+                        // Give coordinator a chance to refill while items remain in `queue`.
+                        thread::sleep(Duration::from_millis(2));
+                        while let Ok(more) = cmd_rx.try_recv() {
+                            if !queue.is_empty() {
+                                refilled_bg.store(true, Ordering::Release);
+                            }
+                            queue.extend(more);
+                        }
+                    }
+                }
+                let _ = ev_bg.send(WorkerEvent::Dead {
+                    slot: 0,
+                    addr,
+                    err: None,
+                });
+            });
+            let now = Instant::now();
+            let worker = ActiveWorker {
+                slot: 0,
+                addr,
+                cmd_tx: Some(cmd_tx),
+                writer_handle: None,
+                stop_peer,
+                clean_stop,
+                shutdown: Box::new(|| {}),
+                assigned: BTreeMap::new(),
+                last_block_at: now,
+                joined_at: now,
+                window_bytes: 0,
+                total_bytes: 0,
+                is_lead: true,
+                evicted: false,
+            };
+            let mut cb = NoopCallbacks;
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![worker],
+                1,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                test_cfg(),
+                &mut cb,
+                |_, _, _, _, _| {},
+            );
+            assert!(out.failed_source.is_none());
+            assert_eq!(consumer.join().unwrap().len(), 32);
+        });
+        assert!(
+            refilled_while_in_flight.load(Ordering::Acquire),
+            "expected continuous sliding refill while prior blocks were still in flight"
+        );
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn head_of_line_hedge_unblocks_stalled_peer_and_reclaims_credits() {
+        let targets = make_targets(2);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(16);
+        let start = Instant::now();
+        let mut cfg = test_cfg();
+        cfg.per_peer_max = 1;
+        cfg.max_in_flight = 2;
+        cfg.hedge_timeout = Duration::from_millis(80);
+        cfg.stall_timeout = Duration::from_millis(600);
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || {
+                let mut got = Vec::new();
+                while let Ok((_, _, _, ht, _, _g)) = rx.recv() {
+                    got.push(ht);
+                }
+                got
+            });
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let slow: SocketAddr = "127.0.0.1:2111".parse().unwrap();
+            let fast: SocketAddr = "127.0.0.1:2222".parse().unwrap();
+            let w0 = spawn_mock_worker(scope, 0, slow, ev_tx.clone(), move |items, ev, stop_p| {
+                for (idx, _, attempt, mut charge) in items {
+                    let until = Instant::now() + Duration::from_millis(350);
+                    while Instant::now() < until {
+                        if stop_p.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    let payload = vec![idx as u8; 32];
+                    charge.shrink_to(payload.len());
+                    let _ = ev.send(WorkerEvent::Block {
+                        slot: 0,
+                        idx,
+                        attempt,
+                        addr: slow,
+                        payload,
+                        charge,
+                    });
+                }
+                Ok(())
+            });
+            let w1 = spawn_mock_worker(scope, 1, fast, ev_tx.clone(), move |items, ev, _| {
+                for (idx, _, attempt, mut charge) in items {
+                    let payload = vec![idx as u8; 32];
+                    charge.shrink_to(payload.len());
+                    let _ = ev.send(WorkerEvent::Block {
+                        slot: 1,
+                        idx,
+                        attempt,
+                        addr: fast,
+                        payload,
+                        charge,
+                    });
+                }
+                Ok(())
+            });
+            let mut cb = NoopCallbacks;
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![w0, w1],
+                2,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                cfg,
+                &mut cb,
+                |_, _, _, _, _| {},
+            );
+            assert!(out.admit_error.is_none());
+            assert_eq!(consumer.join().unwrap(), vec![1, 2]);
+        });
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "hedged head-of-line took too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn stalled_consumer_with_512_queued_blocks_does_not_block_coordinator_stop() {
+        let targets = make_targets(600);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(512);
+        let stop_trigger = Arc::clone(&stop);
+
+        let start = Instant::now();
+        thread::scope(|scope| {
+            // Consumer intentionally never drains rx until stop fires, filling all 512 slots.
+            let consumer = scope.spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                stop_trigger.store(true, Ordering::Release);
+                thread::sleep(Duration::from_millis(20));
+                drop(rx);
+            });
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let addr: SocketAddr = "127.0.0.1:3111".parse().unwrap();
+            let w0 = spawn_mock_worker(scope, 0, addr, ev_tx.clone(), move |items, ev, stop_p| {
+                for (idx, _, attempt, mut charge) in items {
+                    if stop_p.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let payload = vec![0u8; 64];
+                    charge.shrink_to(payload.len());
+                    let _ = ev.send(WorkerEvent::Block {
+                        slot: 0,
+                        idx,
+                        attempt,
+                        addr,
+                        payload,
+                        charge,
+                    });
+                }
+                Ok(())
+            });
+            let mut cb = NoopCallbacks;
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![w0],
+                1,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                test_cfg(),
+                &mut cb,
+                |_, _, _, _, _| {},
+            );
+            assert!(out.admit_error.is_some());
+            consumer.join().unwrap();
+        });
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "coordinator blocked on full consumer channel: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -1226,7 +2586,6 @@ mod tests {
                 }
             }
             send(&mut s, *b"verack\0\0\0\0\0\0", &[]);
-            // Initial handshake getheaders -> single headers reply; 2nd attach reuses helper without reconnect or re-fetch.
             loop {
                 let (cmd, _) = recv(&mut s, &crypto);
                 if cmd == *b"getheaders\0\0" {
@@ -1253,7 +2612,8 @@ mod tests {
                 loc.clone(),
                 Network::Regtest,
                 true,
-                &targets
+                &targets,
+                None,
             )
             .is_empty()
         );
@@ -1266,7 +2626,8 @@ mod tests {
                 loc,
                 Network::Regtest,
                 true,
-                &targets
+                &targets,
+                None,
             )
             .is_empty()
         );
@@ -1281,133 +2642,312 @@ mod tests {
 
     #[test]
     fn pipeline_global_in_flight_never_exceeds_cap() {
+        let targets = make_targets(6);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(16);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let make = |in_flight: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>| {
-            let in_flight = in_flight.clone();
-            let peak = peak.clone();
-            Box::new(move |idxs: &[usize]| {
-                let cur = in_flight.fetch_add(idxs.len(), Ordering::SeqCst) + idxs.len();
-                peak.fetch_max(cur, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(30));
-                in_flight.fetch_sub(idxs.len(), Ordering::SeqCst);
-                Ok(idxs.iter().map(|&i| (i, vec![i as u8])).collect())
-            })
-                as Box<dyn FnMut(&[usize]) -> Result<Vec<(usize, Vec<u8>)>, PeerError> + Send>
-        };
-        let sources = vec![
-            Source {
-                addr: "127.0.0.1:1".parse().unwrap(),
-                fetch: make(&in_flight, &peak),
-            },
-            Source {
-                addr: "127.0.0.1:2".parse().unwrap(),
-                fetch: make(&in_flight, &peak),
-            },
-            Source {
-                addr: "127.0.0.1:3".parse().unwrap(),
-                fetch: make(&in_flight, &peak),
-            },
-        ];
-        let (_, outcome) =
-            run_continuous_pipeline(sources, 6, 2, 2, Duration::from_secs(1), |_, _, _| Ok(()));
+        let mut cfg = test_cfg();
+        cfg.max_in_flight = 2;
+        cfg.per_peer_max = 2;
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || {
+                let mut n = 0;
+                while rx.recv().is_ok() {
+                    n += 1;
+                }
+                n
+            });
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let mut workers = Vec::new();
+            for slot in 0..3 {
+                let addr: SocketAddr = format!("127.0.0.1:{}", 4100 + slot).parse().unwrap();
+                let inf = Arc::clone(&in_flight);
+                let pk = Arc::clone(&peak);
+                workers.push(spawn_mock_worker(
+                    scope,
+                    slot,
+                    addr,
+                    ev_tx.clone(),
+                    move |items, ev, _| {
+                        let cur = inf.fetch_add(items.len(), Ordering::SeqCst) + items.len();
+                        pk.fetch_max(cur, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(20));
+                        for (idx, _, attempt, mut charge) in items {
+                            let payload = vec![idx as u8; 32];
+                            charge.shrink_to(payload.len());
+                            inf.fetch_sub(1, Ordering::SeqCst);
+                            let _ = ev.send(WorkerEvent::Block {
+                                slot,
+                                idx,
+                                attempt,
+                                addr,
+                                payload,
+                                charge,
+                            });
+                        }
+                        Ok(())
+                    },
+                ));
+            }
+            let mut cb = NoopCallbacks;
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                workers,
+                3,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                cfg,
+                &mut cb,
+                |_, _, _, _, _| {},
+            );
+            assert!(out.failed_source.is_none());
+            assert_eq!(consumer.join().unwrap(), 6);
+        });
         assert!(
             peak.load(Ordering::SeqCst) <= 2,
             "peak {}",
             peak.load(Ordering::SeqCst)
         );
-        assert!(outcome.failed_source.is_none());
-    }
-
-    #[test]
-    fn pipeline_out_of_order_buffer_respects_global_credit_cap() {
-        // Source 0 holds idx 0 until released; source 1 delivers immediately.
-        // With max_in_flight = 3, source 1 must never fetch beyond the 2 remaining
-        // slots while idx 0 is still blocking ordered admission.
-        let dispatched = Arc::new(AtomicUsize::new(0));
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let d0 = dispatched.clone();
-        let d1 = dispatched.clone();
-        let sources = vec![
-            Source {
-                addr: "127.0.0.1:1".parse().unwrap(),
-                fetch: Box::new(move |idxs: &[usize]| {
-                    d0.fetch_add(idxs.len(), Ordering::SeqCst);
-                    if idxs.contains(&0) {
-                        let _ = release_rx.recv_timeout(Duration::from_millis(80));
-                    }
-                    Ok(idxs.iter().map(|&i| (i, vec![i as u8])).collect())
-                }),
-            },
-            Source {
-                addr: "127.0.0.1:2".parse().unwrap(),
-                fetch: Box::new(move |idxs: &[usize]| {
-                    let total = d1.fetch_add(idxs.len(), Ordering::SeqCst) + idxs.len();
-                    if total >= 3 {
-                        let _ = release_tx.send(());
-                    }
-                    Ok(idxs.iter().map(|&i| (i, vec![i as u8])).collect())
-                }),
-            },
-        ];
-        let mut admitted = Vec::new();
-        let (_, outcome) =
-            run_continuous_pipeline(sources, 5, 3, 1, Duration::from_secs(2), |_, idx, _| {
-                admitted.push(idx);
-                Ok(())
-            });
-        assert!(outcome.failed_source.is_none());
-        assert_eq!(admitted, vec![0, 1, 2, 3, 4]);
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn pipeline_consumer_error_under_credit_pressure_terminates_and_releases_credits() {
-        let queued = Arc::new(AtomicUsize::new(0));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::sync_channel::<(usize, CreditGuard)>(4);
+        let targets = make_targets(4);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(4);
 
-        // Pre-saturate external_queued_bytes with a guard owned by the consumer so the
-        // producer must block on credit pressure until the consumer fails and drops it.
         let big_charge = (MAX_BODY_RESERVED_BYTES as usize).saturating_sub(FRAME / 2);
-        let pre_guard = CreditGuard::new(&queued, big_charge);
-        tx.send((0, pre_guard)).unwrap();
+        let pre_guard = ByteCharge::try_new(
+            &global_reserved,
+            big_charge,
+            MAX_BODY_RESERVED_BYTES as usize,
+        )
+        .unwrap();
 
-        let stopped_bg = Arc::clone(&stopped);
-        let consumer = thread::spawn(move || {
-            let _exit = ConsumerExitGuard(stopped_bg);
-            thread::sleep(Duration::from_millis(20));
-            drop(rx);
-        });
-
-        let sources = vec![Source {
-            addr: "127.0.0.1:1".parse().unwrap(),
-            fetch: Box::new(|idxs: &[usize]| {
-                Ok(idxs.iter().map(|&i| (i, vec![0u8; 64])).collect())
-            }),
-        }];
+        let stopped_bg = Arc::clone(&consumer_stopped);
         let start = Instant::now();
-        let (_, outcome) = run_continuous_pipeline_bounded(
-            sources,
-            4,
-            2,
-            1,
-            Duration::from_secs(2),
-            &queued,
-            &stopped,
-            |_, idx, body| {
-                let guard = CreditGuard::new(&queued, body.len());
-                tx.send((idx + 1, guard))
-                    .map_err(|_| "batch consumer stopped".to_string())
-            },
-        );
-        drop(tx);
-        consumer.join().unwrap();
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || {
+                let _exit = ConsumerExitGuard(stopped_bg);
+                let _hold = pre_guard;
+                thread::sleep(Duration::from_millis(30));
+                drop(rx);
+            });
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let addr: SocketAddr = "127.0.0.1:5111".parse().unwrap();
+            let w0 = spawn_mock_worker(scope, 0, addr, ev_tx.clone(), move |items, ev, _| {
+                for (idx, _, attempt, mut charge) in items {
+                    let payload = vec![0u8; 64];
+                    charge.shrink_to(payload.len());
+                    let _ = ev.send(WorkerEvent::Block {
+                        slot: 0,
+                        idx,
+                        attempt,
+                        addr,
+                        payload,
+                        charge,
+                    });
+                }
+                Ok(())
+            });
+            let mut cb = NoopCallbacks;
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![w0],
+                1,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                test_cfg(),
+                &mut cb,
+                |_, _, _, _, _| {},
+            );
+            consumer.join().unwrap();
+            assert!(out.admit_error.is_some());
+        });
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "producer hung after consumer exit: {:?}",
             start.elapsed()
         );
-        assert!(outcome.admit_error.is_some());
-        assert_eq!(queued.load(Ordering::Acquire), 0);
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn stall_eviction_requeues_and_triggers_mid_stream_replacement_probe() {
+        struct OnceCandidate {
+            cand: Option<SocketAddr>,
+            failures: Vec<SocketAddr>,
+            counts: Vec<u32>,
+        }
+        impl PoolCallbacks for OnceCandidate {
+            fn select_candidates(
+                &mut self,
+                _exclude: &[SocketAddr],
+                _need: usize,
+            ) -> Vec<SocketAddr> {
+                self.cand.take().into_iter().collect()
+            }
+            fn on_peer_failure(&mut self, addr: SocketAddr, _err: &PeerError) {
+                self.failures.push(addr);
+            }
+            fn on_peer_success(&mut self, _addr: SocketAddr) {}
+            fn on_connected_count(&mut self, count: u32) {
+                self.counts.push(count);
+            }
+        }
+
+        let targets = make_targets(2);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(8);
+        let mut cfg = test_cfg();
+        cfg.stall_timeout = Duration::from_millis(150);
+        cfg.hedge_timeout = Duration::from_secs(5);
+        cfg.target_peers = 2;
+
+        let stalled_addr: SocketAddr = "127.0.0.1:6111".parse().unwrap();
+        let repl_addr: SocketAddr = "127.0.0.1:6222".parse().unwrap();
+        let probe_launched = Arc::new(AtomicBool::new(false));
+        let probe_launched_bg = Arc::clone(&probe_launched);
+        let mut cb = OnceCandidate {
+            cand: Some(repl_addr),
+            failures: Vec::new(),
+            counts: Vec::new(),
+        };
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || while rx.recv().is_ok() {});
+            let (ev_tx, ev_rx) = mpsc::channel();
+            // Worker 0 stalls indefinitely until evicted via stop_peer.
+            let w0 = spawn_mock_worker(
+                scope,
+                0,
+                stalled_addr,
+                ev_tx.clone(),
+                move |_items, _, stop_p| {
+                    while !stop_p.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                },
+            );
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![w0],
+                1,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                cfg,
+                &mut cb,
+                |scope, addr, _frontier, ev_tx, _cancel| {
+                    probe_launched_bg.store(true, Ordering::Release);
+                    scope.spawn(move || {
+                        let _ = ev_tx.send(WorkerEvent::ProbeErr {
+                            addr,
+                            err: PeerError::Transport("mock probe done".into()),
+                        });
+                    });
+                },
+            );
+            consumer.join().unwrap();
+            assert!(out.failed_source.is_some());
+        });
+        assert!(
+            probe_launched.load(Ordering::Acquire),
+            "expected mid-stream probe launch"
+        );
+        assert!(
+            cb.failures.contains(&stalled_addr),
+            "expected stalled peer evicted"
+        );
+        assert!(
+            cb.failures.contains(&repl_addr),
+            "expected probe failure recorded"
+        );
+        assert!(
+            cb.counts.contains(&0),
+            "expected live connected count to drop to 0"
+        );
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn non_zero_initial_slot_preserves_event_identity_when_slot_zero_failed() {
+        let targets = make_targets(2);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(8);
+        let addr: SocketAddr = "127.0.0.1:7111".parse().unwrap();
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || {
+                let mut got = Vec::new();
+                while let Ok((_, _, _, ht, _, _)) = rx.recv() {
+                    got.push(ht);
+                }
+                got
+            });
+            let (ev_tx, ev_rx) = mpsc::channel();
+            // Simulate slot 0 failing to spawn: only slot 1 enters the coordinator.
+            let w1 = spawn_mock_worker(scope, 1, addr, ev_tx.clone(), move |items, ev, _| {
+                for (idx, _, attempt, mut charge) in items {
+                    let payload = vec![idx as u8; 32];
+                    charge.shrink_to(payload.len());
+                    let _ = ev.send(WorkerEvent::Block {
+                        slot: 1,
+                        idx,
+                        attempt,
+                        addr,
+                        payload,
+                        charge,
+                    });
+                }
+                Ok(())
+            });
+            let mut cb = NoopCallbacks;
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![w1],
+                2,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                test_cfg(),
+                &mut cb,
+                |_, _, _, _, _| {},
+            );
+            assert!(out.failed_source.is_none());
+            assert!(out.admit_error.is_none());
+            assert_eq!(consumer.join().unwrap(), vec![1, 2]);
+        });
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
     }
 }

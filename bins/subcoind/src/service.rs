@@ -62,25 +62,19 @@ fn record_peer_error(
     }
 }
 
-fn disk_free_mib(path: &Path) -> u64 {
-    let Ok(out) = Command::new("df").arg("-k").arg(path).output() else {
-        return 0;
-    };
+fn parse_df_avail_mib(text: &str) -> Option<u64> {
+    let line = text.lines().nth(1)?;
+    let avail_kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail_kib / 1024)
+}
+
+fn disk_free_mib(path: &Path) -> Option<u64> {
+    let out = Command::new("df").arg("-k").arg(path).output().ok()?;
     if !out.status.success() {
-        return 0;
+        return None;
     }
-    let Ok(text) = std::str::from_utf8(&out.stdout) else {
-        return 0;
-    };
-    let Some(line) = text.lines().nth(1) else {
-        return 0;
-    };
-    let avail_kib: u64 = line
-        .split_whitespace()
-        .nth(3)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    avail_kib / 1024
+    let text = std::str::from_utf8(&out.stdout).ok()?;
+    parse_df_avail_mib(text)
 }
 
 pub(crate) struct RuntimeState {
@@ -343,6 +337,282 @@ fn call_with_busy_retry<T>(
 
 type HeaderTargets = std::result::Result<Vec<(subcoin_p2p::sync::BlockHash, u32)>, String>;
 
+const MAX_HEADER_QUEUE: usize = 1_200_000;
+
+struct SweepResult {
+    sweep: Option<peer::window::ValidatedSweep>,
+    reached_tip: bool,
+    lead_error: Option<peer::PeerError>,
+}
+
+/// Headers-first sweep: anchors an in-memory `HeaderChain` at page 1's parent
+/// and advances across all available 2,000-header pages without holding the
+/// storage owner lock, returning a `ValidatedSweep` ready for continuous download.
+#[allow(clippy::too_many_arguments)]
+fn sweep_headers_first(
+    owner: &mut Owner<'_>,
+    generation: u64,
+    cfg: &Config,
+    live: &Live<'_>,
+    peer: &mut peer::Peer,
+    locator: subcoin_p2p::sync::HeaderLocator,
+    tip: subcoin_node::direct::Tip,
+) -> std::result::Result<SweepResult, Failure> {
+    let mut validation: Option<Failure> = None;
+    let mut header_chain: Option<subcoin_node::direct::HeaderChain> = None;
+    let mut first_parent = tip.hash;
+
+    peer.set_cancel(Some(Arc::clone(&live.runtime.stop)));
+    let first_res = peer.start_sweep(locator, tip.hash, |raw: &[[u8; 80]]| {
+        let Some(first) = raw.first() else {
+            return Ok(Vec::new());
+        };
+        if let Some(addr) = cfg.history
+            && let Err(e) = ensure_history(owner, generation, addr, first, cfg)
+        {
+            validation = Some(e);
+            return Err("history unavailable".into());
+        }
+        let parent: [u8; 32] = first[4..36]
+            .try_into()
+            .map_err(|_| "invalid header parent".to_string())?;
+        first_parent = parent;
+        let started = call_with_busy_retry(live.stop, || {
+            owner.call(Some(generation), move |chain| {
+                chain.start_header_chain(parent, now()?)
+            })
+        });
+        let mut hc = match started {
+            Ok(Admission::Accepted(hc)) => hc,
+            Ok(Admission::Refused(e)) => {
+                validation = Some(Failure::Peer(e));
+                return Err("header validation failed".into());
+            }
+            Ok(Admission::Busy(e)) => {
+                validation = Some(Failure::LocalBusy(e));
+                return Err("local storage busy".into());
+            }
+            Ok(Admission::MissingHistory(r)) => {
+                validation = Some(Failure::MissingHistory(r));
+                return Err("missing pruned history".into());
+            }
+            Err(f) => {
+                validation = Some(f);
+                return Err("header validation failed".into());
+            }
+        };
+        let wall = now().map_err(|e| e.to_string())?;
+        let tips = match hc.advance(raw, wall) {
+            Ok(t) => t,
+            Err(e) => {
+                validation = Some(Failure::Peer(e.to_string()));
+                return Err("header validation failed".into());
+            }
+        };
+        if let Some(&(_, max_h)) = tips.last() {
+            live.runtime.record_header_height(max_h);
+        }
+        header_chain = Some(hc);
+        Ok(tips)
+    });
+
+    if let Some(v) = validation {
+        peer.set_cancel(None);
+        return Err(v);
+    }
+    let first_page = match first_res {
+        Ok(p) => p,
+        Err(e) => {
+            peer.set_cancel(None);
+            return Ok(SweepResult {
+                sweep: None,
+                reached_tip: false,
+                lead_error: Some(e),
+            });
+        }
+    };
+    let Some(&(_, mut last_hash, _)) = first_page.last() else {
+        peer.set_cancel(None);
+        return Ok(SweepResult {
+            sweep: None,
+            reached_tip: true,
+            lead_error: None,
+        });
+    };
+    if last_hash == tip.hash {
+        peer.set_cancel(None);
+        return Ok(SweepResult {
+            sweep: None,
+            reached_tip: true,
+            lead_error: None,
+        });
+    }
+    let Some(mut hc) = header_chain else {
+        peer.set_cancel(None);
+        return Ok(SweepResult {
+            sweep: None,
+            reached_tip: true,
+            lead_error: None,
+        });
+    };
+
+    let mut last_len = first_page.len();
+    let mut all_headers = first_page;
+    let mut lead_error: Option<peer::PeerError> = None;
+
+    while last_len == subcoin_p2p::sync::MAX_HEADERS_RESULTS
+        && all_headers.len() < MAX_HEADER_QUEUE
+        && !live.stop.load(Ordering::Acquire)
+    {
+        let wall = now().map_err(|e| Failure::Host(e.to_string()))?;
+        let next_res = peer.next_headers_page(last_hash, |raw| {
+            let tips = hc.advance(raw, wall).map_err(|e| e.to_string())?;
+            if let Some(&(_, max_h)) = tips.last() {
+                live.runtime.record_header_height(max_h);
+            }
+            Ok(tips)
+        });
+        match next_res {
+            Ok(page) => {
+                let Some(&(_, page_last, _)) = page.last() else {
+                    last_len = 0;
+                    break;
+                };
+                if page_last == last_hash {
+                    last_len = 0;
+                    break;
+                }
+                last_len = page.len();
+                last_hash = page_last;
+                all_headers.extend(page);
+            }
+            Err(e) => {
+                lead_error = Some(e);
+                break;
+            }
+        }
+    }
+    peer.set_cancel(None);
+
+    let reached_tip = lead_error.is_none() && last_len < subcoin_p2p::sync::MAX_HEADERS_RESULTS;
+
+    // For a competing fork that reached its tip, reject without downloading bodies
+    // unless its cumulative chainwork strictly beats our active tip (high-limb-first).
+    if first_parent != tip.hash && reached_tip && !hc.beats_work(tip.work) {
+        return Ok(SweepResult {
+            sweep: None,
+            reached_tip: true,
+            lead_error,
+        });
+    }
+
+    // Advance every header above BEFORE filtering any already-known prefix.
+    let skip = if first_parent == tip.hash && all_headers[0].2 > tip.height {
+        0
+    } else {
+        let hashes: Vec<[u8; 32]> = all_headers
+            .iter()
+            .take_while(|(_, _, h)| *h <= tip.height)
+            .map(|(_, hash, _)| *hash)
+            .collect();
+        if hashes.is_empty() {
+            0
+        } else {
+            owner.call(Some(generation), move |chain| {
+                let mut known = 0usize;
+                for h in hashes {
+                    if !chain.known(h)? {
+                        break;
+                    }
+                    known += 1;
+                }
+                Ok(known)
+            })?
+        }
+    };
+
+    let targets = all_headers.split_off(skip);
+    let sweep = if targets.is_empty() {
+        None
+    } else {
+        let mut parent = [0u8; 32];
+        parent.copy_from_slice(&targets[0].0[4..36]);
+        let hc_tip = hc.tip();
+        Some(peer::window::ValidatedSweep {
+            targets,
+            tip_height: hc_tip.height,
+            parent,
+        })
+    };
+
+    Ok(SweepResult {
+        sweep,
+        reached_tip,
+        lead_error,
+    })
+}
+
+struct PublicPoolCallbacks<'a> {
+    public_peers: &'a mut PublicPeers,
+    runtime: &'a RuntimeState,
+    epoch: Instant,
+    last_peers_save: &'a mut Instant,
+    ibd: bool,
+}
+
+impl peer::window::PoolCallbacks for PublicPoolCallbacks<'_> {
+    fn select_candidates(&mut self, exclude: &[SocketAddr], need: usize) -> Vec<SocketAddr> {
+        let mono = mono_secs(self.epoch);
+        let Ok(wall) = now() else {
+            return Vec::new();
+        };
+        if self.last_peers_save.elapsed() >= PEERS_SAVE_INTERVAL {
+            *self.last_peers_save = Instant::now();
+            self.public_peers.save();
+        }
+        let anchor = exclude
+            .first()
+            .copied()
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        self.public_peers.pool.select_helper_candidates(
+            anchor,
+            exclude,
+            mono,
+            wall,
+            self.ibd,
+            need.saturating_mul(2).max(need),
+        )
+    }
+
+    fn on_peer_failure(&mut self, addr: SocketAddr, err: &peer::PeerError) {
+        record_peer_error(
+            &mut self.public_peers.pool,
+            addr,
+            mono_secs(self.epoch),
+            err,
+        );
+    }
+
+    fn on_peer_success(&mut self, addr: SocketAddr) {
+        if let Ok(wall) = now() {
+            self.public_peers
+                .pool
+                .record_success(addr, mono_secs(self.epoch), wall);
+        }
+    }
+
+    fn on_connected_count(&mut self, count: u32) {
+        if let Ok(wall) = now() {
+            self.runtime.update_pool_stats(
+                &self.public_peers.pool,
+                mono_secs(self.epoch),
+                wall,
+                count,
+            );
+        }
+    }
+}
+
 /// Validate headers through `owner`, returning targets + known-prefix skip.
 fn validate_public_headers<'a>(
     owner: &'a mut Owner<'_>,
@@ -439,6 +709,7 @@ fn recover_missing_history(
     generation: u64,
     cfg: &Config,
     range: subcoin_node::MissingHistoryRange,
+    stop: Arc<AtomicBool>,
 ) -> std::result::Result<bool, Failure> {
     let Some(addr) = cfg.history else {
         eprintln!(
@@ -449,7 +720,7 @@ fn recover_missing_history(
     };
     let net = cfg.network;
     match owner.call(Some(generation), move |c| {
-        super::history::restore_streaming(c, addr, now()?, net)
+        super::history::restore_streaming(c, addr, now()?, net, &stop)
     })? {
         Admission::Accepted(()) => Ok(true),
         Admission::Refused(e) => Err(Failure::Peer(e)),
@@ -494,10 +765,16 @@ fn admit_batch(
         }
         let mut offset = 0usize;
         let mut last_height = cur_tip.height;
-        while !raws.is_empty() {
+        // LIFO stack of remaining batch chunks so a Busy/expired snapshot lease on a
+        // large batch halves the chunk down to 1 block instead of retrying unsplit.
+        let mut pending_chunks: Vec<Vec<Vec<u8>>> = vec![raws];
+        while let Some(chunk) = pending_chunks.pop() {
+            if chunk.is_empty() {
+                continue;
+            }
             let start_offset = offset;
             let wall = now().map_err(|e| (sources[start_offset], Failure::from(e)))?;
-            let batch_res = call_with_busy_retry_batch(live.stop, raws, |raws_attempt| {
+            let batch_res = call_with_busy_retry_batch(live.stop, chunk, |raws_attempt| {
                 let job = owner.call(Some(generation), move |c| {
                     c.prepare_batch(raws_attempt, wall)
                 })?;
@@ -514,16 +791,24 @@ fn admit_batch(
                 last_height = last.tip.height;
             }
             offset += committed_n;
-            raws = batch_res.uncommitted_raws;
+            let mut remaining = batch_res.uncommitted_raws;
 
             match batch_res.failed {
-                None => break,
+                None => {}
                 Some((rel_idx, Admission::Refused(reason))) => {
                     let bad_src = attribute_batch_source(&sources, start_offset, rel_idx);
                     return Err((bad_src, Failure::Peer(reason)));
                 }
                 Some((rel_idx, Admission::Busy(reason))) => {
-                    if committed_n > 0 && !raws.is_empty() {
+                    if committed_n > 0 && !remaining.is_empty() {
+                        pending_chunks.push(remaining);
+                        continue;
+                    }
+                    if remaining.len() > 1 && !live.stop.load(Ordering::Acquire) {
+                        let mid = remaining.len() / 2;
+                        let right = remaining.split_off(mid);
+                        pending_chunks.push(right);
+                        pending_chunks.push(remaining);
                         continue;
                     }
                     let bad_src = attribute_batch_source(&sources, start_offset, rel_idx);
@@ -533,7 +818,7 @@ fn admit_batch(
                     let bad_src = attribute_batch_source(&sources, start_offset, rel_idx);
                     return Err((bad_src, Failure::MissingHistory(range)));
                 }
-                Some((_, Admission::Accepted(()))) => break,
+                Some((_, Admission::Accepted(()))) => {}
             }
         }
         return Ok((generation, last_height, true));
@@ -623,7 +908,15 @@ fn admit(
             Admission::Refused(reason) => return Err(Failure::Peer(reason)),
             Admission::Busy(reason) => return Err(Failure::LocalBusy(reason)),
             Admission::MissingHistory(range) => {
-                if !restored_once && recover_missing_history(owner, generation, cfg, range)? {
+                if !restored_once
+                    && recover_missing_history(
+                        owner,
+                        generation,
+                        cfg,
+                        range,
+                        Arc::clone(&live.runtime.stop),
+                    )?
+                {
                     restored_once = true;
                     continue;
                 }
@@ -676,24 +969,34 @@ fn maintain_storage(
     since_disk_check: &mut usize,
     stop: &AtomicBool,
 ) -> std::result::Result<(), Failure> {
-    const PRUNE_WINDOW: u32 = 64;
+    // Matches `subcoin_chainstate::prune::MAX_BATCH` (16 blocks per prune step).
+    const MAX_PRUNE_BATCH: u32 = 16;
+    // Drain up to 64 steps (1,024 blocks) per check so pruning always outpaces
+    // 256-block ExtendBatch admission once `coins_height` advances.
+    const MAX_PRUNE_STEPS_PER_CHECK: usize = 64;
+    // Default segment retention ceiling in `--prune-retain` + `--ibd-cache` mode
+    // so IBD does not accumulate tens of GiB of unprunable bodies between 20k-block checkpoints.
+    const DEFAULT_PRUNE_RETAIN_SEG_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let _ = since_checkpoint;
     if cfg.prune {
         *since_prune_check += 1;
         if *since_prune_check >= PRUNE_CHECK_EVERY && tip_height >= cfg.prune_retain {
             *since_prune_check = 0;
-            let over_target_bytes = cfg.prune_target_mib.is_some_and(|target_mib| {
-                segments_total_bytes(&cfg.datadir) > target_mib.saturating_mul(1024 * 1024)
-            });
-            let need_target_prune = cfg.prune_target_mib.is_none() || over_target_bytes;
+            let seg_bytes = segments_total_bytes(&cfg.datadir);
+            let target_cap = cfg
+                .prune_target_mib
+                .map(|mib| mib.saturating_mul(1024 * 1024));
+            let over_target_bytes = target_cap.is_some_and(|cap| seg_bytes > cap);
+            let over_retain_cap =
+                target_cap.is_none() && seg_bytes > DEFAULT_PRUNE_RETAIN_SEG_CAP_BYTES;
+            let need_target_prune = target_cap.is_none() || over_target_bytes;
             if need_target_prune {
                 let safe_retain = tip_height.saturating_sub(cfg.prune_retain);
                 let (mut coins_h, floor) = owner.call(Some(generation), |c| {
                     Ok((c.coins_height()?, c.current_floor()?))
                 })?;
-                // Force a CoinCache flush ONLY when `--prune-target-mib` disk
-                // pressure requires reclaiming segments beyond `coins_height`.
-                if cfg.ibd_cache && over_target_bytes && coins_h < safe_retain {
+                if cfg.ibd_cache && (over_target_bytes || over_retain_cap) && coins_h < safe_retain
+                {
                     match owner.call(Some(generation), |c| c.checkpoint_coins()) {
                         Ok(()) => {
                             coins_h = owner.call(Some(generation), |c| c.coins_height())?;
@@ -703,19 +1006,18 @@ fn maintain_storage(
                     }
                 }
                 let cutoff = safe_retain.min(coins_h);
-                if floor.saturating_add(PRUNE_WINDOW) <= cutoff {
-                    for _ in 0..8 {
+                if floor.saturating_add(MAX_PRUNE_BATCH) <= cutoff {
+                    for _ in 0..MAX_PRUNE_STEPS_PER_CHECK {
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        if let Some(target_mib) = cfg.prune_target_mib
-                            && segments_total_bytes(&cfg.datadir)
-                                <= target_mib.saturating_mul(1024 * 1024)
+                        if let Some(cap) = target_cap
+                            && segments_total_bytes(&cfg.datadir) <= cap
                         {
                             break;
                         }
                         let cur_floor = owner.call(Some(generation), |c| c.current_floor())?;
-                        if cur_floor.saturating_add(PRUNE_WINDOW) > cutoff {
+                        if cur_floor.saturating_add(MAX_PRUNE_BATCH) > cutoff {
                             break;
                         }
                         match owner.call(Some(generation), Replay::prune_step)? {
@@ -731,8 +1033,7 @@ fn maintain_storage(
     *since_disk_check += 1;
     if *since_disk_check >= DISK_CHECK_EVERY {
         *since_disk_check = 0;
-        let free_mib = disk_free_mib(&cfg.datadir);
-        if free_mib > 0 && free_mib < cfg.min_free_mib {
+        if let Some(free_mib) = disk_free_mib(&cfg.datadir).filter(|&m| m < cfg.min_free_mib) {
             eprintln!(
                 "WARN low_disk_space free_mib={free_mib} min_free_mib={}",
                 cfg.min_free_mib
@@ -745,13 +1046,56 @@ fn maintain_storage(
                 }
             }
             if cfg.prune {
-                let (coins_h, floor) = owner.call(Some(generation), |c| {
+                let (coins_h, _) = owner.call(Some(generation), |c| {
                     Ok((c.coins_height()?, c.current_floor()?))
                 })?;
                 let cutoff = tip_height.saturating_sub(cfg.prune_retain).min(coins_h);
-                if floor.saturating_add(PRUNE_WINDOW) <= cutoff {
-                    let _ = owner.call(Some(generation), Replay::prune_step)?;
+                for _ in 0..MAX_PRUNE_STEPS_PER_CHECK {
+                    let cur_floor = owner.call(Some(generation), |c| c.current_floor())?;
+                    if cur_floor.saturating_add(MAX_PRUNE_BATCH) > cutoff {
+                        break;
+                    }
+                    match owner.call(Some(generation), Replay::prune_step)? {
+                        subcoin_node::direct::PruneStep::Applied(_) => {}
+                        subcoin_node::direct::PruneStep::Idle
+                        | subcoin_node::direct::PruneStep::Deferred => break,
+                    }
                 }
+            }
+            let mut after_mib = disk_free_mib(&cfg.datadir);
+            while !matches!(after_mib, Some(free) if free >= cfg.min_free_mib) {
+                if stop.load(Ordering::Acquire) {
+                    return Err(Failure::Host("stopping".into()));
+                }
+                match after_mib {
+                    Some(free) => eprintln!(
+                        "WARN low_disk_space_paused free_mib={free} min_free_mib={}; waiting for space",
+                        cfg.min_free_mib
+                    ),
+                    None => eprintln!(
+                        "WARN low_disk_space_paused free_mib=unknown min_free_mib={}; waiting for space",
+                        cfg.min_free_mib
+                    ),
+                }
+                thread::park_timeout(Duration::from_secs(1));
+                if cfg.prune {
+                    let (coins_h, _) = owner.call(Some(generation), |c| {
+                        Ok((c.coins_height()?, c.current_floor()?))
+                    })?;
+                    let cutoff = tip_height.saturating_sub(cfg.prune_retain).min(coins_h);
+                    for _ in 0..MAX_PRUNE_STEPS_PER_CHECK {
+                        let cur_floor = owner.call(Some(generation), |c| c.current_floor())?;
+                        if cur_floor.saturating_add(MAX_PRUNE_BATCH) > cutoff {
+                            break;
+                        }
+                        match owner.call(Some(generation), Replay::prune_step)? {
+                            subcoin_node::direct::PruneStep::Applied(_) => {}
+                            subcoin_node::direct::PruneStep::Idle
+                            | subcoin_node::direct::PruneStep::Deferred => break,
+                        }
+                    }
+                }
+                after_mib = disk_free_mib(&cfg.datadir);
             }
         }
     }
@@ -860,99 +1204,55 @@ fn session(
     since_disk: &mut usize,
     progress: &mut ProgressLogger,
 ) -> std::result::Result<(), Failure> {
-    let (tip, mut generation, locator) = owner.call(None, |chain| {
+    let (mut tip, mut generation, mut locator) = owner.call(None, |chain| {
         let (tip, generation) = chain.position()?;
         Ok((tip, generation, peer::active_locator(chain)?))
     })?;
-    let mut current = tip.hash;
-    let mut peer = peer::Peer::connect(addr, tip.height, now()?, locator, cfg.network)
-        .map_err(Failure::Peer)?;
+    let mut peer_opt = Some(
+        peer::Peer::connect(addr, tip.height, now()?, locator.clone(), cfg.network)
+            .map_err(Failure::Peer)?,
+    );
     let mut download_pool = peer::window::DownloadPool::new();
     live.runtime.peers_connected.store(1, Ordering::Release);
+    let explicit_helpers: Vec<SocketAddr> =
+        cfg.peers.iter().copied().filter(|a| *a != addr).collect();
     loop {
         if live.stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut validation = Ok(());
-        let mut skip = 0;
-        let result = peer.headers(current, |raw| {
-            if let (Some(addr), Some(first)) = (cfg.history, raw.first())
-                && let Err(e) = ensure_history(owner, generation, addr, first, cfg)
-            {
-                validation = Err(e);
-                return Err("history unavailable".into());
-            }
-            let raw_vec = raw.to_vec();
-            let checked = call_with_busy_retry(live.stop, || {
-                let raw_clone = raw_vec.clone();
-                owner.call(Some(generation), move |chain| {
-                    let tips = match chain.try_download_headers(&raw_clone, now()?)? {
-                        Admission::Accepted(tips) => tips,
-                        Admission::Refused(reason) => return Ok(Admission::Refused(reason)),
-                        Admission::Busy(reason) => return Ok(Admission::Busy(reason)),
-                        Admission::MissingHistory(r) => return Ok(Admission::MissingHistory(r)),
-                    };
-                    let mut known = 0;
-                    for tip in &tips {
-                        if !chain.known(tip.hash)? {
-                            break;
-                        }
-                        known += 1;
-                    }
-                    Ok(Admission::Accepted((
-                        tips.into_iter()
-                            .map(|t| (t.hash, t.height))
-                            .collect::<Vec<_>>(),
-                        known,
-                    )))
-                })
-            });
-            match checked {
-                Ok(Admission::Accepted((targets, known))) => {
-                    if let Some(&(_, max_h)) = targets.last() {
-                        live.runtime.record_header_height(max_h);
-                    }
-                    skip = known;
-                    Ok(targets)
-                }
-                Ok(Admission::Refused(e)) => {
-                    validation = Err(Failure::Peer(e));
-                    Err("header validation failed".into())
-                }
-                Ok(Admission::Busy(e)) => {
-                    validation = Err(Failure::LocalBusy(e));
-                    Err("local storage busy".into())
-                }
-                Ok(Admission::MissingHistory(r)) => {
-                    validation = Err(Failure::MissingHistory(r));
-                    Err("missing pruned history".into())
-                }
-                Err(f) => {
-                    validation = Err(f);
-                    Err("header validation failed".into())
-                }
-            }
-        });
-        validation?;
-        let headers = result.map_err(Failure::Peer)?;
-        let Some(&(_, last, _)) = headers.last() else {
-            return Ok(());
+        let Some(mut peer) = peer_opt.take() else {
+            return Err(Failure::Peer("lead peer closed".into()));
         };
-        if last == current {
-            return Err(Failure::Peer("header response did not advance".into()));
-        }
-        current = last;
-        let pending = &headers[skip..];
-        let mut expected = pending.iter();
-        let mut failure = None;
-        if !pending.is_empty() {
-            let outcome = download_pool.download_pipelined_batched(
-                &mut peer,
-                &cfg.peers,
+        let sweep_res = sweep_headers_first(
+            owner,
+            generation,
+            cfg,
+            live,
+            &mut peer,
+            locator.clone(),
+            tip,
+        )?;
+        let lead_for_dl = if sweep_res.lead_error.is_none() {
+            Some(peer)
+        } else {
+            None
+        };
+        if let Some(sweep) = sweep_res.sweep {
+            let mut expected = sweep.targets.iter();
+            let mut failure = None;
+            let mut noop = peer::window::NoopCallbacks;
+            let ibd_now = live.runtime.ibd.load(Ordering::Acquire);
+            let (returned_lead, outcome) = download_pool.download_streaming_batched(
+                lead_for_dl,
+                &explicit_helpers,
                 tip.height,
                 now()?,
-                pending,
+                &sweep,
+                cfg.network,
+                ibd_now,
                 PIPELINE_STALL_TIMEOUT,
+                &live.runtime.stop,
+                &mut noop,
                 |batch| {
                     let apply = || -> std::result::Result<(), Failure> {
                         if live.stop.load(Ordering::Acquire) {
@@ -1005,6 +1305,7 @@ fn session(
                     })
                 },
             );
+            peer_opt = returned_lead;
             if let Some(err) = failure {
                 return Err(err);
             }
@@ -1014,10 +1315,22 @@ fn session(
             if expected.next().is_some() {
                 return Err(Failure::Host("incomplete download".into()));
             }
+        } else {
+            if let Some(err) = sweep_res.lead_error {
+                return Err(Failure::Peer(err.to_string()));
+            }
+            peer_opt = lead_for_dl;
         }
-        if headers.len() < subcoin_p2p::sync::MAX_HEADERS_RESULTS {
+        if sweep_res.reached_tip {
             return Ok(());
         }
+        let (next_tip, next_gen, next_loc) = owner.call(None, |chain| {
+            let (tip, generation) = chain.position()?;
+            Ok((tip, generation, peer::active_locator(chain)?))
+        })?;
+        tip = next_tip;
+        generation = next_gen;
+        locator = next_loc;
     }
 }
 
@@ -1115,6 +1428,7 @@ fn sync_and_refresh_public(
                     cfg.network,
                     true,
                     4,
+                    live.stop,
                 );
                 for (addr, err) in failures {
                     record_peer_error(&mut public_peers.pool, addr, mono_secs(epoch), &err);
@@ -1133,55 +1447,241 @@ fn sync_and_refresh_public(
                     }
                 }
             }
-            let Some((lead, mut peer, connected_at)) = active.take() else {
+            let Some((lead, peer, connected_at)) = active.take() else {
                 continue;
             };
-            let (tip, mut generation, locator) = match Owner::Running(queue).call(None, |c| {
-                let (tip, generation) = c.position()?;
-                Ok((tip, generation, peer::active_locator(c)?))
-            }) {
-                Ok(v) => v,
-                Err(_) if live.stop.load(Ordering::Acquire) => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            let mut current = tip.hash;
-            let mut first_page = true;
+            let (mut tip, mut generation, mut locator) =
+                match Owner::Running(queue).call(None, |c| {
+                    let (tip, generation) = c.position()?;
+                    Ok((tip, generation, peer::active_locator(c)?))
+                }) {
+                    Ok(v) => v,
+                    Err(_) if live.stop.load(Ordering::Acquire) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+            let mut peer_opt = Some(peer);
             let mut lead_failed = false;
             loop {
                 if live.stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let mut validation: Option<Failure> = None;
-                let mut skip = 0usize;
-                let headers = if first_page {
-                    peer.start_sweep(
-                        locator.clone(),
-                        current,
-                        validate_public_headers(
-                            &mut Owner::Running(queue),
-                            generation,
-                            cfg,
-                            live,
-                            &mut validation,
-                            &mut skip,
-                        ),
-                    )
-                } else {
-                    peer.next_headers_page(
-                        current,
-                        validate_public_headers(
-                            &mut Owner::Running(queue),
-                            generation,
-                            cfg,
-                            live,
-                            &mut validation,
-                            &mut skip,
-                        ),
-                    )
+                let Some(mut cur_peer) = peer_opt.take() else {
+                    lead_failed = true;
+                    break;
                 };
-                first_page = false;
-                if let Some(v) = validation {
-                    match v {
+                let sweep_res = match sweep_headers_first(
+                    &mut Owner::Running(queue),
+                    generation,
+                    cfg,
+                    live,
+                    &mut cur_peer,
+                    locator.clone(),
+                    tip,
+                ) {
+                    Ok(res) => res,
+                    Err(Failure::Host(e)) => {
+                        if live.stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        return Err(e.into());
+                    }
+                    Err(Failure::LocalBusy(e)) => {
+                        eprintln!("WARN local_busy err={e}; backing off");
+                        // Do not keep a peer whose stream was closed by header-validation abort,
+                        // and do not penalize the remote peer for local storage busyness.
+                        active = None;
+                        thread::park_timeout(Duration::from_millis(200));
+                        continue 'outer;
+                    }
+                    Err(Failure::MissingHistory(range)) => {
+                        let _ = recover_missing_history(
+                            &mut Owner::Running(queue),
+                            generation,
+                            cfg,
+                            range,
+                            Arc::clone(&live.runtime.stop),
+                        );
+                        active = None;
+                        thread::park_timeout(REFRESH);
+                        continue 'outer;
+                    }
+                    Err(Failure::Peer(_)) => {
+                        public_peers.pool.record_refusal(lead, mono_secs(epoch));
+                        active = None;
+                        continue 'outer;
+                    }
+                };
+                let learned = cur_peer.take_learned_addrs();
+                if !learned.is_empty() {
+                    public_peers
+                        .pool
+                        .ingest_learned(lead.ip(), &learned, mono_secs(epoch), now()?);
+                }
+                let lead_for_dl = if let Some(err) = &sweep_res.lead_error {
+                    record_peer_error(&mut public_peers.pool, lead, mono_secs(epoch), err);
+                    lead_failed = true;
+                    None
+                } else {
+                    Some(cur_peer)
+                };
+                let Some(sweep) = sweep_res.sweep else {
+                    peer_opt = lead_for_dl;
+                    if lead_failed {
+                        break;
+                    }
+                    if sweep_res.reached_tip {
+                        break;
+                    }
+                    continue;
+                };
+
+                let ibd_now = live.runtime.ibd.load(Ordering::Acquire);
+                let existing_helpers = download_pool.helper_addrs();
+                let need_helpers = peer::window::MAX_HELPERS.saturating_sub(existing_helpers.len());
+                if need_helpers > 0 {
+                    let candidates = public_peers.pool.select_helper_candidates(
+                        lead,
+                        &existing_helpers,
+                        mono_secs(epoch),
+                        now()?,
+                        ibd_now,
+                        need_helpers.saturating_mul(3).min(21),
+                    );
+                    if let Ok(page_start) =
+                        subcoin_p2p::sync::HeaderLocator::new(vec![sweep.parent])
+                    {
+                        for (addr, err) in download_pool.attach_candidates(
+                            &candidates,
+                            tip.height,
+                            now()?,
+                            page_start,
+                            cfg.network,
+                            ibd_now,
+                            &sweep.targets,
+                            Some(Arc::clone(&live.runtime.stop)),
+                        ) {
+                            record_peer_error(&mut public_peers.pool, addr, mono_secs(epoch), &err);
+                        }
+                    }
+                }
+
+                let mut expected = sweep.targets.iter();
+                let mut failure: Option<Failure> = None;
+                let mut failure_src: Option<SocketAddr> = None;
+                let mut pool_cb = PublicPoolCallbacks {
+                    public_peers: &mut public_peers,
+                    runtime: live.runtime,
+                    epoch,
+                    last_peers_save: &mut last_peers_save,
+                    ibd: ibd_now,
+                };
+                let (returned_lead, outcome) = download_pool.download_streaming_batched(
+                    lead_for_dl,
+                    &[],
+                    tip.height,
+                    now()?,
+                    &sweep,
+                    cfg.network,
+                    ibd_now,
+                    PIPELINE_STALL_TIMEOUT,
+                    &live.runtime.stop,
+                    &mut pool_cb,
+                    |batch| {
+                        let apply = || -> std::result::Result<(), (SocketAddr, Failure)> {
+                            if live.stop.load(Ordering::Acquire) {
+                                let src = batch.first().map_or(lead, |b| b.0);
+                                return Err((src, Failure::Host("stopping".into())));
+                            }
+                            let mut validated_items = Vec::with_capacity(batch.len());
+                            for (src, _hdr, hash, height, block) in batch {
+                                let Some(&(header, wanted, h)) = expected.next() else {
+                                    return Err((
+                                        src,
+                                        Failure::Host("unrequested completion".into()),
+                                    ));
+                                };
+                                if hash != wanted || height != h || !block.starts_with(&header) {
+                                    return Err((
+                                        src,
+                                        Failure::Peer("unexpected block header or order".into()),
+                                    ));
+                                }
+                                validated_items.push((src, hash, block));
+                            }
+                            let n = validated_items.len();
+                            let first_src = validated_items.first().map_or(lead, |x| x.0);
+                            let (next, tip_h, active_flag) = admit_batch(
+                                &mut Owner::Running(queue),
+                                live,
+                                cfg,
+                                generation,
+                                validated_items,
+                            )?;
+                            generation = next;
+                            if active_flag {
+                                since_prune = since_prune.saturating_add(n.saturating_sub(1));
+                                since_disk = since_disk.saturating_add(n.saturating_sub(1));
+                                progress.blocks_since =
+                                    progress.blocks_since.saturating_add(n.saturating_sub(1));
+                                maintain_storage(
+                                    &mut Owner::Running(queue),
+                                    cfg,
+                                    generation,
+                                    tip_h,
+                                    &mut since_checkpoint,
+                                    &mut since_prune,
+                                    &mut since_disk,
+                                    live.stop,
+                                )
+                                .map_err(|e| (first_src, e))?;
+                                progress.maybe_log(
+                                    &mut Owner::Running(queue),
+                                    live.runtime,
+                                    tip_h,
+                                    !live.runtime.ibd.load(Ordering::Acquire),
+                                );
+                            }
+                            Ok(())
+                        };
+                        apply().map_err(|(src, e)| {
+                            failure_src = Some(src);
+                            failure = Some(e);
+                            "body admission stopped".to_string()
+                        })
+                    },
+                );
+                peer_opt = returned_lead;
+                if peer_opt.is_none() {
+                    lead_failed = true;
+                }
+                for (f, _) in &outcome.peer_failures {
+                    if *f == lead {
+                        lead_failed = true;
+                    }
+                }
+                if let Some((src, err)) = &outcome.failed_source {
+                    if *src == lead {
+                        lead_failed = true;
+                    }
+                    if !outcome.peer_failures.iter().any(|(a, _)| a == src) {
+                        record_peer_error(&mut public_peers.pool, *src, mono_secs(epoch), err);
+                    }
+                }
+                if let Some(Failure::Peer(e)) = &failure
+                    && *e == "unexpected block header or order"
+                {
+                    public_peers
+                        .pool
+                        .record_misbehavior(failure_src.unwrap_or(lead), mono_secs(epoch));
+                } else if let Some(Failure::Peer(_)) = &failure {
+                    public_peers
+                        .pool
+                        .record_refusal(failure_src.unwrap_or(lead), mono_secs(epoch));
+                }
+                if let Some(f) =
+                    classify_outcome(failure, outcome.failed_source, expected.next().is_some())
+                {
+                    match f {
                         Failure::Host(e) => {
                             if live.stop.load(Ordering::Acquire) {
                                 return Ok(());
@@ -1189,211 +1689,44 @@ fn sync_and_refresh_public(
                             return Err(e.into());
                         }
                         Failure::LocalBusy(e) => {
-                            eprintln!("WARN local_busy err={e}; backing off");
-                            active = Some((lead, peer, connected_at));
+                            eprintln!("WARN local_busy err={e}; retrying");
+                            if let Some(p) = peer_opt.take() {
+                                active = Some((lead, p, connected_at));
+                            }
                             thread::park_timeout(Duration::from_millis(200));
                             continue 'outer;
                         }
-                        Failure::MissingHistory(range) => {
-                            let _ = recover_missing_history(
-                                &mut Owner::Running(queue),
-                                generation,
-                                cfg,
-                                range,
-                            );
-                            active = Some((lead, peer, connected_at));
+                        Failure::MissingHistory(_) => {
+                            if let Some(p) = peer_opt.take() {
+                                active = Some((lead, p, connected_at));
+                            }
                             thread::park_timeout(REFRESH);
                             continue 'outer;
                         }
                         Failure::Peer(_) => {
-                            public_peers.pool.record_refusal(lead, mono_secs(epoch));
                             active = None;
                             continue 'outer;
                         }
                     }
                 }
-                let headers = match headers {
-                    Ok(h) => h,
-                    Err(e) => {
-                        record_peer_error(&mut public_peers.pool, lead, mono_secs(epoch), &e);
-                        active = None;
-                        continue 'outer;
-                    }
+                if sweep_res.reached_tip || lead_failed {
+                    break;
+                }
+                let (next_tip, next_gen, next_loc) = match Owner::Running(queue).call(None, |c| {
+                    let (tip, generation) = c.position()?;
+                    Ok((tip, generation, peer::active_locator(c)?))
+                }) {
+                    Ok(v) => v,
+                    Err(_) if live.stop.load(Ordering::Acquire) => return Ok(()),
+                    Err(e) => return Err(e),
                 };
-                let learned = peer.take_learned_addrs();
-                if !learned.is_empty() {
-                    public_peers
-                        .pool
-                        .ingest_learned(lead.ip(), &learned, mono_secs(epoch), now()?);
-                }
-                let Some(&(_, last, _)) = headers.last() else {
-                    break;
-                };
-                if last == current {
-                    break;
-                }
-                current = last;
-                let pending = &headers[skip..];
-                if !pending.is_empty() {
-                    let ibd_now = live.runtime.ibd.load(Ordering::Acquire);
-                    let mut pool_addrs = vec![lead];
-                    for h in
-                        public_peers
-                            .pool
-                            .select_helpers(lead, mono_secs(epoch), now()?, ibd_now, 7)
-                    {
-                        if h != lead && !pool_addrs.contains(&h) {
-                            pool_addrs.push(h);
-                        }
-                    }
-                    let connected_count = 1 + download_pool.helper_addrs().len() as u32;
-                    live.runtime.update_pool_stats(
-                        &public_peers.pool,
-                        mono_secs(epoch),
-                        now()?,
-                        connected_count,
-                    );
-                    let mut expected = pending.iter();
-                    let mut failure: Option<Failure> = None;
-                    let mut failure_src: Option<SocketAddr> = None;
-                    let outcome = download_pool.download_pipelined_batched(
-                        &mut peer,
-                        &pool_addrs,
-                        tip.height,
-                        now()?,
-                        pending,
-                        PIPELINE_STALL_TIMEOUT,
-                        |batch| {
-                            let apply = || -> std::result::Result<(), (SocketAddr, Failure)> {
-                                if live.stop.load(Ordering::Acquire) {
-                                    let src = batch.first().map_or(lead, |b| b.0);
-                                    return Err((src, Failure::Host("stopping".into())));
-                                }
-                                let mut validated_items = Vec::with_capacity(batch.len());
-                                for (src, _hdr, hash, height, block) in batch {
-                                    let Some(&(header, wanted, h)) = expected.next() else {
-                                        return Err((
-                                            src,
-                                            Failure::Host("unrequested completion".into()),
-                                        ));
-                                    };
-                                    if hash != wanted || height != h || !block.starts_with(&header)
-                                    {
-                                        return Err((
-                                            src,
-                                            Failure::Peer(
-                                                "unexpected block header or order".into(),
-                                            ),
-                                        ));
-                                    }
-                                    validated_items.push((src, hash, block));
-                                }
-                                let n = validated_items.len();
-                                let first_src = validated_items.first().map_or(lead, |x| x.0);
-                                let (next, tip_h, active_flag) = admit_batch(
-                                    &mut Owner::Running(queue),
-                                    live,
-                                    cfg,
-                                    generation,
-                                    validated_items,
-                                )?;
-                                generation = next;
-                                if active_flag {
-                                    since_prune = since_prune.saturating_add(n.saturating_sub(1));
-                                    since_disk = since_disk.saturating_add(n.saturating_sub(1));
-                                    progress.blocks_since =
-                                        progress.blocks_since.saturating_add(n.saturating_sub(1));
-                                    maintain_storage(
-                                        &mut Owner::Running(queue),
-                                        cfg,
-                                        generation,
-                                        tip_h,
-                                        &mut since_checkpoint,
-                                        &mut since_prune,
-                                        &mut since_disk,
-                                        live.stop,
-                                    )
-                                    .map_err(|e| (first_src, e))?;
-                                    progress.maybe_log(
-                                        &mut Owner::Running(queue),
-                                        live.runtime,
-                                        tip_h,
-                                        !live.runtime.ibd.load(Ordering::Acquire),
-                                    );
-                                }
-                                Ok(())
-                            };
-                            apply().map_err(|(src, e)| {
-                                failure_src = Some(src);
-                                failure = Some(e);
-                                "body admission stopped".to_string()
-                            })
-                        },
-                    );
-                    for s in &outcome.helper_successes {
-                        if !outcome.peer_failures.iter().any(|(a, _)| a == s) {
-                            public_peers
-                                .pool
-                                .record_success(*s, mono_secs(epoch), now()?);
-                        }
-                    }
-                    for (f, err) in &outcome.peer_failures {
-                        if *f == lead {
-                            lead_failed = true;
-                        }
-                        record_peer_error(&mut public_peers.pool, *f, mono_secs(epoch), err);
-                    }
-                    if let Some((src, err)) = &outcome.failed_source {
-                        if *src == lead {
-                            lead_failed = true;
-                        }
-                        if !outcome.peer_failures.iter().any(|(a, _)| a == src) {
-                            record_peer_error(&mut public_peers.pool, *src, mono_secs(epoch), err);
-                        }
-                    }
-                    if let Some(Failure::Peer(e)) = &failure
-                        && *e == "unexpected block header or order"
-                    {
-                        public_peers
-                            .pool
-                            .record_misbehavior(failure_src.unwrap_or(lead), mono_secs(epoch));
-                    } else if let Some(Failure::Peer(_)) = &failure {
-                        public_peers
-                            .pool
-                            .record_refusal(failure_src.unwrap_or(lead), mono_secs(epoch));
-                    }
-                    if let Some(f) =
-                        classify_outcome(failure, outcome.failed_source, expected.next().is_some())
-                    {
-                        match f {
-                            Failure::Host(e) => {
-                                if live.stop.load(Ordering::Acquire) {
-                                    return Ok(());
-                                }
-                                return Err(e.into());
-                            }
-                            Failure::LocalBusy(e) => {
-                                eprintln!("WARN local_busy err={e}; retrying");
-                                active = Some((lead, peer, connected_at));
-                                thread::park_timeout(Duration::from_millis(200));
-                                continue 'outer;
-                            }
-                            Failure::MissingHistory(_) => {
-                                active = Some((lead, peer, connected_at));
-                                thread::park_timeout(REFRESH);
-                                continue 'outer;
-                            }
-                            Failure::Peer(_) => {
-                                active = None;
-                                continue 'outer;
-                            }
-                        }
-                    }
-                }
-                if headers.len() < subcoin_p2p::sync::MAX_HEADERS_RESULTS {
-                    break;
-                }
+                tip = next_tip;
+                generation = next_gen;
+                locator = next_loc;
             }
+            let Some(mut peer) = peer_opt else {
+                continue;
+            };
             if lead_failed {
                 continue;
             }
@@ -1594,7 +1927,7 @@ fn rpc(
                             degraded_diversity: runtime.degraded_diversity.load(Ordering::Acquire),
                             dbcache_bytes,
                             wal_bytes,
-                            disk_free_mib: disk_free_mib(&cfg.datadir),
+                            disk_free_mib: disk_free_mib(&cfg.datadir).unwrap_or(0),
                             recovery_state: runtime.recovery_state(),
                         };
                         codec::encode_status(id, &status).map_err(|e| e.to_string().into())
@@ -2246,5 +2579,19 @@ mod tests {
         assert_eq!(attribute_batch_source(&sources, 0, 2), p2);
         // Second attempt starting at index 2 rejects rel_idx = 1 -> p3.
         assert_eq!(attribute_batch_source(&sources, 2, 1), p3);
+    }
+
+    #[test]
+    fn parse_df_avail_mib_distinguishes_zero_free_from_error() {
+        let zero = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3 1000 1000 512 100% /\n";
+        assert_eq!(parse_df_avail_mib(zero), Some(0));
+        let ok = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3 10000 2000 8192 20% /\n";
+        assert_eq!(parse_df_avail_mib(ok), Some(8));
+        assert_eq!(parse_df_avail_mib(""), None);
+        assert_eq!(parse_df_avail_mib("header only\n"), None);
+        assert_eq!(
+            parse_df_avail_mib("h\n/dev/disk3 1 2 notanumber 0% /\n"),
+            None
+        );
     }
 }

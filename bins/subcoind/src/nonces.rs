@@ -58,6 +58,13 @@ pub(crate) fn is_local(nonce: u64) -> Result<bool, String> {
     is_local_in(&TABLE, nonce)
 }
 
+pub(crate) fn available_slots() -> usize {
+    TABLE
+        .lock()
+        .map(|g| g.slots.iter().filter(|s| s.is_none()).count())
+        .unwrap_or(0)
+}
+
 fn lock(table: &Mutex<Table>) -> Result<MutexGuard<'_, Table>, String> {
     table.lock().map_err(|_| "nonce table poisoned".into())
 }
