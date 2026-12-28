@@ -218,9 +218,11 @@ impl Store {
         let m = schema::meta(&tx)?;
         require((m.boot == 0) == fresh)?;
         require(m.network == network)?;
+        let mut abandoned_restore_segs = Vec::new();
         if !fresh && m.network.is_some() {
             native_stage::discard(&tx, m)?;
             segs.reconcile(&tx)?;
+            abandoned_restore_segs = prune::normalize_abandoned_restore(&tx, m)?;
         }
         let image = load(&tx, &segs, m)?;
         let boot = m.boot.checked_add(1).ok_or(sc::Fault::Overflow)?;
@@ -228,6 +230,7 @@ impl Store {
         // An abandoned private delta can never be resumed from its digest alone.
         tx.execute("DELETE FROM staging", [])?;
         tx.commit().map_err(|_| StoreError::Uncertain)?;
+        segs.unlink_dead(&abandoned_restore_segs);
         if fresh {
             File::open(&root)?.sync_all()?;
             if let Some(parent) = root.parent() {
@@ -578,6 +581,12 @@ impl Store {
             self.gate.fence();
         }
         result
+    }
+
+    /// Configures an accelerated SHA-256 function (such as hardware `sha2-asm`)
+    /// for flat-file segment framing digests.
+    pub fn set_segment_sha256(&self, f: fn(&[u8]) -> [u8; 32]) {
+        self.segments.set_hasher(f);
     }
 
     /// Check reader exclusion before reserving. Persist checks it again.

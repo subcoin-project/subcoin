@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -85,8 +86,11 @@ pub(crate) struct PendingBatchSegUpdate {
     pub new_next_id: Option<u64>,
 }
 
+type Sha256Fn = fn(&[u8]) -> [u8; 32];
+
 pub(crate) struct SegmentStore {
     dir: PathBuf,
+    hasher: OnceLock<Sha256Fn>,
     #[cfg(test)]
     cleanup_on_drop: bool,
 }
@@ -114,9 +118,24 @@ impl SegmentStore {
         }
         Ok(Self {
             dir,
+            hasher: OnceLock::new(),
             #[cfg(test)]
             cleanup_on_drop: false,
         })
+    }
+
+    /// Configures an accelerated SHA-256 implementation (e.g. hardware `sha2-asm`)
+    /// for segment frame digests; falls back to the pure-Rust FIPS 180-4 digest.
+    pub(crate) fn set_hasher(&self, f: Sha256Fn) {
+        let _ = self.hasher.set(f);
+    }
+
+    fn hash_fn(&self) -> Sha256Fn {
+        self.hasher.get().copied().unwrap_or(sha256)
+    }
+
+    fn hash_bytes(&self, data: &[u8]) -> [u8; 32] {
+        (self.hash_fn())(data)
     }
 
     #[cfg(test)]
@@ -136,6 +155,7 @@ impl SegmentStore {
         create_private_dir(&dir).expect("create temp segment dir");
         Self {
             dir,
+            hasher: OnceLock::new(),
             cleanup_on_drop: true,
         }
     }
@@ -156,7 +176,7 @@ impl SegmentStore {
         let frame_len = u64::from(len_u32)
             .checked_add(FRAME_OVERHEAD_BYTES)
             .ok_or(sc::Fault::Overflow)?;
-        let sha = sha256(payload);
+        let sha = self.hash_bytes(payload);
 
         let open_head: Option<(u64, u64)> = db
             .prepare_cached(
@@ -263,12 +283,45 @@ impl SegmentStore {
         let mut any_created = false;
         let mut new_next_id: Option<u64> = None;
 
-        for payload in payloads {
+        let hash_fn = self.hash_fn();
+        let total_bytes: usize = payloads.iter().map(|p| p.len()).sum();
+        let shas: Vec<[u8; 32]> = if payloads.len() >= 2 && total_bytes >= 64 * 1024 {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get().clamp(1, 16))
+                .min(payloads.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<[u8; 32]>> = (0..payloads.len())
+                .map(|_| std::sync::Mutex::new([0u8; 32]))
+                .collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let slots = &slots;
+                    s.spawn(move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= payloads.len() {
+                                break;
+                            }
+                            *slots[i].lock().unwrap_or_else(|p| p.into_inner()) =
+                                hash_fn(payloads[i]);
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
+                .collect()
+        } else {
+            payloads.iter().map(|p| hash_fn(p)).collect()
+        };
+
+        for (payload, sha) in payloads.iter().zip(shas) {
             let len_u32 = u32::try_from(payload.len()).map_err(|_| sc::Fault::Overflow)?;
             let frame_len = u64::from(len_u32)
                 .checked_add(FRAME_OVERHEAD_BYTES)
                 .ok_or(sc::Fault::Overflow)?;
-            let sha = sha256(payload);
 
             let can_fit_current = deltas.last().is_some_and(|d| {
                 !d.sealed
@@ -415,7 +468,7 @@ impl SegmentStore {
         file.read_exact(&mut payload)?;
         let mut trailer = [0u8; 32];
         file.read_exact(&mut trailer)?;
-        require(trailer == seg_ref.sha && sha256(&payload) == seg_ref.sha)?;
+        require(trailer == seg_ref.sha && self.hash_bytes(&payload) == seg_ref.sha)?;
         Ok(payload)
     }
 

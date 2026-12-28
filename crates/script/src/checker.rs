@@ -17,12 +17,13 @@ pub struct SigCache<'a, C: ScriptCrypto> {
     tx: &'a Tx<'a>,
     coins: &'a [Coin],
     flags: ScriptFlags,
-    bip143: Bip143Hashes<'a>,
-    taproot: TapSighashCache<'a>,
+    bip143: Option<Bip143Hashes<'a>>,
+    taproot: Option<TapSighashCache<'a>>,
 }
 
 impl<'a, C: ScriptCrypto> SigCache<'a, C> {
-    /// Precomputes shared BIP 143 and BIP 341 transaction digests once for `tx`.
+    /// Precomputes shared BIP 143 and/or BIP 341 transaction digests when the
+    /// corresponding `flags.witness` / `flags.taproot` activation bits are set.
     pub fn new(
         crypto: &'a C,
         tx: &'a Tx<'a>,
@@ -32,8 +33,18 @@ impl<'a, C: ScriptCrypto> SigCache<'a, C> {
         if tx.inputs.len() != coins.len() {
             return Err(Error::Invalid("spent outputs length mismatch"));
         }
-        let bip143 = Bip143Hashes::compute(tx, crypto)?;
-        let taproot = TapSighashCache::new(tx, coins, &|data| crypto.sha256(data))?;
+        let bip143 = if flags.witness {
+            Some(Bip143Hashes::compute(tx, crypto)?)
+        } else {
+            None
+        };
+        let taproot = if flags.taproot {
+            Some(TapSighashCache::new(tx, coins, &|data| {
+                crypto.sha256(data)
+            })?)
+        } else {
+            None
+        };
         Ok(Self {
             crypto,
             tx,
@@ -125,7 +136,7 @@ impl<'b, 'a, C: ScriptCrypto> SignatureChecker for Checker<'b, 'a, C> {
                     script_code,
                     coin.sats,
                     hash_type,
-                    Some(&self.cache.bip143),
+                    self.cache.bip143.as_ref(),
                     self.cache.crypto,
                 )?
             }
@@ -145,12 +156,18 @@ impl<'b, 'a, C: ScriptCrypto> SignatureChecker for Checker<'b, 'a, C> {
             tapleaf_hash,
             codesep_pos: separator_pos,
         });
-        let digest =
-            self.cache
-                .taproot
-                .sighash(self.index, hash_type, self.annex, ext, &|data| {
-                    self.cache.crypto.sha256(data)
-                })?;
+        let digest = if let Some(ref taproot) = self.cache.taproot {
+            taproot.sighash(self.index, hash_type, self.annex, ext, &|data| {
+                self.cache.crypto.sha256(data)
+            })?
+        } else {
+            let taproot = TapSighashCache::new(self.cache.tx, self.cache.coins, &|data| {
+                self.cache.crypto.sha256(data)
+            })?;
+            taproot.sighash(self.index, hash_type, self.annex, ext, &|data| {
+                self.cache.crypto.sha256(data)
+            })?
+        };
         if self.cache.crypto.verify_schnorr(digest, sig64, key32) {
             Ok(())
         } else {

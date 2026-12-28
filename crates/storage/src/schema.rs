@@ -131,9 +131,12 @@ pub(crate) fn connect(path: &Path, fresh: bool, read_only: bool) -> Result<Conne
     Ok(db)
 }
 
+#[cfg(target_pointer_width = "64")]
+const DEFAULT_MMAP_BYTES: u64 = 34_359_738_368;
+#[cfg(not(target_pointer_width = "64"))]
 const DEFAULT_MMAP_BYTES: u64 = 1_073_741_824;
 const DEFAULT_CACHE_KIB: u64 = 131_072;
-const DEFAULT_READER_CACHE_KIB: u64 = 16_384;
+const DEFAULT_READER_CACHE_KIB: u64 = 65_536;
 const DEFAULT_WAL_MIB: u64 = 512;
 const MAX_MMAP_BYTES: u64 = 137_438_953_472;
 const MAX_CACHE_KIB: u64 = 67_108_864;

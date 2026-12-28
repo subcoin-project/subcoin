@@ -76,6 +76,9 @@ pub(crate) type DirtyEntry = ([u8; 36], Option<Vec<u8>>);
 
 pub(crate) struct CoinCache {
     shards: Box<[ShardMap]>,
+    /// Per-shard unique dirty keys pushed once on clean->dirty transition so
+    /// checkpoint flush and post-commit clear are O(dirty) instead of O(cache).
+    dirty_keys: Box<[Vec<[u8; 36]>]>,
     generation: u64,
     budget_bytes: usize,
     live_bytes: usize,
@@ -105,8 +108,13 @@ impl CoinCache {
             .map(|_| HashMap::with_hasher(BuildTxidHasher))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let dirty_keys = (0..SHARDS)
+            .map(|_| Vec::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             shards,
+            dirty_keys,
             generation,
             budget_bytes: budget_bytes.max(1024),
             live_bytes: 0,
@@ -273,16 +281,22 @@ impl CoinCache {
     }
 
     /// Streams all dirty entries shard-by-shard in canonical `(txid, vout_be)` order
-    /// by reference, avoiding cloning dirty values into an intermediate full-cache Vec.
+    /// by reference in O(dirty log dirty), touching zero clean entries.
     pub(crate) fn for_each_dirty_sorted<E>(
         &self,
         mut f: impl FnMut(&[u8; 36], Option<&[u8]>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let mut refs: Vec<(&[u8; 36], Option<&[u8]>)> = Vec::new();
-        for shard in self.shards.iter() {
+        for (shard, keys) in self.shards.iter().zip(self.dirty_keys.iter()) {
+            if keys.is_empty() {
+                continue;
+            }
             refs.clear();
-            for (k, entry) in shard {
-                if entry.dirty {
+            refs.reserve(keys.len());
+            for k in keys {
+                if let Some(entry) = shard.get(k)
+                    && entry.dirty
+                {
                     refs.push((k, entry.value.as_deref()));
                 }
             }
@@ -308,21 +322,20 @@ impl CoinCache {
 
     /// Marks all dirty entries clean and removes dirty tombstones ONLY after SQLite flush commits.
     pub(crate) fn clear_dirty_after_commit(&mut self) {
-        for shard in self.shards.iter_mut() {
-            let mut to_remove = Vec::new();
-            for (k, entry) in shard.iter_mut() {
-                if entry.dirty {
+        for (shard, keys) in self.shards.iter_mut().zip(self.dirty_keys.iter_mut()) {
+            for k in keys.drain(..) {
+                let remove = if let Some(entry) = shard.get_mut(&k)
+                    && entry.dirty
+                {
                     self.resident_dirty_bytes =
                         self.resident_dirty_bytes.saturating_sub(entry.mem_bytes());
                     self.dirty_count = self.dirty_count.saturating_sub(1);
                     entry.dirty = false;
-                    if entry.value.is_none() {
-                        to_remove.push(*k);
-                    }
-                }
-            }
-            for k in to_remove {
-                if let Some(old) = shard.remove(&k) {
+                    entry.value.is_none()
+                } else {
+                    false
+                };
+                if remove && let Some(old) = shard.remove(&k) {
                     self.live_bytes = self.live_bytes.saturating_sub(old.mem_bytes());
                 }
             }
@@ -334,8 +347,9 @@ impl CoinCache {
 
     /// Clears all cached entries after a write-through reorg/branch switch and advances generation.
     pub(crate) fn invalidate_all(&mut self, next_generation: u64) {
-        for shard in self.shards.iter_mut() {
+        for (shard, keys) in self.shards.iter_mut().zip(self.dirty_keys.iter_mut()) {
             shard.clear();
+            keys.clear();
         }
         self.live_bytes = 0;
         self.resident_dirty_bytes = 0;
@@ -348,11 +362,14 @@ impl CoinCache {
     }
 
     fn upsert_entry(&mut self, k: [u8; 36], value: Option<Box<[u8]>>, dirty: bool) {
-        let shard = &mut self.shards[usize::from(k[0])];
+        let shard_idx = usize::from(k[0]);
+        let shard = &mut self.shards[shard_idx];
+        let mut was_dirty = false;
         if let Some(old) = shard.remove(&k) {
             let old_mem = old.mem_bytes();
             self.live_bytes = self.live_bytes.saturating_sub(old_mem);
             if old.dirty {
+                was_dirty = true;
                 self.resident_dirty_bytes = self.resident_dirty_bytes.saturating_sub(old_mem);
                 self.dirty_count = self.dirty_count.saturating_sub(1);
             }
@@ -361,6 +378,9 @@ impl CoinCache {
         let new_mem = entry.mem_bytes();
         self.live_bytes = self.live_bytes.saturating_add(new_mem);
         if entry.dirty {
+            if !was_dirty {
+                self.dirty_keys[shard_idx].push(k);
+            }
             self.resident_dirty_bytes = self.resident_dirty_bytes.saturating_add(new_mem);
             self.dirty_count = self.dirty_count.saturating_add(1);
         }

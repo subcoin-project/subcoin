@@ -487,3 +487,48 @@ fn buffered_query_returns_expired_on_concurrent_publish_and_audit_checks_lineage
     drop(audited);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn header_chain_advances_across_pages_and_compares_work_high_limb_first() {
+    // Limb-carry check: [0, 1, 0, 0] > [u64::MAX, 0, 0, 0] (Rust array Ord would get this backwards).
+    assert!(chainwork_greater([0, 1, 0, 0], [u64::MAX, 0, 0, 0]));
+    assert!(!chainwork_greater([u64::MAX, 0, 0, 0], [0, 1, 0, 0]));
+    assert!(chainwork_greater(
+        [0, 0, 0, 2],
+        [u64::MAX, u64::MAX, u64::MAX, 1]
+    ));
+    assert!(!chainwork_greater([1, 2, 3, 4], [1, 2, 3, 4]));
+
+    let now = 1_780_000_000;
+    let root = temp_root("header-chain-multi-page");
+    let mut replay = Replay::regtest(&root, now).unwrap();
+    let (genesis_tip, _) = replay.position().unwrap();
+    let c001 = include_bytes!("../../../../fixtures/regtest/plain/c001.bin");
+    let c002 = include_bytes!("../../../../fixtures/regtest/plain/c002.bin");
+    let h1: [u8; 80] = c001[..80].try_into().unwrap();
+    let h2: [u8; 80] = c002[..80].try_into().unwrap();
+
+    let Admission::Accepted(mut hc) = replay.start_header_chain(genesis_tip.hash, now).unwrap()
+    else {
+        panic!("expected accepted header chain at genesis");
+    };
+    let page1 = hc.advance(&[h1], now).unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].1, 1);
+    let page2 = hc.advance(&[h2], now).unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].1, 2);
+    assert_eq!(hc.tip().height, 2);
+    assert!(hc.beats_work(genesis_tip.work));
+    // Re-feeding h1 after h2 must fail ancestry check without advancing.
+    assert!(hc.advance(&[h1], now).is_err());
+    assert_eq!(hc.tip().height, 2);
+
+    // Unknown parent returns Refused.
+    assert!(matches!(
+        replay.start_header_chain([0xaa; 32], now),
+        Ok(Admission::Refused(_))
+    ));
+    drop(replay);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -710,27 +710,68 @@ impl<'a> PreparedBatch<'a> {
             };
         }
 
-        let first_bad_job = AtomicUsize::new(usize::MAX);
-        let script_res = crypto.verify_batch(all_jobs.len(), &|job_idx| {
-            let job = &all_jobs[job_idx];
-            let res = (|| {
-                let cache = SigCache::new(crypto, job.tx, &job.spent_coins, job.script_flags)?;
-                for input_idx in 0..cache.tx().inputs.len() {
-                    spend::verify_input(&cache, input_idx)?;
+        const PARALLEL_TX_THRESHOLD: usize = 64;
+        let script_fail: Option<(usize, PrecheckError)> = if all_jobs.len() >= PARALLEL_TX_THRESHOLD
+        {
+            let first_bad_job = AtomicUsize::new(usize::MAX);
+            let script_res = crypto.verify_batch(all_jobs.len(), &|job_idx| {
+                let job = &all_jobs[job_idx];
+                let res = (|| {
+                    let cache = SigCache::new(crypto, job.tx, &job.spent_coins, job.script_flags)?;
+                    for input_idx in 0..cache.tx().inputs.len() {
+                        spend::verify_input(&cache, input_idx)?;
+                    }
+                    Ok(())
+                })();
+                if res.is_err() {
+                    first_bad_job.fetch_min(job_idx, Ordering::AcqRel);
                 }
-                Ok(())
-            })();
-            if res.is_err() {
-                first_bad_job.fetch_min(job_idx, Ordering::AcqRel);
+                res
+            });
+            match script_res {
+                Ok(()) => None,
+                Err(err) => {
+                    let bad_job = first_bad_job.load(Ordering::Acquire);
+                    let bad_block = all_jobs.get(bad_job).map_or(0, |j| j.block_idx);
+                    Some((bad_block, map_context_error(err)))
+                }
             }
-            res
-        });
-        let script_fail: Option<(usize, PrecheckError)> = match script_res {
-            Ok(()) => None,
-            Err(err) => {
-                let bad_job = first_bad_job.load(Ordering::Acquire);
-                let bad_block = all_jobs.get(bad_job).map_or(0, |j| j.block_idx);
-                Some((bad_block, map_context_error(err)))
+        } else {
+            let mut caches: Vec<(usize, SigCache<'_, C>)> = Vec::with_capacity(all_jobs.len());
+            let mut cache_fail: Option<(usize, PrecheckError)> = None;
+            for job in &all_jobs {
+                match SigCache::new(crypto, job.tx, &job.spent_coins, job.script_flags) {
+                    Ok(cache) => caches.push((job.block_idx, cache)),
+                    Err(e) => {
+                        cache_fail = Some((job.block_idx, map_context_error(e)));
+                        break;
+                    }
+                }
+            }
+            let mut tasks: Vec<(usize, usize)> = Vec::new();
+            for (ci, (_, cache)) in caches.iter().enumerate() {
+                for input_idx in 0..cache.tx().inputs.len() {
+                    tasks.push((ci, input_idx));
+                }
+            }
+            let first_bad_task = AtomicUsize::new(usize::MAX);
+            match crypto.verify_batch(tasks.len(), &|task_idx| {
+                let (ci, input_idx) = tasks[task_idx];
+                let res = spend::verify_input(&caches[ci].1, input_idx);
+                if res.is_err() {
+                    first_bad_task.fetch_min(task_idx, Ordering::AcqRel);
+                }
+                res
+            }) {
+                Ok(()) => cache_fail,
+                Err(err) => {
+                    let bad_task = first_bad_task.load(Ordering::Acquire);
+                    let bad_block = tasks
+                        .get(bad_task)
+                        .and_then(|&(ci, _)| caches.get(ci))
+                        .map_or(0, |&(b, _)| b);
+                    Some((bad_block, map_context_error(err)))
+                }
             }
         };
 

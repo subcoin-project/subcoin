@@ -8,7 +8,7 @@ use subcoin_crypto::ScriptVerifier;
 
 pub use pool::{BatchValidation, Checked, CheckedBatch, Snapshot, SnapshotResult, Validation};
 pub use sc::{
-    Fault,
+    Fault, Tip,
     native_query::{Answer, Query, ReadFailure, Value},
 };
 
@@ -17,6 +17,42 @@ enum ReopenMode {
     Buffered,
     Stream,
     Audit,
+}
+
+/// Pure in-memory headers-first validation cursor anchored to a verified parent [`sc::lineage::Lineage`].
+///
+/// Advances across multiple 2,000-header responses via `sc::headers::check`
+/// without mutating chainstate or holding storage locks.
+pub struct HeaderChain {
+    crypto: ScriptVerifier,
+    lineage: sc::lineage::Lineage,
+}
+
+impl HeaderChain {
+    /// Validates and appends one contiguous header page, returning `(hash, height)` per header.
+    pub fn advance(&mut self, headers: &[[u8; 80]], now: u64) -> Result<Vec<(btc::Hash, u32)>> {
+        let batch = sc::headers::check(&self.crypto, &self.lineage, now, headers)
+            .map_err(|e| format!("header batch: {e:?}"))?;
+        let tips = batch.tips().iter().map(|t| (t.hash, t.height)).collect();
+        self.lineage = batch.into_lineage();
+        Ok(tips)
+    }
+
+    /// Current validated header tip summary.
+    pub fn tip(&self) -> sc::Tip {
+        self.lineage.tip()
+    }
+
+    /// True iff this header chain's cumulative work strictly exceeds `other`
+    /// (high-limb-first, matching `subcoin_chainstate::work::greater`).
+    pub fn beats_work(&self, other: [u64; 4]) -> bool {
+        chainwork_greater(self.lineage.tip().work, other)
+    }
+}
+
+/// High-limb-first comparison of 256-bit chainwork arrays (limb 3 is most significant).
+pub fn chainwork_greater(a: [u64; 4], b: [u64; 4]) -> bool {
+    [a[3], a[2], a[1], a[0]] > [b[3], b[2], b[1], b[0]]
 }
 
 /// Sole publication authority for this store.
@@ -335,6 +371,68 @@ impl Replay {
         Self::open_network(dir, btc::flags::Network::Regtest, now)
     }
 
+    /// Anchors an in-memory [`HeaderChain`] cursor at `parent` for multi-page
+    /// headers-first validation without holding the storage owner across pages.
+    pub fn start_header_chain(
+        &mut self,
+        parent: btc::Hash,
+        now: u64,
+    ) -> Result<Admission<HeaderChain>> {
+        let (tip, _) = self.position()?;
+        if let Some(range) = self.missing_history(parent)? {
+            return Ok(Admission::MissingHistory(range));
+        }
+        let lineage = if parent == tip.hash {
+            self.direct.parent().clone()
+        } else {
+            match self.store.wal_at_ceiling() {
+                Ok(true) => {
+                    return Ok(Admission::Busy(
+                        "storage busy: WAL checkpoint pending".into(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(db::StoreError::Fault(Fault::Expired)) => {
+                    return Ok(Admission::Busy("snapshot expired".into()));
+                }
+                Err(db::StoreError::Fault(Fault::Busy)) => {
+                    return Ok(Admission::Busy("storage busy".into()));
+                }
+                Err(e) => return Err(self.fence(format!("wal ceiling: {e}"))),
+            }
+            let anchor = self
+                .direct
+                .issue(now)
+                .map_err(|e| format!("header: {e:?}"))?;
+            let side = self
+                .store
+                .with_branch(&self.crypto, tip, anchor, parent, |_, p| {
+                    Ok::<_, String>(p.clone())
+                });
+            self.direct
+                .abandon(anchor)
+                .map_err(|e| self.fence(format!("header abandon: {e:?}")))?;
+            match side {
+                Ok((Ok(lineage), _)) => lineage,
+                Ok((Err(e), _)) => return Ok(Admission::Refused(format!("header parent: {e}"))),
+                Err(db::StoreError::Fault(Fault::Expired)) => {
+                    return Ok(Admission::Busy("snapshot expired".into()));
+                }
+                Err(db::StoreError::Fault(Fault::Busy)) => {
+                    return Ok(Admission::Busy("snapshot busy".into()));
+                }
+                Err(e @ db::StoreError::Fault(Fault::Unsupported | Fault::Unavailable)) => {
+                    return Ok(Admission::Refused(format!("header parent: {e}")));
+                }
+                Err(e) => return Err(self.fence(format!("header parent: {e}"))),
+            }
+        };
+        Ok(Admission::Accepted(HeaderChain {
+            crypto: ScriptVerifier::new(),
+            lineage,
+        }))
+    }
+
     /// Header acceptance permits only a download. Each body still goes through connect.
     pub fn download_headers(&mut self, headers: &[[u8; 80]], now: u64) -> Result<Vec<sc::Tip>> {
         self.try_download_headers(headers, now)?.into_result()
@@ -441,6 +539,7 @@ impl Replay {
             db::Store::create_native(dir, &lineage)
         }
         .map_err(|e| format!("host: store: {e:?}"))?;
+        store.set_segment_sha256(subcoin_crypto::sha256);
         let direct = sc::append::Direct::open(boot, 1, lineage, Default::default())
             .map_err(|e| format!("host: direct: {e:?}"))?;
         Ok(Self {
@@ -588,6 +687,7 @@ impl Replay {
         } = reopened;
         let (direct, cancel) = sc::append::Direct::recover(boot, generation, parent, journal)
             .map_err(|e| format!("open: {e:?}"))?;
+        store.set_segment_sha256(subcoin_crypto::sha256);
         let mut replay = Self {
             crypto,
             store: Arc::new(store),

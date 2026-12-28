@@ -166,8 +166,11 @@ pub fn replay_with_time(
     };
     let mut tip = position(&r, &mut index, cursor)?;
     writeln!(log, "open\t{}", describe(tip)).map_err(|e| e.to_string())?;
+    let mut lookahead: Option<(u32, Vec<u8>)> = None;
+    let mut byte_flushed = false;
     loop {
-        if cursor == last || cursor.is_multiple_of(16) {
+        if cursor == last || cursor.is_multiple_of(16) || byte_flushed {
+            byte_flushed = false;
             while let Some(o) = r.prune()? {
                 event(
                     &mut log,
@@ -198,20 +201,15 @@ pub fn replay_with_time(
                 break;
             }
             let next_h = cursor + 1;
-            let raw = index.read(next_h, &mut src)?;
+            let raw = match lookahead.take() {
+                Some((h, bytes)) if h == next_h => bytes,
+                _ => index.read(next_h, &mut src)?,
+            };
             let len = raw.len();
             if !batch_raws.is_empty() && batch_bytes + len > sc::append::MAX_DIRECT_BATCH_BYTES {
-                // Process accumulated batch first, then handle `raw` in the next batch.
-                let outcomes = r
-                    .connect_batch(batch_raws, now)
-                    .map_err(|e| format!("batch ending at {cursor}: {e}"))?;
-                for outcome in outcomes {
-                    let next = outcome.tip;
-                    event(&mut log, sc::Kind::Apply, tip, next, outcome)?;
-                    tip = next;
-                }
-                batch_raws = Vec::new();
-                batch_bytes = 0;
+                lookahead = Some((next_h, raw));
+                byte_flushed = true;
+                break;
             }
             cursor = next_h;
             batch_bytes += len;

@@ -90,20 +90,23 @@ pub(crate) fn apply(
     // A valid plan leaves 288 successors, so the inclusive range below cannot wrap.
     links(db, cur.max(1), window.last + 1, cur)?;
 
-    // Collect segment refs for active blocks in the window + expired inactive blocks <= window.last.
+    // Collect segment refs for active blocks in the window + expired inactive blocks
+    // in the newly pruned height range `window.first..=window.last` via `blocks_height_idx`
+    // (prior windows already pruned all active and inactive blocks at heights <= `cur`,
+    // and admission rejects blocks attaching below `cur`).
     let mut released: Vec<(SegmentKind, u64)> = Vec::new();
+    let mut hashes: Vec<[u8; 32]> = Vec::new();
     let mut active_pruned = 0usize;
     {
         let mut stmt = db.prepare_cached(
-            "SELECT b.hash, b.body_seg, b.undo_seg, EXISTS(SELECT 1 FROM active a WHERE a.hash = b.hash AND a.height BETWEEN ?1 AND ?2)
+            "SELECT b.hash, b.body_seg, b.undo_seg,
+                    EXISTS(SELECT 1 FROM active a WHERE a.hash = b.hash AND a.height BETWEEN ?1 AND ?2)
              FROM blocks b
-             WHERE b.pruned = 0 AND (
-                 b.hash IN (SELECT hash FROM active WHERE height BETWEEN ?1 AND ?2)
-                 OR (b.height <= ?2 AND NOT EXISTS(SELECT 1 FROM active a WHERE a.hash = b.hash))
-             )",
+             WHERE b.height BETWEEN ?1 AND ?2 AND b.pruned = 0",
         )?;
         let mut rows = stmt.query(params![window.first, window.last])?;
         while let Some(row) = rows.next()? {
+            let hash: [u8; 32] = row.get(0)?;
             let bseg: i64 = row.get(1)?;
             let useg: i64 = row.get(2)?;
             let is_active: bool = row.get(3)?;
@@ -116,23 +119,24 @@ pub(crate) fn apply(
             if useg >= 1 {
                 released.push((SegmentKind::Undo, useg as u64));
             }
+            hashes.push(hash);
         }
     }
     require(active_pruned == (window.last - cur) as usize)?;
 
-    let updated = db.execute(
-        "UPDATE blocks SET
-             body = X'', undo = X'',
-             body_seg = 0, body_off = 0, body_len = 0, body_sha = X'',
-             undo_seg = 0, undo_off = 0, undo_len = 0, undo_sha = X'',
-             pruned = 1
-         WHERE pruned = 0 AND (
-             hash IN (SELECT hash FROM active WHERE height BETWEEN ?1 AND ?2)
-             OR (height <= ?2 AND NOT EXISTS(SELECT 1 FROM active a WHERE a.hash = blocks.hash))
-         )",
-        params![window.first, window.last],
-    )?;
-    require(updated >= active_pruned)?;
+    {
+        let mut upd = db.prepare_cached(
+            "UPDATE blocks SET
+                 body = X'', undo = X'',
+                 body_seg = 0, body_off = 0, body_len = 0, body_sha = X'',
+                 undo_seg = 0, undo_off = 0, undo_len = 0, undo_sha = X'',
+                 pruned = 1
+             WHERE hash = ?1 AND pruned = 0",
+        )?;
+        for hash in &hashes {
+            require(upd.execute([hash.as_slice()])? == 1)?;
+        }
+    }
 
     let dead = segments::release_refs(db, &released)?;
     require(
@@ -142,6 +146,62 @@ pub(crate) fn apply(
         )? == 1,
     )?;
     Ok(dead)
+}
+
+/// Re-prunes any active rows at `height <= meta.floor` left `pruned = 0` by an
+/// interrupted `rehydrate_streaming` run, releasing their segment references so
+/// `prune::check` and `--reindex` never fail on an abandoned restoration.
+pub(crate) fn normalize_abandoned_restore(
+    db: &Connection,
+    m: Meta,
+) -> Result<Vec<(SegmentKind, u64)>> {
+    require(!db.is_autocommit() && m.boot != 0)?;
+    if m.network.is_none() {
+        return Ok(Vec::new());
+    }
+    let cur = floor(db)?;
+    if cur == 0 {
+        return Ok(Vec::new());
+    }
+    let mut hashes: Vec<[u8; 32]> = Vec::new();
+    let mut released: Vec<(SegmentKind, u64)> = Vec::new();
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT b.hash, b.body_seg, b.undo_seg
+             FROM active a JOIN blocks b ON b.hash = a.hash
+             WHERE a.height BETWEEN 1 AND ?1 AND b.pruned = 0",
+        )?;
+        let mut rows = stmt.query([cur])?;
+        while let Some(row) = rows.next()? {
+            let hash: [u8; 32] = row.get(0)?;
+            let bseg: i64 = row.get(1)?;
+            let useg: i64 = row.get(2)?;
+            if bseg >= 1 {
+                released.push((SegmentKind::Body, bseg as u64));
+            }
+            if useg >= 1 {
+                released.push((SegmentKind::Undo, useg as u64));
+            }
+            hashes.push(hash);
+        }
+    }
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    {
+        let mut upd = db.prepare_cached(
+            "UPDATE blocks SET
+                 body = X'', undo = X'',
+                 body_seg = 0, body_off = 0, body_len = 0, body_sha = X'',
+                 undo_seg = 0, undo_off = 0, undo_len = 0, undo_sha = X'',
+                 pruned = 1
+             WHERE hash = ?1 AND pruned = 0",
+        )?;
+        for hash in &hashes {
+            require(upd.execute([hash.as_slice()])? == 1)?;
+        }
+    }
+    segments::release_refs(db, &released)
 }
 
 pub(crate) fn check(db: &Connection, m: Meta) -> Result<()> {

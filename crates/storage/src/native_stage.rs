@@ -301,19 +301,34 @@ fn stage_bounded(
         }
     }
 
+    let (mut overlay_rows, mut overlay_val_bytes) = load_overlay_usage(db, b.job)?;
     for (tip, meta) in b.disconnect.iter().zip(&disc_meta) {
         let mut ch = load_changes(db, segs, &tip.hash, meta.undo_len)?;
         ch.reverse();
         for c in &mut ch {
             std::mem::swap(&mut c.before, &mut c.after);
         }
-        apply_overlay_changes(db, b.job, m.namespace, &ch)?;
-        check_overlay_limit(db, b.job, max_rows, max_bytes)?;
+        apply_overlay_changes(
+            db,
+            b.job,
+            m.namespace,
+            &ch,
+            &mut overlay_rows,
+            &mut overlay_val_bytes,
+        )?;
+        check_overlay_totals(overlay_rows, overlay_val_bytes, max_rows, max_bytes)?;
     }
     for ((tip, _), meta) in b.connect.iter().zip(&conn_meta) {
         let ch = load_changes(db, segs, &tip.hash, meta.undo_len)?;
-        apply_overlay_changes(db, b.job, m.namespace, &ch)?;
-        check_overlay_limit(db, b.job, max_rows, max_bytes)?;
+        apply_overlay_changes(
+            db,
+            b.job,
+            m.namespace,
+            &ch,
+            &mut overlay_rows,
+            &mut overlay_val_bytes,
+        )?;
+        check_overlay_totals(overlay_rows, overlay_val_bytes, max_rows, max_bytes)?;
     }
 
     let delta = Delta {
@@ -580,6 +595,8 @@ fn apply_overlay_changes(
     stage_ns: u64,
     active_ns: u64,
     changes: &[btc::Change],
+    overlay_rows: &mut u64,
+    overlay_val_bytes: &mut u64,
 ) -> Result<()> {
     if changes.is_empty() {
         return Ok(());
@@ -609,6 +626,22 @@ fn apply_overlay_changes(
             None => active.as_deref(),
         };
 
+        let mut replace_staged = |new_len: Option<usize>| -> Result<()> {
+            if let Some(old) = staged.as_ref() {
+                *overlay_rows = overlay_rows.checked_sub(1).ok_or(sc::Fault::Corrupt)?;
+                *overlay_val_bytes = overlay_val_bytes
+                    .checked_sub(u64::try_from(old.len()).map_err(|_| sc::Fault::Corrupt)?)
+                    .ok_or(sc::Fault::Corrupt)?;
+            }
+            if let Some(n) = new_len {
+                *overlay_rows = overlay_rows.checked_add(1).ok_or(sc::Fault::Unavailable)?;
+                *overlay_val_bytes = overlay_val_bytes
+                    .checked_add(u64::try_from(n).map_err(|_| sc::Fault::Unavailable)?)
+                    .ok_or(sc::Fault::Unavailable)?;
+            }
+            Ok(())
+        };
+
         match (&ch.before, &ch.after) {
             (Some(before), None) => {
                 let want = encode_coin(before)?;
@@ -621,8 +654,10 @@ fn apply_overlay_changes(
                             TOMBSTONE.as_slice()
                         ])? == 1,
                     )?;
+                    replace_staged(Some(TOMBSTONE.len()))?;
                 } else {
                     require(del_stage.execute(params![sns.as_slice(), k.as_slice()])? == 1)?;
+                    replace_staged(None)?;
                 }
             }
             (None, Some(after)) => {
@@ -630,11 +665,13 @@ fn apply_overlay_changes(
                 let raw = encode_coin(after)?;
                 if active.as_deref() == Some(raw.as_slice()) {
                     require(del_stage.execute(params![sns.as_slice(), k.as_slice()])? == 1)?;
+                    replace_staged(None)?;
                 } else {
                     require(
                         put_stage.execute(params![sns.as_slice(), k.as_slice(), raw.as_slice()])?
                             == 1,
                     )?;
+                    replace_staged(Some(raw.len()))?;
                 }
             }
             _ => return Err(sc::Fault::Corrupt.into()),
@@ -643,12 +680,7 @@ fn apply_overlay_changes(
     Ok(())
 }
 
-fn check_overlay_limit(
-    db: &Connection,
-    stage_ns: u64,
-    max_rows: u64,
-    max_bytes: u64,
-) -> Result<()> {
+fn load_overlay_usage(db: &Connection, stage_ns: u64) -> Result<(u64, u64)> {
     let ns = stage_ns.to_be_bytes();
     let (rows, val_bytes): (i64, i64) = db
         .prepare_cached(
@@ -657,6 +689,10 @@ fn check_overlay_limit(
         .query_row([ns.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let rows = u64::try_from(rows).map_err(|_| sc::Fault::Corrupt)?;
     let val_bytes = u64::try_from(val_bytes).map_err(|_| sc::Fault::Corrupt)?;
+    Ok((rows, val_bytes))
+}
+
+fn check_overlay_totals(rows: u64, val_bytes: u64, max_rows: u64, max_bytes: u64) -> Result<()> {
     let overhead = rows
         .checked_mul(ROW_OVERHEAD)
         .ok_or(sc::Fault::Unavailable)?;
