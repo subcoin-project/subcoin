@@ -206,8 +206,15 @@ impl Store {
                 if let Some(ref cache_arc) = self.coin_cache {
                     let mut guard = cache_arc.write().map_err(|_| StoreError::Uncertain)?;
                     guard.set_generation(m.generation);
+                    if guard.disk_filter_needs_rebuild() {
+                        let _ = self.rebuild_disk_filter_locked(&db, m.namespace, &mut guard);
+                    }
                 }
                 return Ok(());
+            }
+            if let Some(ref cache_arc) = self.coin_cache {
+                let mut guard = cache_arc.write().map_err(|_| StoreError::Uncertain)?;
+                guard.disable_disk_filter();
             }
             require(m.coins_height <= m.tip.height)?;
             if m.coins_height == m.tip.height {

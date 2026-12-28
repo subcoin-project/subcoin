@@ -15,6 +15,108 @@ pub(crate) const DEFAULT_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const MIN_CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const DEFAULT_MAX_REDO_LAG: u32 = 20_000;
 const ENTRY_OVERHEAD_BYTES: usize = 128;
+const DISK_FILTER_MIN_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+const DISK_FILTER_MIN_BYTES: usize = 16 * 1024 * 1024;
+const DISK_FILTER_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// Fixed-size zero-false-negative 4-probe Bloom filter over live keys in SQLite `coins`.
+///
+/// Soundness invariant: every key currently stored in SQLite `coins` for the active
+/// namespace has all 4 probe bits set. Returning `false` from `might_contain` therefore
+/// guarantees the key is absent on disk; `true` falls through to SQLite.
+pub(crate) struct DiskFilter {
+    words: Box<[u64]>,
+    bit_mask: usize,
+    inserts: usize,
+    /// Live key count observed when this filter was built from SQLite `coins`.
+    base_live: usize,
+}
+
+impl DiskFilter {
+    pub(crate) fn desired_bytes(budget_bytes: usize) -> usize {
+        if budget_bytes < DISK_FILTER_MIN_BUDGET_BYTES {
+            return 0;
+        }
+        let target = (budget_bytes / 16).clamp(DISK_FILTER_MIN_BYTES, DISK_FILTER_MAX_BYTES);
+        // Round down to a power of two >= 8 bytes so bit indexing uses a mask.
+        let pow2 = 1usize << (usize::BITS - 1 - target.leading_zeros());
+        pow2.max(8)
+    }
+
+    pub(crate) fn new_bytes(bytes: usize) -> Self {
+        let bytes = bytes.max(8);
+        debug_assert!(bytes.is_power_of_two());
+        let word_count = bytes / 8;
+        Self {
+            words: vec![0u64; word_count].into_boxed_slice(),
+            bit_mask: bytes * 8 - 1,
+            inserts: 0,
+            base_live: 0,
+        }
+    }
+
+    /// Snapshots the scanned live-key count so rebuild triggers only after enough
+    /// post-build inserts accumulate to justify rescanning SQLite `coins`.
+    pub(crate) fn finish_build(&mut self) {
+        self.base_live = self.inserts;
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.words.len() * 8
+    }
+
+    pub(crate) fn is_saturated(&self) -> bool {
+        let threshold = (self.bit_mask + 1) / 8;
+        let added = self.inserts.saturating_sub(self.base_live);
+        self.inserts > threshold && added > self.base_live.max(threshold) / 2
+    }
+
+    #[inline]
+    fn probes(&self, k: &[u8; 36]) -> [usize; 4] {
+        let vout = u64::from(u32::from_be_bytes([k[32], k[33], k[34], k[35]]));
+        let w0 = u64::from_le_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]]);
+        let w1 = u64::from_le_bytes([k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15]]);
+        let w2 = u64::from_le_bytes([k[16], k[17], k[18], k[19], k[20], k[21], k[22], k[23]]);
+        let w3 = u64::from_le_bytes([k[24], k[25], k[26], k[27], k[28], k[29], k[30], k[31]]);
+        let h0 = w0
+            .wrapping_add(vout.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let h1 = w1
+            .wrapping_add(vout.wrapping_mul(0x94d0_49bb_1331_11eb))
+            .wrapping_mul(0xd6e8_feb8_6659_fd93);
+        let h2 = w2
+            .wrapping_add(vout.wrapping_mul(0xa24b_aed4_963e_e407))
+            .wrapping_mul(0x9fb2_1c65_1e98_df25);
+        let h3 = w3
+            .wrapping_add(vout.wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
+            .wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let m = self.bit_mask;
+        [
+            ((h0 ^ (h0 >> 32)) as usize) & m,
+            ((h1 ^ (h1 >> 32)) as usize) & m,
+            ((h2 ^ (h2 >> 32)) as usize) & m,
+            ((h3 ^ (h3 >> 32)) as usize) & m,
+        ]
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: &[u8; 36]) {
+        for idx in self.probes(k) {
+            self.words[idx >> 6] |= 1u64 << (idx & 63);
+        }
+        self.inserts = self.inserts.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn might_contain(&self, k: &[u8; 36]) -> bool {
+        for idx in self.probes(k) {
+            if (self.words[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BuildTxidHasher;
@@ -87,6 +189,7 @@ pub(crate) struct CoinCache {
     dirty_count: usize,
     max_redo_lag: u32,
     evict_cursor: usize,
+    disk_filter: Option<DiskFilter>,
 }
 
 pub(crate) struct PreparedChanges {
@@ -122,12 +225,79 @@ impl CoinCache {
             dirty_count: 0,
             max_redo_lag: configured_max_redo_lag(),
             evict_cursor: 0,
+            disk_filter: None,
         }
     }
 
+    pub(crate) fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    pub(crate) fn filter_bytes(&self) -> usize {
+        self.disk_filter.as_ref().map_or(0, DiskFilter::byte_len)
+    }
+
+    pub(crate) fn entry_budget_bytes(&self) -> usize {
+        self.budget_bytes.saturating_sub(self.filter_bytes())
+    }
+
     pub(crate) fn set_budget_bytes(&mut self, budget_bytes: usize) {
-        self.budget_bytes = budget_bytes.max(MIN_CACHE_BUDGET_BYTES);
+        // Floor the effective budget at `resident_dirty_bytes` so shrinking never
+        // leaves unflushed dirty entries above `entry_budget_bytes`.
+        self.budget_bytes = budget_bytes
+            .max(MIN_CACHE_BUDGET_BYTES)
+            .max(self.resident_dirty_bytes);
+        let cur_filter = self.filter_bytes();
+        let desired = DiskFilter::desired_bytes(self.budget_bytes);
+        if cur_filter > 0
+            && (desired == 0
+                || cur_filter != desired
+                || self.resident_dirty_bytes > self.budget_bytes.saturating_sub(cur_filter))
+        {
+            self.disk_filter = None;
+        }
         self.evict_clean_if_needed();
+    }
+
+    pub(crate) fn disable_disk_filter(&mut self) {
+        self.disk_filter = None;
+    }
+
+    /// Evicts clean entries down to the post-filter entry budget before allocating `filter_bytes`.
+    pub(crate) fn reserve_filter_space(&mut self, filter_bytes: usize) {
+        self.evict_clean_to_cap(self.budget_bytes.saturating_sub(filter_bytes));
+    }
+
+    pub(crate) fn install_disk_filter(&mut self, filter: DiskFilter) {
+        self.disk_filter = Some(filter);
+        self.evict_clean_if_needed();
+    }
+
+    pub(crate) fn mark_disk_inserted(&mut self, k: &[u8; 36]) {
+        if let Some(ref mut f) = self.disk_filter {
+            f.insert(k);
+        }
+    }
+
+    pub(crate) fn disk_filter_needs_rebuild(&self) -> bool {
+        let desired = DiskFilter::desired_bytes(self.budget_bytes);
+        if desired == 0 {
+            return false;
+        }
+        if self.resident_dirty_bytes > self.budget_bytes.saturating_sub(desired) {
+            return false;
+        }
+        match &self.disk_filter {
+            None => true,
+            Some(f) => f.byte_len() != desired || f.is_saturated(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn disk_definitely_absent(&self, k: &[u8; 36]) -> bool {
+        self.disk_filter
+            .as_ref()
+            .is_some_and(|f| !f.might_contain(k))
     }
 
     #[allow(dead_code)]
@@ -148,8 +318,13 @@ impl CoinCache {
         self.resident_dirty_bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn live_bytes(&self) -> usize {
         self.live_bytes
+    }
+
+    pub(crate) fn total_resident_bytes(&self) -> usize {
+        self.live_bytes.saturating_add(self.filter_bytes())
     }
 
     /// Conservative upper bound on resident dirty bytes added by `changes`,
@@ -165,25 +340,24 @@ impl CoinCache {
     }
 
     /// True if applying `delta_bytes` at `next_tip_height` would exceed the hard
-    /// `budget_bytes` ceiling or `max_redo_lag` limit.
+    /// `entry_budget_bytes` ceiling (leaving room for `disk_filter`) or `max_redo_lag` limit.
     pub(crate) fn hard_bound_exceeded(
         &self,
         delta_bytes: usize,
         next_tip_height: u32,
         coins_height: u32,
     ) -> bool {
-        self.resident_dirty_bytes.saturating_add(delta_bytes) > self.budget_bytes
+        self.resident_dirty_bytes.saturating_add(delta_bytes) > self.entry_budget_bytes()
             || next_tip_height.saturating_sub(coins_height) > self.max_redo_lag
     }
 
-    /// Triggers flush when resident dirty memory hits 50% of budget (bounding
-    /// resident dirty + flush scratch strictly within `budget_bytes`) or when
-    /// redo lag reaches `max_redo_lag`.
+    /// Triggers flush when resident dirty memory hits 50% of `entry_budget_bytes`
+    /// or when redo lag reaches `max_redo_lag`.
     pub(crate) fn needs_flush(&self, tip_height: u32, coins_height: u32) -> bool {
         if self.dirty_count == 0 {
             return false;
         }
-        let dirty_limit = self.budget_bytes / 2;
+        let dirty_limit = self.entry_budget_bytes() / 2;
         self.resident_dirty_bytes >= dirty_limit
             || tip_height.saturating_sub(coins_height) >= self.max_redo_lag
     }
@@ -237,7 +411,11 @@ impl CoinCache {
                                 CacheLookup::Present(bytes) => bytes == expected.as_slice(),
                                 CacheLookup::Absent => false,
                                 CacheLookup::Miss => {
-                                    db_lookup(&k)?.as_deref() == Some(expected.as_slice())
+                                    if self.disk_definitely_absent(&k) {
+                                        false
+                                    } else {
+                                        db_lookup(&k)?.as_deref() == Some(expected.as_slice())
+                                    }
                                 }
                             },
                         };
@@ -253,7 +431,13 @@ impl CoinCache {
                             None => match self.lookup(&k) {
                                 CacheLookup::Present(_) => true,
                                 CacheLookup::Absent => false,
-                                CacheLookup::Miss => db_lookup(&k)?.is_some(),
+                                CacheLookup::Miss => {
+                                    if self.disk_definitely_absent(&k) {
+                                        false
+                                    } else {
+                                        db_lookup(&k)?.is_some()
+                                    }
+                                }
                             },
                         };
                         require(!occupied)?;
@@ -345,6 +529,28 @@ impl CoinCache {
         self.evict_clean_if_needed();
     }
 
+    /// Populates clean entries fetched from SQLite during `DirectReadPin`,
+    /// stopping before exceeding `entry_budget_bytes` and never touching existing keys.
+    pub(crate) fn insert_clean_batch(&mut self, entries: Vec<([u8; 36], Vec<u8>)>) {
+        let cap = self.entry_budget_bytes();
+        for (k, v) in entries {
+            let entry = CacheEntry {
+                value: Some(v.into_boxed_slice()),
+                dirty: false,
+            };
+            let mem = entry.mem_bytes();
+            if self.live_bytes.saturating_add(mem) > cap {
+                break;
+            }
+            let shard = &mut self.shards[usize::from(k[0])];
+            if shard.contains_key(&k) {
+                continue;
+            }
+            self.live_bytes = self.live_bytes.saturating_add(mem);
+            shard.insert(k, entry);
+        }
+    }
+
     /// Clears all cached entries after a write-through reorg/branch switch and advances generation.
     pub(crate) fn invalidate_all(&mut self, next_generation: u64) {
         for (shard, keys) in self.shards.iter_mut().zip(self.dirty_keys.iter_mut()) {
@@ -355,6 +561,8 @@ impl CoinCache {
         self.resident_dirty_bytes = 0;
         self.dirty_count = 0;
         self.generation = next_generation;
+        // Write-through/branch writes modify SQLite `coins` directly; disable filter until rebuild.
+        self.disk_filter = None;
     }
 
     pub(crate) fn set_generation(&mut self, next_generation: u64) {
@@ -388,11 +596,15 @@ impl CoinCache {
     }
 
     fn evict_clean_if_needed(&mut self) {
-        if self.live_bytes <= self.budget_bytes {
+        self.evict_clean_to_cap(self.entry_budget_bytes());
+    }
+
+    fn evict_clean_to_cap(&mut self, cap: usize) {
+        if self.live_bytes <= cap {
             return;
         }
         for _ in 0..SHARDS {
-            if self.live_bytes <= self.budget_bytes {
+            if self.live_bytes <= cap {
                 break;
             }
             let idx = self.evict_cursor;
@@ -408,7 +620,7 @@ impl CoinCache {
                 if let Some(old) = shard.remove(&k) {
                     self.live_bytes = self.live_bytes.saturating_sub(old.mem_bytes());
                 }
-                if self.live_bytes <= self.budget_bytes {
+                if self.live_bytes <= cap {
                     break;
                 }
             }
@@ -596,5 +808,132 @@ mod tests {
             clean.dirty_bytes(),
             "estimator must match authoritative COIN_HEADER_LEN resident growth"
         );
+    }
+
+    #[test]
+    fn disk_filter_soundness_budget_accounting_and_clean_batch_insert() {
+        let mut cache = CoinCache::with_budget(1, 4_096);
+        let mut filter = DiskFilter::new_bytes(1_024);
+        let on_disk_k = codec::key_bytes(&btc::OutPoint {
+            txid: [0x11; 32],
+            vout: 0,
+        });
+        let absent_k = codec::key_bytes(&btc::OutPoint {
+            txid: [0x22; 32],
+            vout: 1,
+        });
+        filter.insert(&on_disk_k);
+        cache.install_disk_filter(filter);
+
+        // Filter bytes reduce entry_budget_bytes and count toward total_resident_bytes.
+        assert_eq!(cache.filter_bytes(), 1_024);
+        assert_eq!(cache.entry_budget_bytes(), 3_072);
+        assert_eq!(cache.total_resident_bytes(), 1_024);
+        assert!(!cache.disk_definitely_absent(&on_disk_k));
+        assert!(cache.disk_definitely_absent(&absent_k));
+
+        // prepare_changes skips db_lookup for definitely-absent newly created keys.
+        let mut lookups = 0usize;
+        let p = cache
+            .prepare_changes(
+                &[btc::Change {
+                    key: btc::OutPoint {
+                        txid: [0x22; 32],
+                        vout: 1,
+                    },
+                    before: None,
+                    after: Some(coin(1, 50)),
+                }],
+                |_| {
+                    lookups += 1;
+                    Ok(None)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            lookups, 0,
+            "disk_filter must short-circuit absent new output"
+        );
+        cache.apply_prepared(p, 2);
+
+        // insert_clean_batch populates clean hits without exceeding entry_budget_bytes
+        // and never clobbers an existing dirty entry.
+        let on_disk_bytes = utxo::coin(&coin(1, 77));
+        let dirty_bytes_before = cache.dirty_bytes();
+        cache.insert_clean_batch(vec![
+            (absent_k, vec![0xff; 20]),
+            (on_disk_k, on_disk_bytes.clone()),
+        ]);
+        assert!(matches!(
+            cache.lookup(&on_disk_k),
+            CacheLookup::Present(b) if b == on_disk_bytes.as_slice()
+        ));
+        assert_eq!(cache.dirty_bytes(), dirty_bytes_before);
+        assert!(cache.total_resident_bytes() <= cache.budget_bytes());
+
+        // invalidate_all disables disk_filter so subsequent reads conservatively hit SQLite.
+        cache.invalidate_all(3);
+        assert_eq!(cache.filter_bytes(), 0);
+        assert!(!cache.disk_definitely_absent(&absent_k));
+
+        // Saturation uses post-build inserts: an already-dense rebuilt filter does not
+        // immediately trigger another full SQLite scan until > max(base_live, threshold)/2
+        // additional keys are inserted.
+        let mut dense = DiskFilter::new_bytes(8); // threshold = 8 keys
+        for i in 0..20u32 {
+            let mut k = [0u8; 36];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            dense.insert(&k);
+        }
+        dense.finish_build();
+        assert!(
+            !dense.is_saturated(),
+            "freshly rebuilt dense filter must not immediately rescan"
+        );
+        for i in 20..30u32 {
+            let mut k = [0u8; 36];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            dense.insert(&k);
+        }
+        assert!(!dense.is_saturated());
+        let extra_k = [0x99u8; 36];
+        dense.insert(&extra_k);
+        assert!(
+            dense.is_saturated(),
+            "filter must rescan once added keys exceed base_live/2"
+        );
+
+        // reserve_filter_space evicts clean entries down to (budget - filter_bytes)
+        // before filter allocation, and set_budget_bytes never leaves dirty > entry_budget
+        // even when resident dirty bytes exceed MIN_CACHE_BUDGET_BYTES (16 MiB).
+        let mut sized = CoinCache::with_budget(1, 20 * 1024 * 1024);
+        sized.insert_clean_batch(vec![(on_disk_k, vec![1u8; 4096])]);
+        assert!(sized.live_bytes() > 0);
+        sized.reserve_filter_space(20 * 1024 * 1024);
+        assert_eq!(sized.live_bytes(), 0);
+
+        let large_dirty_changes: Vec<btc::Change> = (0u32..2_000)
+            .map(|vout| btc::Change {
+                key: btc::OutPoint {
+                    txid: [0x55; 32],
+                    vout,
+                },
+                before: None,
+                after: Some(btc::Coin {
+                    sats: 50,
+                    height: 1,
+                    coinbase: false,
+                    script: vec![0x51; 9_000],
+                }),
+            })
+            .collect();
+        let p2 = sized
+            .prepare_changes(&large_dirty_changes, |_| Ok(None))
+            .unwrap();
+        sized.apply_prepared(p2, 2);
+        assert!(sized.dirty_bytes() > MIN_CACHE_BUDGET_BYTES);
+        sized.set_budget_bytes(1);
+        assert_eq!(sized.budget_bytes(), sized.dirty_bytes());
+        assert!(sized.dirty_bytes() <= sized.entry_budget_bytes());
     }
 }

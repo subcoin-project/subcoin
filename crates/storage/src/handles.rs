@@ -35,26 +35,45 @@ impl Pin {
     }
 
     pub(crate) fn read_coin(&self, k: &btc::OutPoint) -> Result<Option<btc::Coin>> {
+        self.read_coin_with_miss(k, None)
+    }
+
+    pub(crate) fn read_coin_with_miss(
+        &self,
+        k: &btc::OutPoint,
+        mut on_db_hit: Option<&mut dyn FnMut([u8; 36], Vec<u8>)>,
+    ) -> Result<Option<btc::Coin>> {
         let m = self.meta;
+        let raw_key = codec::key_bytes(k);
         if let Some(ref cache) = self.coin_cache {
             let guard = cache.read().map_err(|_| StoreError::Uncertain)?;
             if guard.generation() == m.generation {
-                match guard.lookup(&codec::key_bytes(k)) {
+                match guard.lookup(&raw_key) {
                     cache::CacheLookup::Present(bytes) => {
                         return Ok(Some(utxo::parse_coin(bytes)?));
                     }
                     cache::CacheLookup::Absent => return Ok(None),
-                    cache::CacheLookup::Miss => {}
+                    cache::CacheLookup::Miss => {
+                        if guard.disk_definitely_absent(&raw_key) {
+                            return Ok(None);
+                        }
+                    }
                 }
             } else if !m.coins_synced {
                 // Buffered cache moved past this unsynced snapshot generation; caller retries.
                 return Err(sc::Fault::Expired.into());
             }
         }
-        read::raw_coin(self.db(), m.namespace, k)?
-            .as_deref()
-            .map(utxo::parse_coin)
-            .transpose()
+        match read::raw_coin(self.db(), m.namespace, k)? {
+            Some(bytes) => {
+                let coin = utxo::parse_coin(&bytes)?;
+                if let Some(ref mut cb) = on_db_hit {
+                    cb(raw_key, bytes);
+                }
+                Ok(Some(coin))
+            }
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -319,17 +338,36 @@ impl ValidationHandle {
     }
 }
 
+const MAX_DIRECT_PIN_CLEAN_ENTRIES: usize = 65_536;
+const MAX_DIRECT_PIN_CLEAN_BYTES: usize = 8 * 1024 * 1024;
+
 /// Read-only snapshot pinned at `(tip, generation)` for direct batch validation,
 /// serving UTXO lookups from `CoinCache` with SQLite fallback and ancestor MTPs
 /// from `active` without pre-sorting a readset.
 pub struct DirectReadPin {
     pin: Pin,
+    fetched: std::cell::RefCell<Vec<([u8; 36], Vec<u8>)>>,
+    fetched_bytes: std::cell::Cell<usize>,
 }
 
 impl DirectReadPin {
     pub fn coin(&self, key: &btc::OutPoint) -> Result<Option<btc::Coin>> {
         self.pin.check()?;
-        self.pin.read_coin(key)
+        if self.pin.coin_cache.is_none() {
+            return self.pin.read_coin(key);
+        }
+        let mut record = |raw_key: [u8; 36], bytes: Vec<u8>| {
+            let cur_bytes = self.fetched_bytes.get();
+            let mut list = self.fetched.borrow_mut();
+            if list.len() < MAX_DIRECT_PIN_CLEAN_ENTRIES
+                && cur_bytes.saturating_add(bytes.len()) <= MAX_DIRECT_PIN_CLEAN_BYTES
+            {
+                self.fetched_bytes
+                    .set(cur_bytes.saturating_add(bytes.len()));
+                list.push((raw_key, bytes));
+            }
+        };
+        self.pin.read_coin_with_miss(key, Some(&mut record))
     }
 
     pub fn mtp(&self, height: u32) -> Result<u32> {
@@ -346,8 +384,21 @@ impl DirectReadPin {
     }
 
     pub fn finish(self) -> Result<()> {
+        let pin_gen = self.pin.meta.generation;
+        let cache = self.pin.coin_cache.clone();
+        let fetched = self.fetched.into_inner();
         self.pin.release()?;
-        self.pin.check()
+        self.pin.check()?;
+        // Populate clean cache entries AFTER releasing SQLite read state (no writer lock held)
+        // and only if CoinCache is still at this snapshot's generation.
+        if !fetched.is_empty()
+            && let Some(cache_arc) = cache
+            && let Ok(mut guard) = cache_arc.write()
+            && guard.generation() == pin_gen
+        {
+            guard.insert_clean_batch(fetched);
+        }
+        Ok(())
     }
 }
 
@@ -365,7 +416,11 @@ impl Store {
             let _ = pin.release();
             return Err(sc::Fault::Stale.into());
         }
-        Ok(DirectReadPin { pin })
+        Ok(DirectReadPin {
+            pin,
+            fetched: std::cell::RefCell::new(Vec::new()),
+            fetched_bytes: std::cell::Cell::new(0),
+        })
     }
 
     pub fn has_block(&self, tip: sc::Tip, generation: u64, hash: btc::Hash) -> Result<bool> {

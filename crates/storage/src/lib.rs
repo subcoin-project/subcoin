@@ -536,6 +536,7 @@ impl Store {
             }
             let ns = m.namespace.to_be_bytes();
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut inserted_keys: Vec<[u8; 36]> = Vec::new();
             let res = (|| -> Result<()> {
                 {
                     let mut ins = tx.prepare_cached(
@@ -545,9 +546,12 @@ impl Store {
                         tx.prepare_cached("DELETE FROM coins WHERE namespace = ?1 AND k = ?2")?;
                     cache.for_each_dirty_sorted(|k, v| -> Result<()> {
                         match v {
-                            Some(v) => require(
-                                ins.execute(params![ns.as_slice(), k.as_slice(), v])? == 1,
-                            )?,
+                            Some(v) => {
+                                require(
+                                    ins.execute(params![ns.as_slice(), k.as_slice(), v])? == 1,
+                                )?;
+                                inserted_keys.push(*k);
+                            }
                             None => require(
                                 del.execute(params![ns.as_slice(), k.as_slice()])? <= 1,
                             )?,
@@ -565,9 +569,16 @@ impl Store {
             })();
             match res {
                 Ok(()) => {
+                    // Mark inserted keys monotonically BEFORE commit clears dirty entries.
+                    for k in &inserted_keys {
+                        cache.mark_disk_inserted(k);
+                    }
                     tx.commit().map_err(|_| StoreError::Uncertain)?;
                     // Clear dirty state ONLY after SQLite commit is durable.
                     cache.clear_dirty_after_commit();
+                    if cache.disk_filter_needs_rebuild() {
+                        let _ = self.rebuild_disk_filter_locked(&db, m.namespace, &mut cache);
+                    }
                     self.maintain_wal(&db);
                     Ok(())
                 }
@@ -645,16 +656,69 @@ impl Store {
     pub fn dbcache_bytes(&self) -> u64 {
         self.coin_cache
             .as_ref()
-            .and_then(|c| c.read().ok().map(|g| g.live_bytes() as u64))
+            .and_then(|c| c.read().ok().map(|g| g.total_resident_bytes() as u64))
             .unwrap_or(0)
     }
 
     pub fn set_dbcache_bytes(&self, budget_bytes: usize) {
-        if let Some(cache) = self.coin_cache.as_ref()
-            && let Ok(mut guard) = cache.write()
-        {
-            guard.set_budget_bytes(budget_bytes);
+        let Some(cache) = self.coin_cache.as_ref() else {
+            return;
+        };
+        let target = budget_bytes.max(cache::MIN_CACHE_BUDGET_BYTES);
+        let desired_entry_budget = target.saturating_sub(cache::DiskFilter::desired_bytes(target));
+        let needs_flush = cache
+            .read()
+            .is_ok_and(|g| g.dirty_bytes() > desired_entry_budget);
+        if needs_flush {
+            // Flush dirty entries before shrinking so the reduced budget takes effect
+            // without leaving unflushed dirty bytes above the entry budget.
+            let _ = self.checkpoint_coins();
         }
+        // Follow global writer -> cache lock order.
+        let Ok(db) = self.writer.lock() else {
+            return;
+        };
+        let Ok(mut guard) = cache.write() else {
+            return;
+        };
+        guard.set_budget_bytes(budget_bytes);
+        if let Ok(m) = schema::meta(&db)
+            && m.boot == self.boot
+            && m.network == self.network
+            && m.coins_synced
+            && guard.disk_filter_needs_rebuild()
+        {
+            let _ = self.rebuild_disk_filter_locked(&db, m.namespace, &mut guard);
+        }
+    }
+
+    pub(crate) fn rebuild_disk_filter_locked(
+        &self,
+        db: &Connection,
+        namespace: u64,
+        guard: &mut cache::CoinCache,
+    ) -> Result<()> {
+        let desired = cache::DiskFilter::desired_bytes(guard.budget_bytes());
+        // Drop any old filter and evict clean entries to the post-filter entry budget
+        // before allocating the new filter so accounted cache memory stays bounded.
+        guard.disable_disk_filter();
+        if desired == 0 || guard.dirty_bytes() > guard.budget_bytes().saturating_sub(desired) {
+            return Ok(());
+        }
+        guard.reserve_filter_space(desired);
+        let mut filter = cache::DiskFilter::new_bytes(desired);
+        let ns = namespace.to_be_bytes();
+        let mut stmt = db.prepare_cached("SELECT k FROM coins WHERE namespace = ?1")?;
+        let mut rows = stmt.query([ns.as_slice()])?;
+        while let Some(row) = rows.next()? {
+            let bytes = row.get_ref(0)?.as_bytes().map_err(|_| sc::Fault::Corrupt)?;
+            if let Ok(arr) = <[u8; 36]>::try_from(bytes) {
+                filter.insert(&arr);
+            }
+        }
+        filter.finish_build();
+        guard.install_disk_filter(filter);
+        Ok(())
     }
 
     pub fn wal_at_ceiling(&self) -> Result<bool> {

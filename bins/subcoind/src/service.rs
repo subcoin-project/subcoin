@@ -1051,6 +1051,42 @@ fn segments_total_bytes(datadir: &Path) -> u64 {
         .sum()
 }
 
+fn flush_and_prune_now(
+    owner: &mut Owner<'_>,
+    cfg: &Config,
+    generation: u64,
+    tip_height: u32,
+    since_checkpoint: &mut usize,
+    max_prune_batch: u32,
+    max_prune_steps: usize,
+) -> std::result::Result<(), Failure> {
+    if cfg.ibd_cache {
+        match owner.call(Some(generation), |c| c.checkpoint_coins()) {
+            Ok(()) => *since_checkpoint = 0,
+            Err(subcoin_node::NodeError::Fault(subcoin_node::direct::Fault::Busy)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if cfg.prune {
+        let (coins_h, _) = owner.call(Some(generation), |c| {
+            Ok((c.coins_height()?, c.current_floor()?))
+        })?;
+        let cutoff = tip_height.saturating_sub(cfg.prune_retain).min(coins_h);
+        for _ in 0..max_prune_steps {
+            let cur_floor = owner.call(Some(generation), |c| c.current_floor())?;
+            if cur_floor.saturating_add(max_prune_batch) > cutoff {
+                break;
+            }
+            match owner.call(Some(generation), Replay::prune_step)? {
+                subcoin_node::direct::PruneStep::Applied(_) => {}
+                subcoin_node::direct::PruneStep::Idle
+                | subcoin_node::direct::PruneStep::Deferred => break,
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Incremental prune and low-disk guard during IBD and steady state.
 /// In `--ibd-cache` mode, UTXO flushes are driven by `CoinCache::needs_flush()`
 /// (resident dirty memory >= 50% `--dbcache` or `max_redo_lag`), disk-target
@@ -1071,10 +1107,14 @@ fn maintain_storage(
     // Drain up to 64 steps (1,024 blocks) per check so pruning always outpaces
     // 256-block ExtendBatch admission once `coins_height` advances.
     const MAX_PRUNE_STEPS_PER_CHECK: usize = 64;
-    // Default segment retention ceiling in `--prune-retain` + `--ibd-cache` mode
-    // so IBD does not accumulate tens of GiB of unprunable bodies between 20k-block checkpoints.
+    // Scale default segment retention ceiling with `--dbcache` (4..=32 GiB) so
+    // large UTXO caches coalesce spends in RAM instead of force-flushing every 4 GiB.
     const DEFAULT_PRUNE_RETAIN_SEG_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-    let _ = since_checkpoint;
+    const MAX_DEFAULT_PRUNE_RETAIN_SEG_CAP_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+    let default_retain_cap = cfg.dbcache_mib.saturating_mul(2 * 1024 * 1024).clamp(
+        DEFAULT_PRUNE_RETAIN_SEG_CAP_BYTES,
+        MAX_DEFAULT_PRUNE_RETAIN_SEG_CAP_BYTES,
+    );
     if cfg.prune {
         *since_prune_check += 1;
         if *since_prune_check >= PRUNE_CHECK_EVERY && tip_height >= cfg.prune_retain {
@@ -1084,8 +1124,7 @@ fn maintain_storage(
                 .prune_target_mib
                 .map(|mib| mib.saturating_mul(1024 * 1024));
             let over_target_bytes = target_cap.is_some_and(|cap| seg_bytes > cap);
-            let over_retain_cap =
-                target_cap.is_none() && seg_bytes > DEFAULT_PRUNE_RETAIN_SEG_CAP_BYTES;
+            let over_retain_cap = target_cap.is_none() && seg_bytes > default_retain_cap;
             let need_target_prune = target_cap.is_none() || over_target_bytes;
             if need_target_prune {
                 let safe_retain = tip_height.saturating_sub(cfg.prune_retain);
@@ -1130,35 +1169,40 @@ fn maintain_storage(
     *since_disk_check += 1;
     if *since_disk_check >= DISK_CHECK_EVERY {
         *since_disk_check = 0;
-        if let Some(free_mib) = disk_free_mib(&cfg.datadir).filter(|&m| m < cfg.min_free_mib) {
+        let mut free_now = disk_free_mib(&cfg.datadir);
+        // Proactively flush and prune within `--dbcache` MiB above `min_free_mib`
+        // as heuristic checkpoint headroom before hitting the pause threshold.
+        if cfg.ibd_cache
+            && let Some(free_mib) = free_now
+            && free_mib >= cfg.min_free_mib
+            && free_mib < cfg.min_free_mib.saturating_add(cfg.dbcache_mib)
+        {
+            flush_and_prune_now(
+                owner,
+                cfg,
+                generation,
+                tip_height,
+                since_checkpoint,
+                MAX_PRUNE_BATCH,
+                MAX_PRUNE_STEPS_PER_CHECK,
+            )?;
+            // Re-sample so a flush that crosses below `min_free_mib` enters the pause guard now.
+            free_now = disk_free_mib(&cfg.datadir);
+        }
+        if let Some(free_mib) = free_now.filter(|&m| m < cfg.min_free_mib) {
             eprintln!(
                 "WARN low_disk_space free_mib={free_mib} min_free_mib={}",
                 cfg.min_free_mib
             );
-            if cfg.ibd_cache {
-                match owner.call(Some(generation), |c| c.checkpoint_coins()) {
-                    Ok(()) => *since_checkpoint = 0,
-                    Err(subcoin_node::NodeError::Fault(subcoin_node::direct::Fault::Busy)) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if cfg.prune {
-                let (coins_h, _) = owner.call(Some(generation), |c| {
-                    Ok((c.coins_height()?, c.current_floor()?))
-                })?;
-                let cutoff = tip_height.saturating_sub(cfg.prune_retain).min(coins_h);
-                for _ in 0..MAX_PRUNE_STEPS_PER_CHECK {
-                    let cur_floor = owner.call(Some(generation), |c| c.current_floor())?;
-                    if cur_floor.saturating_add(MAX_PRUNE_BATCH) > cutoff {
-                        break;
-                    }
-                    match owner.call(Some(generation), Replay::prune_step)? {
-                        subcoin_node::direct::PruneStep::Applied(_) => {}
-                        subcoin_node::direct::PruneStep::Idle
-                        | subcoin_node::direct::PruneStep::Deferred => break,
-                    }
-                }
-            }
+            flush_and_prune_now(
+                owner,
+                cfg,
+                generation,
+                tip_height,
+                since_checkpoint,
+                MAX_PRUNE_BATCH,
+                MAX_PRUNE_STEPS_PER_CHECK,
+            )?;
             let mut after_mib = disk_free_mib(&cfg.datadir);
             while !matches!(after_mib, Some(free) if free >= cfg.min_free_mib) {
                 if stop.load(Ordering::Acquire) {
@@ -1175,23 +1219,16 @@ fn maintain_storage(
                     ),
                 }
                 thread::park_timeout(Duration::from_secs(1));
-                if cfg.prune {
-                    let (coins_h, _) = owner.call(Some(generation), |c| {
-                        Ok((c.coins_height()?, c.current_floor()?))
-                    })?;
-                    let cutoff = tip_height.saturating_sub(cfg.prune_retain).min(coins_h);
-                    for _ in 0..MAX_PRUNE_STEPS_PER_CHECK {
-                        let cur_floor = owner.call(Some(generation), |c| c.current_floor())?;
-                        if cur_floor.saturating_add(MAX_PRUNE_BATCH) > cutoff {
-                            break;
-                        }
-                        match owner.call(Some(generation), Replay::prune_step)? {
-                            subcoin_node::direct::PruneStep::Applied(_) => {}
-                            subcoin_node::direct::PruneStep::Idle
-                            | subcoin_node::direct::PruneStep::Deferred => break,
-                        }
-                    }
-                }
+                // Retry checkpointing if the initial low-disk flush hit `Busy` so pruning can advance.
+                flush_and_prune_now(
+                    owner,
+                    cfg,
+                    generation,
+                    tip_height,
+                    since_checkpoint,
+                    MAX_PRUNE_BATCH,
+                    MAX_PRUNE_STEPS_PER_CHECK,
+                )?;
                 after_mib = disk_free_mib(&cfg.datadir);
             }
         }
@@ -1201,6 +1238,7 @@ fn maintain_storage(
 
 struct ProgressLogger {
     blocks_since: usize,
+    bytes_since: u64,
     last_log: Instant,
 }
 
@@ -1208,8 +1246,14 @@ impl ProgressLogger {
     fn new() -> Self {
         Self {
             blocks_since: 0,
+            bytes_since: 0,
             last_log: Instant::now(),
         }
+    }
+
+    fn record_admitted(&mut self, blocks: usize, bytes: u64) {
+        self.blocks_since = self.blocks_since.saturating_add(blocks);
+        self.bytes_since = self.bytes_since.saturating_add(bytes);
     }
 
     fn maybe_log(
@@ -1219,14 +1263,25 @@ impl ProgressLogger {
         height: u32,
         force: bool,
     ) {
-        self.blocks_since += 1;
         if !force
             && self.blocks_since < PROGRESS_LOG_BLOCKS
             && self.last_log.elapsed() < PROGRESS_LOG_INTERVAL
         {
             return;
         }
+        let elapsed_secs = self.last_log.elapsed().as_secs_f64();
+        let bps = if elapsed_secs > 0.0 {
+            self.blocks_since as f64 / elapsed_secs
+        } else {
+            0.0
+        };
+        let in_mib_s = if elapsed_secs > 0.0 {
+            self.bytes_since as f64 / (1024.0 * 1024.0) / elapsed_secs
+        } else {
+            0.0
+        };
         self.blocks_since = 0;
+        self.bytes_since = 0;
         self.last_log = Instant::now();
         if let Ok((coins_h, floor, wal, dbcache)) = owner.call(None, |c| {
             Ok((
@@ -1236,9 +1291,14 @@ impl ProgressLogger {
                 c.dbcache_bytes(),
             ))
         }) {
+            let best_h = runtime.best_header_height.load(Ordering::Acquire);
+            let progress_pct = if best_h > 0 {
+                (f64::from(height) * 100.0 / f64::from(best_h)).min(100.0)
+            } else {
+                100.0
+            };
             eprintln!(
-                "INFO sync height={height} best_header={} coins_height={coins_h} prune_floor={floor} peers={} netgroups={} wal_mib={} dbcache_mib={}",
-                runtime.best_header_height.load(Ordering::Acquire),
+                "INFO sync height={height} best_header={best_h} progress={progress_pct:.2}% bps={bps:.1} in_mib_s={in_mib_s:.1} coins_height={coins_h} prune_floor={floor} peers={} netgroups={} wal_mib={} dbcache_mib={}",
                 runtime.peers_connected.load(Ordering::Acquire),
                 runtime.unique_netgroups.load(Ordering::Acquire),
                 wal / (1024 * 1024),
@@ -1368,6 +1428,8 @@ fn session(
                             validated_items.push((src, hash, block));
                         }
                         let n = validated_items.len();
+                        let batch_bytes: u64 =
+                            validated_items.iter().map(|(_, _, b)| b.len() as u64).sum();
                         let (next, tip_h, active) =
                             admit_batch(owner, live, cfg, generation, validated_items)
                                 .map_err(|(_, e)| e)?;
@@ -1375,8 +1437,7 @@ fn session(
                         if active {
                             *since_prune = since_prune.saturating_add(n.saturating_sub(1));
                             *since_disk = since_disk.saturating_add(n.saturating_sub(1));
-                            progress.blocks_since =
-                                progress.blocks_since.saturating_add(n.saturating_sub(1));
+                            progress.record_admitted(n, batch_bytes);
                             maintain_storage(
                                 owner,
                                 cfg,
@@ -1707,6 +1768,8 @@ fn sync_and_refresh_public(
                                 validated_items.push((src, hash, block));
                             }
                             let n = validated_items.len();
+                            let batch_bytes: u64 =
+                                validated_items.iter().map(|(_, _, b)| b.len() as u64).sum();
                             let first_src = validated_items.first().map_or(lead, |x| x.0);
                             let (next, tip_h, active_flag) = admit_batch(
                                 &mut Owner::Running(queue),
@@ -1719,8 +1782,7 @@ fn sync_and_refresh_public(
                             if active_flag {
                                 since_prune = since_prune.saturating_add(n.saturating_sub(1));
                                 since_disk = since_disk.saturating_add(n.saturating_sub(1));
-                                progress.blocks_since =
-                                    progress.blocks_since.saturating_add(n.saturating_sub(1));
+                                progress.record_admitted(n, batch_bytes);
                                 maintain_storage(
                                     &mut Owner::Running(queue),
                                     cfg,

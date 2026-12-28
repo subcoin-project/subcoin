@@ -57,7 +57,10 @@ pub const PIPELINE_STALL_SECS: u64 = 12;
 /// Delay before speculatively hedging a head-of-line block onto a second peer.
 const HEAD_HEDGE_SECS: u64 = 2;
 /// Interval, warmup, active-time gate, and thresholds for two-regime slow-peer eviction.
-const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(8);
+const FAST_EVICT_WARMUP: Duration = Duration::from_secs(8);
+const FAST_EVICT_FLOOR_BPS: u64 = 128 * 1_024;
+const MAX_FAST_EVICTS_PER_TICK: usize = 4;
 const SLOW_WARMUP: Duration = Duration::from_secs(20);
 const SLOW_MIN_ACTIVE_MS: u64 = 5_000;
 const SLOW_FLOOR_BPS: u64 = 256 * 1_024;
@@ -224,6 +227,7 @@ struct StreamConfig {
     stall_timeout: Duration,
     hedge_timeout: Duration,
     slow_check_interval: Duration,
+    fast_evict_warmup: Duration,
     slow_warmup: Duration,
     slow_min_active_ms: u64,
     full_explore_interval: Duration,
@@ -1270,48 +1274,63 @@ where
         }
 
         // 3. Two-regime mid-stream slow-peer eviction during IBD.
-        // Only judges peers with >= slow_min_active_ms of active assigned work
-        // and explicitly protects the top 2 sufficiently measured incumbents.
-        // Under-full pools evict only strictly slow (< SLOW_FLOOR_BPS) peers so
-        // productive ramping peers fill empty slots; full pools also gently rotate
-        // at most 1 sub-ceiling peer to upgrade toward multi-MB/s peers.
+        // Always protects the top 2 measured incumbents across both tiers.
+        // Fast-evicts obviously-slow residential peers (< FAST_EVICT_FLOOR_BPS)
+        // after fast_evict_warmup once >= 1 block completed; ramping peers get
+        // full slow_warmup before under-full (< SLOW_FLOOR_BPS) or full-pool rotation.
         if cfg.ibd && now.duration_since(last_slow_check) >= cfg.slow_check_interval {
             last_slow_check = now;
-            let mut measured: Vec<(u64, usize)> = Vec::new();
+            let mut measured: Vec<(u64, usize, bool)> = Vec::new();
             for (&slot, w) in active.iter_mut() {
-                if now.duration_since(w.joined_at) < cfg.slow_warmup {
+                let age = now.duration_since(w.joined_at);
+                let is_mature = age >= cfg.slow_warmup;
+                let fast_eligible = age >= cfg.fast_evict_warmup && w.rate.blocks_delivered >= 1;
+                if !is_mature && !fast_eligible {
                     continue;
                 }
                 if let Some(w_bps) = w.rate.roll_window(now, cfg.slow_min_active_ms) {
                     callbacks.on_peer_throughput(w.addr, w_bps);
-                    measured.push((w.rate.smoothed_bps, slot));
+                    measured.push((w.rate.smoothed_bps, slot, is_mature));
                 }
             }
             if measured.len() >= 3 {
-                measured.sort_unstable_by_key(|&(bps, _)| bps);
-                let top_bps = measured.last().map_or(0, |&(bps, _)| bps);
+                measured.sort_unstable_by_key(|&(bps, _, _)| bps);
+                let top_bps = measured.last().map_or(0, |&(bps, _, _)| bps);
                 let candidates = &measured[..measured.len() - 2];
                 let mut to_evict: Vec<(u64, usize)> = candidates
                     .iter()
                     .copied()
-                    .filter(|&(bps, _)| bps < SLOW_FLOOR_BPS)
-                    .take(MAX_SLOW_EVICTS_PER_TICK)
+                    .filter(|&(bps, _, _)| bps < FAST_EVICT_FLOOR_BPS)
+                    .take(MAX_FAST_EVICTS_PER_TICK)
+                    .map(|(bps, slot, _)| (bps, slot))
                     .collect();
-                if to_evict.is_empty() && active.len() >= cfg.target_peers {
+                if to_evict.is_empty() {
+                    to_evict = candidates
+                        .iter()
+                        .copied()
+                        .filter(|&(bps, _, is_mature)| is_mature && bps < SLOW_FLOOR_BPS)
+                        .take(MAX_SLOW_EVICTS_PER_TICK)
+                        .map(|(bps, slot, _)| (bps, slot))
+                        .collect();
+                }
+                if to_evict.is_empty()
+                    && active.len() >= cfg.target_peers
+                    && let Some(&(bps, slot, _)) =
+                        candidates.iter().find(|&&(_, _, is_mature)| is_mature)
+                {
                     let rel_threshold = if top_bps >= SLOW_TOP_MIN_BPS {
                         (top_bps / SLOW_TOP_DIVISOR).clamp(SLOW_FLOOR_BPS, SLOW_FULL_EVICT_CAP_BPS)
                     } else {
                         SLOW_FLOOR_BPS
                     };
-                    let slowest = candidates[0];
-                    if slowest.0 < rel_threshold {
-                        to_evict.push(slowest);
+                    if bps < rel_threshold {
+                        to_evict.push((bps, slot));
                     } else if top_bps < SLOW_FULL_EVICT_CAP_BPS
-                        && slowest.0 < SLOW_FULL_EVICT_CAP_BPS
+                        && bps < SLOW_FULL_EVICT_CAP_BPS
                         && now.duration_since(last_explore_evict) >= cfg.full_explore_interval
                     {
                         last_explore_evict = now;
-                        to_evict.push(slowest);
+                        to_evict.push((bps, slot));
                     }
                 }
                 for (bps, slow_slot) in to_evict {
@@ -1847,6 +1866,7 @@ impl DownloadPool {
             stall_timeout,
             hedge_timeout: Duration::from_secs(HEAD_HEDGE_SECS).min(stall_timeout),
             slow_check_interval: SLOW_CHECK_INTERVAL,
+            fast_evict_warmup: FAST_EVICT_WARMUP,
             slow_warmup: SLOW_WARMUP,
             slow_min_active_ms: SLOW_MIN_ACTIVE_MS,
             full_explore_interval: FULL_EXPLORE_INTERVAL,
@@ -2403,6 +2423,7 @@ mod tests {
             stall_timeout: Duration::from_secs(2),
             hedge_timeout: Duration::from_millis(120),
             slow_check_interval: Duration::from_secs(30),
+            fast_evict_warmup: FAST_EVICT_WARMUP,
             slow_warmup: Duration::from_secs(15),
             slow_min_active_ms: SLOW_MIN_ACTIVE_MS,
             full_explore_interval: FULL_EXPLORE_INTERVAL,
@@ -3743,16 +3764,16 @@ mod tests {
             "under-full pool must not evict productive 500 KiB/s peer: {evicted_underfull:?}"
         );
 
-        // Case B: Full moderate-speed pool across two short sweeps (each 100 ms < 140 ms interval).
+        // Case B: Full moderate-speed pool across two short sweeps (100 ms + 180 ms vs 220 ms interval).
         // Sweep 1 does not explore yet; preserving `last_explore_evict` into sweep 2 triggers
-        // rotation of only the slowest peer once cumulative elapsed time crosses 140 ms.
+        // rotation of only the slowest peer once cumulative elapsed time crosses 220 ms.
         let t0 = Instant::now();
         let (ev1, carried) = run_case(
             4,
             &[700, 600, 500, 400],
             Duration::from_secs(30),
             Duration::from_secs(20),
-            Duration::from_millis(140),
+            Duration::from_millis(220),
             t0,
         );
         assert!(
@@ -3760,12 +3781,13 @@ mod tests {
             "sweep 1 must not explore before interval: {ev1:?}"
         );
         assert_eq!(carried, t0);
+        thread::sleep(Duration::from_millis(140));
         let (ev2, updated) = run_case(
             4,
             &[700, 600, 500, 400],
             Duration::from_secs(30),
             Duration::from_secs(20),
-            Duration::from_millis(140),
+            Duration::from_millis(220),
             carried,
         );
         assert_eq!(
@@ -3900,5 +3922,108 @@ mod tests {
             let _ = ev_rx.recv_timeout(Duration::from_secs(2));
         });
         let _ = srv2.join();
+    }
+
+    #[test]
+    fn fast_evict_clears_sub_128kib_completed_peers_while_sparing_zero_block_and_ramping() {
+        struct EvictTracker(Vec<SocketAddr>);
+        impl PoolCallbacks for EvictTracker {
+            fn select_candidates(&mut self, _: &[SocketAddr], _: usize) -> Vec<SocketAddr> {
+                Vec::new()
+            }
+            fn on_peer_failure(&mut self, _: SocketAddr, _: &PeerError) {}
+            fn on_peer_success(&mut self, _: SocketAddr) {}
+            fn on_connected_count(&mut self, _: u32) {}
+            fn on_peer_slow(&mut self, addr: SocketAddr, _: u64) {
+                self.0.push(addr);
+            }
+        }
+
+        let targets = make_targets(32);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(32);
+        let mut cfg = test_cfg();
+        cfg.target_peers = 8;
+        cfg.slow_check_interval = Duration::from_millis(60);
+        cfg.fast_evict_warmup = Duration::from_secs(8);
+        cfg.slow_warmup = Duration::from_secs(20);
+        cfg.slow_min_active_ms = 50;
+        cfg.stall_timeout = Duration::from_secs(5);
+        cfg.hedge_timeout = Duration::from_secs(5);
+        let mut cb = EvictTracker(Vec::new());
+        let stop_bg = Arc::clone(&stop);
+
+        // Slots 0..1: top-2 fast incumbents (3 MB/s, 1 MB/s, age 30 s).
+        // Slot 2: 0-block peer mid-transfer (age 10 s < 20 s) -> MUST be spared.
+        // Slot 3: ramping 200 KiB/s peer (age 10 s, 1 block) -> MUST be spared until 20 s.
+        // Slots 4..6: 40 KiB/s residential peers (age 10 s, 1 block) -> ALL 3 fast-evicted in 1 tick.
+        let specs: [(u64, u64, usize); 7] = [
+            (3_072, 30, 8),
+            (1_024, 30, 8),
+            (0, 10, 0),
+            (200, 10, 1),
+            (40, 10, 1),
+            (35, 10, 1),
+            (30, 10, 1),
+        ];
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || while rx.recv().is_ok() {});
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let mut workers = Vec::new();
+            for (slot, &(kib, age_s, blks)) in specs.iter().enumerate() {
+                let addr: SocketAddr = format!("127.0.0.1:{}", 9400 + slot).parse().unwrap();
+                let mut w =
+                    spawn_mock_worker(scope, slot, addr, ev_tx.clone(), move |_items, _, sp| {
+                        while !sp.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(())
+                    });
+                w.joined_at = Instant::now()
+                    .checked_sub(Duration::from_secs(age_s))
+                    .unwrap();
+                w.rate.blocks_delivered = blks;
+                w.rate.smoothed_bps = kib * 1024;
+                w.rate.window_bytes = ((kib * 1024 * 16) / 100) as usize;
+                w.rate.window_active_ms = 100;
+                workers.push(w);
+            }
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                stop_bg.store(true, Ordering::Release);
+            });
+            let _ = run_streaming_coordinator(
+                scope,
+                &targets,
+                workers,
+                specs.len(),
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                cfg,
+                &mut cb,
+                |_, _, _, _, _, _| {},
+            );
+            consumer.join().unwrap();
+        });
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+        let evicted: BTreeSet<SocketAddr> = cb.0.into_iter().collect();
+        let expected: BTreeSet<SocketAddr> = [
+            "127.0.0.1:9404".parse().unwrap(),
+            "127.0.0.1:9405".parse().unwrap(),
+            "127.0.0.1:9406".parse().unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            evicted, expected,
+            "fast-evict must clear only >=1-block <128 KiB/s peers while sparing 0-block, ramping, and top-2"
+        );
     }
 }

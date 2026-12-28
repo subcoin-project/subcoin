@@ -1023,3 +1023,135 @@ fn reopen_native_buffered_fails_closed_on_dirty_and_succeeds_with_pending() {
     drop(store);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn direct_pin_clean_populates_and_disk_filter_survives_checkpoint_and_reopen() {
+    let dir = path("direct-pin-filter-clean");
+    let _ = fs::remove_dir_all(&dir);
+    let network = btc::flags::Network::Regtest;
+    let genesis = sc::lineage::Lineage::genesis(
+        &DummyCrypto,
+        network,
+        sc::lineage::Lineage::genesis_bytes(network),
+    )
+    .unwrap();
+    let (mut store, _) = Store::create_native_buffered(&dir, &genesis).unwrap();
+    // 256 MiB budget enables a 16 MiB DiskFilter.
+    store.set_dbcache_bytes(256 * 1024 * 1024);
+    assert_eq!(
+        store
+            .coin_cache
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .filter_bytes(),
+        16 * 1024 * 1024
+    );
+
+    let key1 = btc::OutPoint {
+        txid: [0x33; 32],
+        vout: 0,
+    };
+    let coin1 = btc::Coin {
+        sats: 50,
+        height: 1,
+        coinbase: true,
+        script: vec![0x51],
+    };
+    let tip1 = sc::Tip {
+        hash: [0x33; 32],
+        height: 1,
+        work: [4, 0, 0, 0],
+    };
+    extend_manual(
+        &mut store,
+        1,
+        2,
+        tip1,
+        vec![btc::Change {
+            key: key1,
+            before: None,
+            after: Some(coin1.clone()),
+        }],
+    );
+    // Checkpoint flushes key1 to SQLite and marks it monotonically in DiskFilter.
+    store.checkpoint_coins().unwrap();
+
+    // Simulate a cold cache rebuild from SQLite `coins` (as on reopen):
+    // key1 must be found via SQLite fallback AND clean-populated into CoinCache on finish().
+    store
+        .coin_cache
+        .as_ref()
+        .unwrap()
+        .write()
+        .unwrap()
+        .invalidate_all(2);
+    store.set_dbcache_bytes(256 * 1024 * 1024);
+    let cache = store.coin_cache.as_ref().unwrap();
+    assert!(matches!(
+        cache.read().unwrap().lookup(&codec::key_bytes(&key1)),
+        cache::CacheLookup::Miss
+    ));
+    assert!(
+        !cache
+            .read()
+            .unwrap()
+            .disk_definitely_absent(&codec::key_bytes(&key1))
+    );
+
+    let pin = store.pin_direct(tip1, 2).unwrap();
+    assert_eq!(pin.coin(&key1).unwrap(), Some(coin1.clone()));
+    let absent = btc::OutPoint {
+        txid: [0x44; 32],
+        vout: 0,
+    };
+    assert_eq!(pin.coin(&absent).unwrap(), None);
+    pin.finish().unwrap();
+
+    // After DirectReadPin::finish(), key1 is cached clean in CoinCache (zero double SQLite read).
+    assert!(matches!(
+        cache.read().unwrap().lookup(&codec::key_bytes(&key1)),
+        cache::CacheLookup::Present(_)
+    ));
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+
+    // Genuine reopen path: `reopen_native_buffered` -> `catch_up_coins_redo` rebuilds
+    // `DiskFilter` from SQLite `coins` after `coins_synced == 1`.
+    let dir2 = path("direct-pin-filter-reopen");
+    let _ = fs::remove_dir_all(&dir2);
+    let (store, _) = Store::create_native_buffered(&dir2, &genesis).unwrap();
+    store.checkpoint_coins().unwrap();
+    {
+        let db = store.writer.lock().unwrap();
+        let m = schema::meta(&db).unwrap();
+        db.execute(
+            "INSERT INTO coins (namespace, k, v) VALUES (?1, ?2, ?3)",
+            params![
+                m.namespace.to_be_bytes().as_slice(),
+                codec::key_bytes(&key1).as_slice(),
+                utxo::coin(&coin1).as_slice()
+            ],
+        )
+        .unwrap();
+    }
+    drop(store);
+    let (reopened, _, _) = reopen_buffered(&dir2, &genesis).unwrap();
+    let cache2 = reopened.coin_cache.as_ref().unwrap();
+    assert!(cache2.read().unwrap().filter_bytes() > 0);
+    assert!(
+        !cache2
+            .read()
+            .unwrap()
+            .disk_definitely_absent(&codec::key_bytes(&key1))
+    );
+    assert!(
+        cache2
+            .read()
+            .unwrap()
+            .disk_definitely_absent(&codec::key_bytes(&absent))
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir2);
+}
