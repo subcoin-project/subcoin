@@ -240,6 +240,8 @@ pub(crate) struct PublicPeers {
     pool: crate::peers::PeerPool,
     epoch: Instant,
     save_path: Option<PathBuf>,
+    /// Retained across sweeps so late background DNS results are never lost.
+    reseed_rx: Option<std::sync::mpsc::Receiver<Vec<SocketAddr>>>,
 }
 
 impl PublicPeers {
@@ -250,6 +252,7 @@ impl PublicPeers {
             pool: crate::peers::PeerPool::new(initial_seeds, mono_secs(epoch), now()?),
             epoch,
             save_path: None,
+            reseed_rx: None,
         })
     }
 
@@ -274,7 +277,43 @@ impl PublicPeers {
             pool,
             epoch,
             save_path: Some(path),
+            reseed_rx: None,
         })
+    }
+
+    fn poll_reseed(&mut self, mono: u64, wall: u64) {
+        if let Some(rx) = &self.reseed_rx {
+            match rx.try_recv() {
+                Ok(addrs) => {
+                    if !addrs.is_empty() {
+                        self.pool.ingest_seeds(&addrs, mono, wall);
+                    }
+                    self.reseed_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.reseed_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn maybe_start_bg_reseed(&mut self, mono: u64, wall: u64, ibd: bool) {
+        self.poll_reseed(mono, wall);
+        if ibd
+            && self.reseed_rx.is_none()
+            && self.pool.untried_eligible_count(mono, true) < 32
+            && self.pool.can_reseed(mono)
+        {
+            self.pool.mark_reseed_attempt(mono);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Ok(addrs) = crate::discovery::resolve_mainnet_seeds(64) {
+                    let _ = tx.send(addrs);
+                }
+            });
+            self.reseed_rx = Some(rx);
+        }
     }
 
     fn save(&self) {
@@ -362,7 +401,12 @@ fn sweep_headers_first(
     let mut header_chain: Option<subcoin_node::direct::HeaderChain> = None;
     let mut first_parent = tip.hash;
 
+    const SLOW_HEADERS_PAGE_LIMIT: Duration = Duration::from_secs(3);
+    const SLOW_HEADERS_CONSECUTIVE_MAX: u8 = 2;
+    let enforce_header_speed = cfg.peers.is_empty();
+
     peer.set_cancel(Some(Arc::clone(&live.runtime.stop)));
+    let first_start = Instant::now();
     let first_res = peer.start_sweep(locator, tip.hash, |raw: &[[u8; 80]]| {
         let Some(first) = raw.first() else {
             return Ok(Vec::new());
@@ -459,12 +503,21 @@ fn sweep_headers_first(
     let mut last_len = first_page.len();
     let mut all_headers = first_page;
     let mut lead_error: Option<peer::PeerError> = None;
+    // Only bail on slow headers when extending the active tip (`first_parent == tip.hash`);
+    // competing forks must run to completion so higher-work discovery is never truncated.
+    let enforce_header_speed = enforce_header_speed && first_parent == tip.hash;
+    let mut slow_pages: u8 = u8::from(
+        enforce_header_speed
+            && last_len == subcoin_p2p::sync::MAX_HEADERS_RESULTS
+            && first_start.elapsed() > SLOW_HEADERS_PAGE_LIMIT,
+    );
 
     while last_len == subcoin_p2p::sync::MAX_HEADERS_RESULTS
         && all_headers.len() < MAX_HEADER_QUEUE
         && !live.stop.load(Ordering::Acquire)
     {
         let wall = now().map_err(|e| Failure::Host(e.to_string()))?;
+        let page_start = Instant::now();
         let next_res = peer.next_headers_page(last_hash, |raw| {
             let tips = hc.advance(raw, wall).map_err(|e| e.to_string())?;
             if let Some(&(_, max_h)) = tips.last() {
@@ -485,6 +538,20 @@ fn sweep_headers_first(
                 last_len = page.len();
                 last_hash = page_last;
                 all_headers.extend(page);
+                if enforce_header_speed && last_len == subcoin_p2p::sync::MAX_HEADERS_RESULTS {
+                    if page_start.elapsed() > SLOW_HEADERS_PAGE_LIMIT {
+                        slow_pages = slow_pages.saturating_add(1);
+                        if slow_pages >= SLOW_HEADERS_CONSECUTIVE_MAX {
+                            // Bail out of a multi-minute header stall on a slow residential
+                            // peer; collected headers still stream across up to 8 download peers.
+                            lead_error =
+                                Some(peer::PeerError::Transport("slow headers peer".into()));
+                            break;
+                        }
+                    } else {
+                        slow_pages = 0;
+                    }
+                }
             }
             Err(e) => {
                 lead_error = Some(e);
@@ -566,6 +633,8 @@ impl peer::window::PoolCallbacks for PublicPoolCallbacks<'_> {
         let Ok(wall) = now() else {
             return Vec::new();
         };
+        self.public_peers
+            .maybe_start_bg_reseed(mono, wall, self.ibd);
         if self.last_peers_save.elapsed() >= PEERS_SAVE_INTERVAL {
             *self.last_peers_save = Instant::now();
             self.public_peers.save();
@@ -610,6 +679,33 @@ impl peer::window::PoolCallbacks for PublicPoolCallbacks<'_> {
                 count,
             );
         }
+    }
+
+    fn on_peer_slow(&mut self, addr: SocketAddr, bps: u64) {
+        self.public_peers
+            .pool
+            .record_slow(addr, mono_secs(self.epoch), bps);
+    }
+
+    fn on_peer_throughput(&mut self, addr: SocketAddr, bps: u64) {
+        self.public_peers.pool.record_throughput(addr, bps);
+    }
+
+    fn on_learned_addrs(&mut self, from: std::net::IpAddr, addrs: &[subcoin_p2p::addr::AddrEntry]) {
+        if let Ok(wall) = now() {
+            self.public_peers
+                .pool
+                .ingest_learned(from, addrs, mono_secs(self.epoch), wall);
+        }
+    }
+
+    fn wants_learned_addrs(&self) -> bool {
+        self.ibd
+            && self
+                .public_peers
+                .pool
+                .untried_eligible_count(mono_secs(self.epoch), true)
+                < 256
     }
 }
 
@@ -1371,6 +1467,7 @@ fn sync_and_refresh_public(
             let ibd = live.runtime.ibd.load(Ordering::Acquire);
             let mono = mono_secs(epoch);
             let wall = now()?;
+            public_peers.poll_reseed(mono, wall);
             if public_peers.pool.needs_reseed(mono, wall, ibd) {
                 public_peers.pool.mark_reseed_attempt(mono);
                 match crate::discovery::resolve_mainnet_seeds(64) {

@@ -11,7 +11,7 @@ use super::{
     ReleaseOutcome, SocketAddr, Target, ValidatedHeader, packets,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::net::Shutdown;
+use std::net::{IpAddr, Shutdown};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -36,18 +36,30 @@ pub const MAX_HELPERS: usize = 7;
 pub const MAX_IN_FLIGHT_BLOCKS: usize = 128;
 /// Per-peer in-flight cap matching `MAX_BLOCKS_IN_TRANSIT_PER_PEER`.
 pub const MAX_IN_FLIGHT_PER_PEER: usize = 16;
-/// Refill threshold per peer so active sockets maintain `12..=16` in-flight blocks.
-const REFILL_LOW_WATER: usize = 12;
+/// Refill threshold per peer so active sockets maintain `14..=16` in-flight blocks.
+const REFILL_LOW_WATER: usize = 14;
+/// Slow-start / slow-tier window cap so unproven or slow peers never lock 16 slots.
+const PROBE_WINDOW: usize = 4;
+/// Minimum delivered blocks before a peer graduates out of slow-start probing.
+const PROBE_BLOCKS_REQUIRED: usize = 4;
+/// Pending-queue front offset reserved for fast proven peers when `pending.len() > 32`.
+const PROBE_HEAD_OFFSET: usize = 16;
+/// Maximum height distance ahead of `next_admit` for probe assignments.
+const PROBE_MAX_DISTANCE: usize = 128;
 /// Out-of-order received block cap (jointly bounded with `MAX_BODY_RESERVED_BYTES`).
 const MAX_OOO_BUFFERED_BLOCKS: usize = 512;
 /// Default peer idle-stall timeout before eviction and mid-stream replacement.
-pub const PIPELINE_STALL_SECS: u64 = 10;
+pub const PIPELINE_STALL_SECS: u64 = 12;
 /// Delay before speculatively hedging a head-of-line block onto a second peer.
-const HEAD_HEDGE_SECS: u64 = 4;
-/// Interval and warmup for mid-stream slow-peer eviction during IBD.
-const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-const SLOW_WARMUP: Duration = Duration::from_secs(15);
-const SLOW_MEDIAN_MIN_BYTES: usize = 512 * 1024;
+const HEAD_HEDGE_SECS: u64 = 2;
+/// Interval, warmup, active-time gate, and thresholds for top-anchored slow-peer eviction.
+const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const SLOW_WARMUP: Duration = Duration::from_secs(10);
+const SLOW_MIN_ACTIVE_MS: u64 = 5_000;
+const SLOW_FLOOR_BPS: u64 = 200 * 1_024;
+const SLOW_TOP_MIN_BPS: u64 = 512 * 1_024;
+const SLOW_TOP_DIVISOR: u64 = 6;
+const MAX_SLOW_EVICTS_PER_TICK: usize = 2;
 /// Coordinator poll interval for ticks, stall checks, and non-blocking consumer pumping.
 const COORD_TICK: Duration = Duration::from_millis(100);
 /// Bounded connect and header-check budgets for helper probes.
@@ -87,6 +99,12 @@ pub(crate) trait PoolCallbacks {
     fn on_peer_failure(&mut self, addr: SocketAddr, err: &PeerError);
     fn on_peer_success(&mut self, addr: SocketAddr);
     fn on_connected_count(&mut self, count: u32);
+    fn on_peer_slow(&mut self, _addr: SocketAddr, _bps: u64) {}
+    fn on_peer_throughput(&mut self, _addr: SocketAddr, _bps: u64) {}
+    fn on_learned_addrs(&mut self, _from: IpAddr, _addrs: &[subcoin_p2p::addr::AddrEntry]) {}
+    fn wants_learned_addrs(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct NoopCallbacks;
@@ -197,8 +215,101 @@ struct StreamConfig {
     hedge_timeout: Duration,
     slow_check_interval: Duration,
     slow_warmup: Duration,
+    slow_min_active_ms: u64,
     ibd: bool,
     target_peers: usize,
+}
+
+/// Time-weighted active-work throughput estimator shared by dispatch, hedging,
+/// slow-peer eviction, and `PeerPool` ranking. Only accumulates time while the
+/// peer has assigned blocks so consumer backpressure cannot deflate its score.
+struct PeerRate {
+    active_since: Option<Instant>,
+    window_bytes: usize,
+    window_active_ms: u64,
+    smoothed_bps: u64,
+    blocks_delivered: usize,
+}
+
+impl PeerRate {
+    fn new() -> Self {
+        Self {
+            active_since: None,
+            window_bytes: 0,
+            window_active_ms: 0,
+            smoothed_bps: 0,
+            blocks_delivered: 0,
+        }
+    }
+
+    fn on_assign_nonempty(&mut self, now: Instant) {
+        if self.active_since.is_none() {
+            self.active_since = Some(now);
+        }
+    }
+
+    fn on_assign_empty(&mut self, now: Instant) {
+        if let Some(since) = self.active_since.take() {
+            let dt = now.duration_since(since).as_millis() as u64;
+            self.window_active_ms = self.window_active_ms.saturating_add(dt);
+        }
+    }
+
+    fn on_block(&mut self, bytes: usize) {
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        self.blocks_delivered = self.blocks_delivered.saturating_add(1);
+    }
+
+    fn current_window_active_ms(&self, now: Instant) -> u64 {
+        let extra = self
+            .active_since
+            .map_or(0, |s| now.duration_since(s).as_millis() as u64);
+        self.window_active_ms.saturating_add(extra)
+    }
+
+    /// Current effective bytes/sec, aging smoothly if an active peer stalls.
+    fn effective_bps(&self, now: Instant) -> u64 {
+        let w_ms = self.current_window_active_ms(now);
+        let cur_bps = if w_ms >= 500 || self.window_bytes >= 256 * 1024 {
+            ((self.window_bytes as u128).saturating_mul(1_000) / u128::from(w_ms.max(1))) as u64
+        } else {
+            0
+        };
+        if self.smoothed_bps > 0 {
+            if w_ms >= 2_000 {
+                (self.smoothed_bps.saturating_add(cur_bps)) / 2
+            } else {
+                self.smoothed_bps
+            }
+        } else if self.blocks_delivered >= PROBE_BLOCKS_REQUIRED || w_ms >= 1_000 {
+            cur_bps
+        } else {
+            0
+        }
+    }
+
+    /// Rolls the measurement window if the peer accumulated at least `min_active_ms`
+    /// of active assigned work; returns `None` when starved by backpressure.
+    fn roll_window(&mut self, now: Instant, min_active_ms: u64) -> Option<u64> {
+        if let Some(since) = self.active_since {
+            let dt = now.duration_since(since).as_millis() as u64;
+            self.window_active_ms = self.window_active_ms.saturating_add(dt);
+            self.active_since = Some(now);
+        }
+        if self.window_active_ms < min_active_ms {
+            return None;
+        }
+        let w_bps = ((self.window_bytes as u128).saturating_mul(1_000)
+            / u128::from(self.window_active_ms.max(1))) as u64;
+        self.smoothed_bps = if self.smoothed_bps == 0 {
+            w_bps
+        } else {
+            (self.smoothed_bps.saturating_mul(3).saturating_add(w_bps)) / 4
+        };
+        self.window_bytes = 0;
+        self.window_active_ms = 0;
+        Some(w_bps)
+    }
 }
 
 struct ActiveWorker<'scope> {
@@ -212,8 +323,7 @@ struct ActiveWorker<'scope> {
     assigned: BTreeMap<usize, (usize, Instant)>,
     last_block_at: Instant,
     joined_at: Instant,
-    window_bytes: usize,
-    total_bytes: usize,
+    rate: PeerRate,
     is_lead: bool,
     evicted: bool,
 }
@@ -233,6 +343,10 @@ enum WorkerEvent {
         addr: SocketAddr,
         payload: Vec<u8>,
         charge: ByteCharge,
+    },
+    LearnedAddrs {
+        from: IpAddr,
+        addrs: Vec<subcoin_p2p::addr::AddrEntry>,
     },
     Dead {
         slot: usize,
@@ -343,6 +457,13 @@ fn spawn_real_peer<'scope, 'env>(
                 &clean_reader,
             ) {
                 Ok(Some(frame)) => {
+                    let learned = peer.take_learned_addrs();
+                    if !learned.is_empty() {
+                        let _ = ev_tx.send(WorkerEvent::LearnedAddrs {
+                            from: addr.ip(),
+                            addrs: learned,
+                        });
+                    }
                     if frame.command == CMD_NOTFOUND {
                         match packets::decode_inv(&frame.payload) {
                             Ok(items) => {
@@ -454,11 +575,52 @@ fn spawn_real_peer<'scope, 'env>(
         assigned: BTreeMap::new(),
         last_block_at: now,
         joined_at: now,
-        window_bytes: 0,
-        total_bytes: 0,
+        rate: PeerRate::new(),
         is_lead,
         evicted: false,
     })
+}
+
+fn select_probe_indices(
+    pending: &mut BTreeSet<usize>,
+    next_admit: usize,
+    head_pending: bool,
+    slot: usize,
+    active_count: usize,
+    avoid_peer: &HashMap<usize, usize>,
+    want: usize,
+) -> Vec<usize> {
+    let mut chosen = Vec::with_capacity(want);
+    // Override offset skipping if the head block is still pending after all
+    // Tier 0 fast peers ran, so head progress is never stranded.
+    if head_pending
+        && (active_count <= 1 || avoid_peer.get(&next_admit) != Some(&slot))
+        && pending.remove(&next_admit)
+    {
+        chosen.push(next_admit);
+    }
+    if chosen.len() < want {
+        let skip_n = if pending.len() > 32 {
+            PROBE_HEAD_OFFSET.min(pending.len() / 2)
+        } else {
+            0
+        };
+        let max_idx = next_admit.saturating_add(PROBE_MAX_DISTANCE);
+        let candidates: Vec<usize> = pending
+            .iter()
+            .skip(skip_n)
+            .copied()
+            .take_while(|&idx| idx <= max_idx)
+            .filter(|idx| active_count <= 1 || avoid_peer.get(idx) != Some(&slot))
+            .take(want - chosen.len())
+            .collect();
+        for idx in candidates {
+            if pending.remove(&idx) {
+                chosen.push(idx);
+            }
+        }
+    }
+    chosen
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,6 +645,7 @@ where
         &'scope thread::Scope<'scope, 'env>,
         SocketAddr,
         usize,
+        bool,
         mpsc::Sender<WorkerEvent>,
         Arc<AtomicBool>,
     ),
@@ -552,6 +715,7 @@ where
 
     let evict_worker = |slot: usize,
                         reason: PeerError,
+                        slow_bps: Option<u64>,
                         active: &mut BTreeMap<usize, ActiveWorker<'scope>>,
                         exiting_slots: &mut usize,
                         in_flight_global: &mut HashMap<usize, Vec<InFlightAttempt>>,
@@ -573,8 +737,12 @@ where
             let _ = wh.join();
         }
         *exiting_slots += 1;
-        outcome.failures.push((worker.addr, reason.clone()));
-        callbacks.on_peer_failure(worker.addr, &reason);
+        if let Some(bps) = slow_bps {
+            callbacks.on_peer_slow(worker.addr, bps);
+        } else {
+            outcome.failures.push((worker.addr, reason.clone()));
+            callbacks.on_peer_failure(worker.addr, &reason);
+        }
         callbacks.on_connected_count(active.len() as u32);
         for &idx in worker.assigned.keys() {
             if let Some(attempts) = in_flight_global.get_mut(&idx) {
@@ -605,27 +773,55 @@ where
             return;
         }
         let now = Instant::now();
-        let mut order: Vec<(usize, bool, u128, usize)> = active
+        let max_proven_bps = active
+            .values()
+            .filter(|w| {
+                !w.evicted && w.cmd_tx.is_some() && w.rate.blocks_delivered >= PROBE_BLOCKS_REQUIRED
+            })
+            .map(|w| w.rate.effective_bps(now))
+            .max()
+            .unwrap_or(0);
+        let fast_cutoff = max_proven_bps / 4;
+
+        // Tier 0: proven fast peers (desc bps), Tier 1: unproven slow-start, Tier 2: proven slow.
+        let mut order: Vec<(usize, u8, bool, u64, usize)> = active
             .iter()
             .filter(|(_, w)| !w.evicted && w.cmd_tx.is_some())
             .map(|(&slot, w)| {
-                let elapsed_ms = now.duration_since(w.joined_at).as_millis().max(1);
-                let rate = (w.total_bytes as u128 * 1_000) / elapsed_ms;
-                (slot, w.assigned.is_empty(), rate, w.assigned.len())
+                let bps = w.rate.effective_bps(now);
+                let tier = if max_proven_bps == 0
+                    || (w.rate.blocks_delivered >= PROBE_BLOCKS_REQUIRED && bps >= fast_cutoff)
+                {
+                    0
+                } else if w.rate.blocks_delivered < PROBE_BLOCKS_REQUIRED {
+                    1
+                } else {
+                    2
+                };
+                (slot, tier, w.assigned.is_empty(), bps, w.assigned.len())
             })
             .collect();
-        // Prioritize idle peers first, then highest measured byte rate, then lowest in-flight.
-        order.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.3.cmp(&b.3))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        let mut remaining_idle = order.iter().filter(|x| x.1).count().max(1);
-        let active_count = order.len();
-        let head_pending = pending.first() == Some(&next_admit);
 
-        for (slot, was_idle, _, _) in order {
+        if max_proven_bps == 0 {
+            order.sort_by(|a, b| {
+                b.2.cmp(&a.2)
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.4.cmp(&b.4))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        } else {
+            order.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.4.cmp(&b.4))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        }
+
+        let mut remaining_idle = order.iter().filter(|x| x.2).count().max(1);
+        let active_count = order.len();
+
+        for (slot, tier, was_idle, _, _) in order {
             if pending.is_empty() {
                 break;
             }
@@ -639,18 +835,30 @@ where
             let Some(worker) = active.get_mut(&slot) else {
                 continue;
             };
+            let is_probe_tier = max_proven_bps > 0 && tier > 0;
+            let peer_cap = if is_probe_tier {
+                PROBE_WINDOW.min(cfg.per_peer_max)
+            } else {
+                cfg.per_peer_max
+            };
+            let low_water = if is_probe_tier {
+                peer_cap / 2
+            } else {
+                cfg.refill_low_water.min(peer_cap)
+            };
+            let head_pending = pending.first() == Some(&next_admit);
             let need_refill = worker.assigned.is_empty()
-                || worker.assigned.len() <= cfg.refill_low_water
-                || (head_pending && worker.assigned.len() < cfg.per_peer_max);
+                || worker.assigned.len() <= low_water
+                || (head_pending && worker.assigned.len() < peer_cap);
             if !need_refill {
                 continue;
             }
-            let peer_room = cfg.per_peer_max.saturating_sub(worker.assigned.len());
+            let peer_room = peer_cap.saturating_sub(worker.assigned.len());
             if peer_room == 0 {
                 continue;
             }
             let mut want = peer_room.min(slot_room).min(byte_slots).min(pending.len());
-            if was_idle {
+            if max_proven_bps == 0 && was_idle {
                 if pending.len() < cfg.per_peer_max.saturating_mul(remaining_idle) {
                     want = want.min(pending.len().div_ceil(remaining_idle)).max(1);
                 }
@@ -658,19 +866,31 @@ where
             }
 
             let mut chosen: Vec<usize> = Vec::with_capacity(want);
-            let mut skipped: Vec<usize> = Vec::new();
-            while chosen.len() < want {
-                let Some(idx) = pending.pop_first() else {
-                    break;
-                };
-                if active_count > 1 && avoid_peer.get(&idx) == Some(&slot) {
-                    skipped.push(idx);
-                    continue;
+            if !is_probe_tier {
+                let mut skipped: Vec<usize> = Vec::new();
+                while chosen.len() < want {
+                    let Some(idx) = pending.pop_first() else {
+                        break;
+                    };
+                    if active_count > 1 && avoid_peer.get(&idx) == Some(&slot) {
+                        skipped.push(idx);
+                        continue;
+                    }
+                    chosen.push(idx);
                 }
-                chosen.push(idx);
-            }
-            for idx in skipped {
-                pending.insert(idx);
+                for idx in skipped {
+                    pending.insert(idx);
+                }
+            } else {
+                chosen = select_probe_indices(
+                    pending,
+                    next_admit,
+                    head_pending,
+                    slot,
+                    active_count,
+                    avoid_peer,
+                    want,
+                );
             }
             if chosen.is_empty() {
                 continue;
@@ -699,6 +919,7 @@ where
                 if worker.assigned.is_empty() {
                     worker.last_block_at = now;
                 }
+                worker.rate.on_assign_nonempty(now);
                 for (idx, g) in committed {
                     avoid_peer.remove(&idx);
                     worker.assigned.insert(idx, (g, now));
@@ -751,6 +972,7 @@ where
                 .min(room)
                 .min(crate::nonces::available_slots().saturating_sub(2));
             if need > 0 {
+                let want_addrs = callbacks.wants_learned_addrs();
                 let candidates = callbacks.select_candidates(&[], need * 2);
                 for addr in candidates.into_iter().take(need) {
                     if probing.insert(addr) {
@@ -758,6 +980,7 @@ where
                             scope,
                             addr,
                             next_admit,
+                            want_addrs,
                             ev_tx.clone(),
                             Arc::clone(&probe_cancel),
                         );
@@ -793,8 +1016,10 @@ where
                 if let Some(worker) = active.get_mut(&slot) {
                     worker.assigned.remove(&idx);
                     worker.last_block_at = now;
-                    worker.window_bytes = worker.window_bytes.saturating_add(len);
-                    worker.total_bytes = worker.total_bytes.saturating_add(len);
+                    worker.rate.on_block(len);
+                    if worker.assigned.is_empty() {
+                        worker.rate.on_assign_empty(now);
+                    }
                     if !worker.is_lead {
                         push_unique(&mut outcome.helper_successes, addr);
                         callbacks.on_peer_success(addr);
@@ -832,6 +1057,9 @@ where
                     next_admit,
                     &global_reserved,
                 );
+            }
+            Ok(WorkerEvent::LearnedAddrs { from, addrs }) => {
+                callbacks.on_learned_addrs(from, &addrs);
             }
             Ok(WorkerEvent::Dead { slot, addr, err }) => {
                 if let Some(mut worker) = active.remove(&slot) {
@@ -881,6 +1109,10 @@ where
             }
             Ok(WorkerEvent::ProbeOk { addr, mut peer }) => {
                 probing.remove(&addr);
+                let learned = peer.take_learned_addrs();
+                if !learned.is_empty() {
+                    callbacks.on_learned_addrs(addr.ip(), &learned);
+                }
                 if next_admit >= count
                     || stop.load(Ordering::Acquire)
                     || active.len() >= cfg.target_peers
@@ -946,6 +1178,7 @@ where
             evict_worker(
                 slot,
                 PeerError::Transport("peer stalled".into()),
+                None,
                 &mut active,
                 &mut exiting_slots,
                 &mut in_flight_global,
@@ -975,10 +1208,7 @@ where
                             && w.cmd_tx.is_some()
                             && w.assigned.len() < cfg.per_peer_max
                     })
-                    .max_by_key(|(_, w)| {
-                        let ms = now.duration_since(w.joined_at).as_millis().max(1);
-                        (w.total_bytes as u128 * 1_000) / ms
-                    })
+                    .max_by_key(|(_, w)| w.rate.effective_bps(now))
                     .map(|(&slot, _)| slot);
                 if let Some(hedge_slot) = best_other {
                     if global_reserved
@@ -1003,6 +1233,7 @@ where
                             if w.assigned.is_empty() {
                                 w.last_block_at = now;
                             }
+                            w.rate.on_assign_nonempty(now);
                             w.assigned.insert(next_admit, (next_g, now));
                             in_flight_global
                                 .entry(next_admit)
@@ -1018,25 +1249,42 @@ where
             }
         }
 
-        // 3. Periodic mid-stream slow-peer eviction during IBD.
-        if cfg.ibd
-            && active.len() >= 5
-            && now.duration_since(last_slow_check) >= cfg.slow_check_interval
-        {
+        // 3. Top-anchored mid-stream slow-peer eviction during IBD.
+        // Only judges peers with >= slow_min_active_ms of active assigned work
+        // (ignoring backpressure-starved windows) and explicitly protects the top 2
+        // sufficiently measured incumbents.
+        if cfg.ibd && now.duration_since(last_slow_check) >= cfg.slow_check_interval {
             last_slow_check = now;
-            let mut seasoned: Vec<(usize, usize)> = active
-                .iter()
-                .filter(|(_, w)| now.duration_since(w.joined_at) >= cfg.slow_warmup)
-                .map(|(&slot, w)| (w.window_bytes, slot))
-                .collect();
-            if seasoned.len() >= 5 {
-                seasoned.sort_unstable_by_key(|&(b, _)| b);
-                let median = seasoned[seasoned.len() / 2].0;
-                let (slow_bytes, slow_slot) = seasoned[0];
-                if median >= SLOW_MEDIAN_MIN_BYTES && slow_bytes < median / 4 {
+            let mut measured: Vec<(u64, usize)> = Vec::new();
+            for (&slot, w) in active.iter_mut() {
+                if now.duration_since(w.joined_at) < cfg.slow_warmup {
+                    continue;
+                }
+                if let Some(w_bps) = w.rate.roll_window(now, cfg.slow_min_active_ms) {
+                    callbacks.on_peer_throughput(w.addr, w_bps);
+                    measured.push((w.rate.smoothed_bps, slot));
+                }
+            }
+            if measured.len() >= 3 {
+                measured.sort_unstable_by_key(|&(bps, _)| bps);
+                let top_bps = measured.last().map_or(0, |&(bps, _)| bps);
+                let threshold = if top_bps >= SLOW_TOP_MIN_BPS {
+                    (top_bps / SLOW_TOP_DIVISOR).max(SLOW_FLOOR_BPS)
+                } else {
+                    SLOW_FLOOR_BPS
+                };
+                let candidates = &measured[..measured.len() - 2];
+                let to_evict: Vec<(u64, usize)> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&(bps, _)| bps < threshold)
+                    .take(MAX_SLOW_EVICTS_PER_TICK)
+                    .collect();
+                for (bps, slow_slot) in to_evict {
                     evict_worker(
                         slow_slot,
                         PeerError::Transport("slow peer evicted".into()),
+                        Some(bps),
                         &mut active,
                         &mut exiting_slots,
                         &mut in_flight_global,
@@ -1048,9 +1296,6 @@ where
                         callbacks,
                     );
                 }
-            }
-            for w in active.values_mut() {
-                w.window_bytes = 0;
             }
         }
 
@@ -1091,6 +1336,7 @@ where
             if max_launch > 0 {
                 let mut exclude: Vec<SocketAddr> = active.values().map(|w| w.addr).collect();
                 exclude.extend(probing.iter().copied());
+                let want_addrs = callbacks.wants_learned_addrs();
                 let candidates = callbacks.select_candidates(&exclude, max_launch);
                 if candidates.is_empty() {
                     last_probe_attempt = Some(now);
@@ -1101,6 +1347,7 @@ where
                                 scope,
                                 addr,
                                 next_admit,
+                                want_addrs,
                                 ev_tx.clone(),
                                 Arc::clone(&probe_cancel),
                             );
@@ -1182,7 +1429,7 @@ where
             Ok(WorkerEvent::ProbeErr { .. }) => {
                 waiting_events = waiting_events.saturating_sub(1);
             }
-            Ok(WorkerEvent::Block { .. }) => {}
+            Ok(WorkerEvent::Block { .. } | WorkerEvent::LearnedAddrs { .. }) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -1557,6 +1804,7 @@ impl DownloadPool {
             hedge_timeout: Duration::from_secs(HEAD_HEDGE_SECS).min(stall_timeout),
             slow_check_interval: SLOW_CHECK_INTERVAL,
             slow_warmup: SLOW_WARMUP,
+            slow_min_active_ms: SLOW_MIN_ACTIVE_MS,
             ibd,
             target_peers: TARGET_TOTAL_PEERS,
         };
@@ -1667,7 +1915,7 @@ impl DownloadPool {
                 stop,
                 stream_cfg,
                 callbacks,
-                |scope, addr, frontier_idx, ev_tx, probe_cancel| {
+                |scope, addr, frontier_idx, want_addrs, ev_tx, probe_cancel| {
                     let check_end = frontier_idx
                         .saturating_add(MAX_HEADERS_RESULTS)
                         .min(targets.len());
@@ -1704,7 +1952,7 @@ impl DownloadPool {
                             super::ConnectOpts {
                                 slot: 1,
                                 ibd,
-                                learn_addrs: false,
+                                learn_addrs: want_addrs,
                                 connect_timeout: Some(HELPER_CONNECT_TIMEOUT),
                                 cancel: Some(probe_cancel),
                             },
@@ -2109,6 +2357,7 @@ mod tests {
             hedge_timeout: Duration::from_millis(120),
             slow_check_interval: Duration::from_secs(30),
             slow_warmup: Duration::from_secs(15),
+            slow_min_active_ms: SLOW_MIN_ACTIVE_MS,
             ibd: true,
             target_peers: 8,
         }
@@ -2160,8 +2409,7 @@ mod tests {
             assigned: BTreeMap::new(),
             last_block_at: now,
             joined_at: now,
-            window_bytes: 0,
-            total_bytes: 0,
+            rate: PeerRate::new(),
             is_lead: slot == 0,
             evicted: false,
         }
@@ -2252,7 +2500,7 @@ mod tests {
                 &stop,
                 test_cfg(),
                 &mut cb,
-                |_, _, _, _, _| {},
+                |_, _, _, _, _, _| {},
             );
             assert!(out.admit_error.is_none());
             assert!(out.failed_source.is_none());
@@ -2337,8 +2585,7 @@ mod tests {
                 assigned: BTreeMap::new(),
                 last_block_at: now,
                 joined_at: now,
-                window_bytes: 0,
-                total_bytes: 0,
+                rate: PeerRate::new(),
                 is_lead: true,
                 evicted: false,
             };
@@ -2356,7 +2603,7 @@ mod tests {
                 &stop,
                 test_cfg(),
                 &mut cb,
-                |_, _, _, _, _| {},
+                |_, _, _, _, _, _| {},
             );
             assert!(out.failed_source.is_none());
             assert_eq!(consumer.join().unwrap().len(), 32);
@@ -2444,7 +2691,7 @@ mod tests {
                 &stop,
                 cfg,
                 &mut cb,
-                |_, _, _, _, _| {},
+                |_, _, _, _, _, _| {},
             );
             assert!(out.admit_error.is_none());
             assert_eq!(consumer.join().unwrap(), vec![1, 2]);
@@ -2509,7 +2756,7 @@ mod tests {
                 &stop,
                 test_cfg(),
                 &mut cb,
-                |_, _, _, _, _| {},
+                |_, _, _, _, _, _| {},
             );
             assert!(out.admit_error.is_some());
             consumer.join().unwrap();
@@ -2707,7 +2954,7 @@ mod tests {
                 &stop,
                 cfg,
                 &mut cb,
-                |_, _, _, _, _| {},
+                |_, _, _, _, _, _| {},
             );
             assert!(out.failed_source.is_none());
             assert_eq!(consumer.join().unwrap(), 6);
@@ -2776,7 +3023,7 @@ mod tests {
                 &stop,
                 test_cfg(),
                 &mut cb,
-                |_, _, _, _, _| {},
+                |_, _, _, _, _, _| {},
             );
             consumer.join().unwrap();
             assert!(out.admit_error.is_some());
@@ -2862,7 +3109,7 @@ mod tests {
                 &stop,
                 cfg,
                 &mut cb,
-                |scope, addr, _frontier, ev_tx, _cancel| {
+                |scope, addr, _frontier, _want_addrs, ev_tx, _cancel| {
                     probe_launched_bg.store(true, Ordering::Release);
                     scope.spawn(move || {
                         let _ = ev_tx.send(WorkerEvent::ProbeErr {
@@ -2942,12 +3189,296 @@ mod tests {
                 &stop,
                 test_cfg(),
                 &mut cb,
-                |_, _, _, _, _| {},
+                |_, _, _, _, _, _| {},
             );
             assert!(out.failed_source.is_none());
             assert!(out.admit_error.is_none());
             assert_eq!(consumer.join().unwrap(), vec![1, 2]);
         });
         assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn unproven_peer_probes_at_offset_and_does_not_steal_head_from_fast_peer() {
+        let targets = make_targets(64);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(128);
+        let fast_addr: SocketAddr = "127.0.0.1:8101".parse().unwrap();
+        let probe_addr: SocketAddr = "127.0.0.1:8102".parse().unwrap();
+        let probe_first_batch: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let probe_first_bg = Arc::clone(&probe_first_batch);
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || {
+                let mut got = Vec::new();
+                while let Ok((_, _, _, ht, _, _)) = rx.recv() {
+                    got.push(ht);
+                }
+                got
+            });
+            let (ev_tx, ev_rx) = mpsc::channel();
+            // Worker 0 is already proven fast (`smoothed_bps = 3 MB/s`, 8 blocks delivered).
+            let mut w0 =
+                spawn_mock_worker(scope, 0, fast_addr, ev_tx.clone(), move |items, ev, _| {
+                    for (idx, _, attempt, mut charge) in items {
+                        let payload = vec![idx as u8; 64];
+                        charge.shrink_to(payload.len());
+                        let _ = ev.send(WorkerEvent::Block {
+                            slot: 0,
+                            idx,
+                            attempt,
+                            addr: fast_addr,
+                            payload,
+                            charge,
+                        });
+                    }
+                    Ok(())
+                });
+            w0.rate.blocks_delivered = 8;
+            w0.rate.smoothed_bps = 3 * 1024 * 1024;
+
+            // Worker 1 is unproven (`blocks_delivered = 0`).
+            let w1 = spawn_mock_worker(scope, 1, probe_addr, ev_tx.clone(), move |items, ev, _| {
+                {
+                    let mut rec = probe_first_bg.lock().unwrap();
+                    if rec.is_empty() {
+                        rec.extend(items.iter().map(|x| x.0));
+                    }
+                }
+                for (idx, _, attempt, mut charge) in items {
+                    let payload = vec![idx as u8; 64];
+                    charge.shrink_to(payload.len());
+                    let _ = ev.send(WorkerEvent::Block {
+                        slot: 1,
+                        idx,
+                        attempt,
+                        addr: probe_addr,
+                        payload,
+                        charge,
+                    });
+                }
+                Ok(())
+            });
+            let mut cb = NoopCallbacks;
+            let out = run_streaming_coordinator(
+                scope,
+                &targets,
+                vec![w0, w1],
+                2,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                test_cfg(),
+                &mut cb,
+                |_, _, _, _, _, _| {},
+            );
+            assert!(out.failed_source.is_none());
+            assert_eq!(consumer.join().unwrap().len(), 64);
+        });
+        let first = probe_first_batch.lock().unwrap();
+        assert!(
+            !first.is_empty(),
+            "expected unproven peer to receive probe batch"
+        );
+        assert!(
+            first.len() <= PROBE_WINDOW,
+            "unproven peer exceeded PROBE_WINDOW: {:?}",
+            *first
+        );
+        assert!(
+            !first.contains(&0),
+            "unproven peer stole head block 0 from proven fast peer: {:?}",
+            *first
+        );
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn top_anchored_slow_eviction_clears_slow_majority_and_protects_top_two_and_starved() {
+        struct SlowTracker {
+            slow_evicted: Vec<(SocketAddr, u64)>,
+            learned: usize,
+        }
+        impl PoolCallbacks for SlowTracker {
+            fn select_candidates(&mut self, _: &[SocketAddr], _: usize) -> Vec<SocketAddr> {
+                Vec::new()
+            }
+            fn on_peer_failure(&mut self, _: SocketAddr, _: &PeerError) {}
+            fn on_peer_success(&mut self, _: SocketAddr) {}
+            fn on_connected_count(&mut self, _: u32) {}
+            fn on_peer_slow(&mut self, addr: SocketAddr, bps: u64) {
+                self.slow_evicted.push((addr, bps));
+            }
+            fn on_learned_addrs(&mut self, _: IpAddr, addrs: &[subcoin_p2p::addr::AddrEntry]) {
+                self.learned += addrs.len();
+            }
+        }
+
+        // 1 fast peer (3 MB/s) + 1 medium peer (500 KB/s) + 3 slow peers (40 KB/s) -> median is 40 KB/s!
+        // Top-anchored eviction must evict up to 2 slow peers while protecting the top 2 incumbents,
+        // and PeerRate::roll_window must return None when active_ms < min_active_ms (starved).
+        let now = Instant::now();
+        let mut starved = PeerRate::new();
+        starved.on_assign_nonempty(now);
+        starved.on_block(4096);
+        assert_eq!(starved.roll_window(now, 5_000), None);
+
+        let targets = make_targets(12);
+        let global_reserved = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(32);
+        let mut cfg = test_cfg();
+        cfg.slow_check_interval = Duration::from_millis(80);
+        cfg.slow_warmup = Duration::from_millis(1);
+        cfg.slow_min_active_ms = 50;
+        cfg.stall_timeout = Duration::from_secs(5);
+        cfg.hedge_timeout = Duration::from_secs(5);
+
+        let fast_addr: SocketAddr = "127.0.0.1:9100".parse().unwrap();
+        let med_addr: SocketAddr = "127.0.0.1:9101".parse().unwrap();
+        let slow_addrs: [SocketAddr; 3] = [
+            "127.0.0.1:9102".parse().unwrap(),
+            "127.0.0.1:9103".parse().unwrap(),
+            "127.0.0.1:9104".parse().unwrap(),
+        ];
+        let mut cb = SlowTracker {
+            slow_evicted: Vec::new(),
+            learned: 0,
+        };
+        let stop_bg = Arc::clone(&stop);
+
+        thread::scope(|scope| {
+            let consumer = scope.spawn(move || while rx.recv().is_ok() {});
+            let (ev_tx, ev_rx) = mpsc::channel();
+            // Emit one LearnedAddrs event to verify mid-stream forwarding.
+            let _ = ev_tx.send(WorkerEvent::LearnedAddrs {
+                from: fast_addr.ip(),
+                addrs: vec![subcoin_p2p::addr::AddrEntry {
+                    time: 1_700_000_000,
+                    services: subcoin_p2p::session::NODE_NETWORK
+                        | subcoin_p2p::session::NODE_WITNESS,
+                    addr: "8.8.8.8:8333".parse().unwrap(),
+                }],
+            });
+            let mut workers = Vec::new();
+            for (slot, addr, pre_bytes) in [
+                (0usize, fast_addr, 300_000usize),
+                (1, med_addr, 60_000),
+                (2, slow_addrs[0], 2_000),
+                (3, slow_addrs[1], 2_500),
+                (4, slow_addrs[2], 3_000),
+            ] {
+                let mut w =
+                    spawn_mock_worker(scope, slot, addr, ev_tx.clone(), move |_items, _, sp| {
+                        while !sp.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(())
+                    });
+                w.rate.window_bytes = pre_bytes;
+                w.rate.window_active_ms = 100;
+                workers.push(w);
+            }
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(250));
+                stop_bg.store(true, Ordering::Release);
+            });
+            let _ = run_streaming_coordinator(
+                scope,
+                &targets,
+                workers,
+                5,
+                ev_tx,
+                ev_rx,
+                Arc::clone(&global_reserved),
+                tx,
+                &consumer_stopped,
+                &stop,
+                cfg,
+                &mut cb,
+                |_, _, _, _, _, _| {},
+            );
+            consumer.join().unwrap();
+        });
+        assert_eq!(cb.learned, 1, "expected mid-stream LearnedAddrs forwarded");
+        assert!(
+            !cb.slow_evicted.is_empty(),
+            "expected slow-majority peers evicted despite slow median"
+        );
+        assert!(
+            !cb.slow_evicted
+                .iter()
+                .any(|(a, _)| *a == fast_addr || *a == med_addr),
+            "top 2 measured incumbents must be protected: {:?}",
+            cb.slow_evicted
+        );
+        assert_eq!(global_reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn peer_rate_excludes_unassigned_backpressure_and_normalizes_bursts() {
+        let t0 = Instant::now();
+        // Peer A: 2 s active, 18 s unassigned backpressure pause, 4 s active (= 6 s active, 24 s wall).
+        let mut paused = PeerRate::new();
+        paused.on_assign_nonempty(t0);
+        paused.on_block(1_000_000);
+        paused.on_assign_empty(t0 + Duration::from_secs(2));
+        // 18 s unassigned pause: must still return None with only 2 s active (< 5 s gate).
+        assert_eq!(
+            paused.roll_window(t0 + Duration::from_secs(20), 5_000),
+            None
+        );
+        paused.on_assign_nonempty(t0 + Duration::from_secs(20));
+        paused.on_block(2_000_000);
+        let paused_bps = paused
+            .roll_window(t0 + Duration::from_secs(24), 5_000)
+            .expect("6 s active meets 5 s gate");
+
+        // Peer B: continuous 6 s active with identical 3,000,000 bytes delivered in 30 rapid burst chunks.
+        let mut bursty = PeerRate::new();
+        bursty.on_assign_nonempty(t0);
+        for _ in 0..30 {
+            bursty.on_block(100_000);
+        }
+        let bursty_bps = bursty
+            .roll_window(t0 + Duration::from_secs(6), 5_000)
+            .expect("6 s continuous active");
+
+        // Both must measure ~500,000 B/s (3 MB / 6 s active), NOT 125,000 B/s (3 MB / 24 s wall).
+        assert_eq!(paused_bps, 500_000);
+        assert_eq!(bursty_bps, 500_000);
+    }
+
+    #[test]
+    fn probe_tier_enforces_max_distance_even_when_pending_at_most_32() {
+        let avoid = HashMap::new();
+        // Sparse tail (<= 32 pending entries, all > PROBE_MAX_DISTANCE beyond next_admit = 0):
+        // must pick nothing and leave pending intact.
+        let mut sparse: BTreeSet<usize> = [195, 196, 197, 198, 199].into_iter().collect();
+        let picked = select_probe_indices(&mut sparse, 0, false, 1, 2, &avoid, PROBE_WINDOW);
+        assert!(
+            picked.is_empty(),
+            "probe must not pick sparse tail beyond PROBE_MAX_DISTANCE: {picked:?}"
+        );
+        assert_eq!(sparse.len(), 5);
+
+        // Head override still fires when next_admit is pending, without pulling the far tail.
+        let mut with_head: BTreeSet<usize> = [0, 195, 196, 197].into_iter().collect();
+        let picked = select_probe_indices(&mut with_head, 0, true, 1, 2, &avoid, PROBE_WINDOW);
+        assert_eq!(picked, vec![0]);
+        assert_eq!(with_head, [195, 196, 197].into_iter().collect());
+
+        // Dense pending (> 32 entries, head already assigned): skips PROBE_HEAD_OFFSET
+        // and stays within PROBE_MAX_DISTANCE.
+        let mut dense: BTreeSet<usize> = (1..200).collect();
+        let picked = select_probe_indices(&mut dense, 0, false, 1, 2, &avoid, PROBE_WINDOW);
+        assert_eq!(picked, vec![17, 18, 19, 20]);
+        assert!(picked.iter().all(|&i| i <= PROBE_MAX_DISTANCE));
     }
 }

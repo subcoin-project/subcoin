@@ -28,6 +28,8 @@ pub(crate) const MAX_BANNED: usize = 1_024;
 pub(crate) const INITIAL_BACKOFF_SECS: u64 = 30;
 pub(crate) const REFUSAL_BACKOFF_SECS: u64 = 60;
 pub(crate) const MAX_BACKOFF_SECS: u64 = 3_600;
+pub(crate) const SLOW_PEER_COOLDOWN_SECS: u64 = 1_800;
+pub(crate) const FAST_PEER_MIN_BPS: u64 = 512 * 1_024;
 pub(crate) const BAN_DURATION_SECS: u64 = 86_400;
 pub(crate) const DNS_RESEED_COOLDOWN_SECS: u64 = 300;
 pub(crate) const MAX_ADDR_AGE_SECS: u64 = 30 * 86_400;
@@ -53,6 +55,10 @@ pub(crate) struct PeerRecord {
     last_success_mono: Option<u64>,
     failures: u32,
     backoff_until_mono: u64,
+    /// In-memory observed block download throughput (bytes/sec, 0 = unmeasured).
+    ewma_bps: u64,
+    /// In-memory cooldown deadline when evicted as slow during IBD (not persisted).
+    slow_until_mono: u64,
 }
 
 impl PeerRecord {
@@ -65,6 +71,8 @@ impl PeerRecord {
             last_success_mono: None,
             failures: 0,
             backoff_until_mono: 0,
+            ewma_bps: 0,
+            slow_until_mono: 0,
         }
     }
 }
@@ -350,9 +358,16 @@ impl PeerPool {
             .copied()
             .collect();
         healthy.sort_by(|(a_addr, a), (b_addr, b)| {
-            a.last_tried_mono
-                .unwrap_or(0)
-                .cmp(&b.last_tried_mono.unwrap_or(0))
+            let a_cool = a.slow_until_mono > now_mono;
+            let b_cool = b.slow_until_mono > now_mono;
+            a_cool
+                .cmp(&b_cool)
+                .then_with(|| b.ewma_bps.cmp(&a.ewma_bps))
+                .then_with(|| {
+                    a.last_tried_mono
+                        .unwrap_or(0)
+                        .cmp(&b.last_tried_mono.unwrap_or(0))
+                })
                 .then_with(|| a_addr.cmp(b_addr))
         });
         healthy.first().map(|(addr, _)| **addr)
@@ -378,9 +393,16 @@ impl PeerPool {
             .copied()
             .collect();
         healthy.sort_by(|(a_addr, a), (b_addr, b)| {
-            a.last_tried_mono
-                .unwrap_or(0)
-                .cmp(&b.last_tried_mono.unwrap_or(0))
+            let a_cool = a.slow_until_mono > now_mono;
+            let b_cool = b.slow_until_mono > now_mono;
+            a_cool
+                .cmp(&b_cool)
+                .then_with(|| b.ewma_bps.cmp(&a.ewma_bps))
+                .then_with(|| {
+                    a.last_tried_mono
+                        .unwrap_or(0)
+                        .cmp(&b.last_tried_mono.unwrap_or(0))
+                })
                 .then_with(|| a_addr.cmp(b_addr))
         });
         let mut untried: Vec<_> = eligible
@@ -487,8 +509,11 @@ impl PeerPool {
     }
 
     /// Returns up to `max_candidates` eligible helper addresses excluding `lead`
-    /// and `existing`, prioritizing distinct netgroups so parallel racing can
-    /// fill `DownloadPool` up to `MAX_HELPERS` on the first page.
+    /// and `existing`, prioritizing distinct netgroups and ranking:
+    /// Tier 0: proven fast peers (`ewma_bps >= FAST_PEER_MIN_BPS`, off slow cooldown)
+    /// Tier 1: untried peers (exploration to find fast datacenter peers)
+    /// Tier 2: previously connected slow/unmeasured peers off slow cooldown
+    /// Tier 3: slow-cooldown peers (used only as fallback when `existing.len() < 2`).
     pub(crate) fn select_helper_candidates(
         &mut self,
         lead: SocketAddr,
@@ -508,27 +533,48 @@ impl PeerPool {
             used_ips.insert(addr.ip());
             used_groups.insert(discovery::netgroup(addr.ip()));
         }
+        let allow_cooldown_fallback = existing.len() < 2;
+        let tier = |rec: &PeerRecord| -> u8 {
+            if rec.slow_until_mono > now_mono {
+                3
+            } else if rec.last_success_mono.is_some() && rec.ewma_bps >= FAST_PEER_MIN_BPS {
+                0
+            } else if rec.last_success_mono.is_none() {
+                1
+            } else {
+                2
+            }
+        };
         let mut items: Vec<_> = self
             .eligible(now_mono, require_full_history)
             .into_iter()
-            .filter(|(addr, _)| !used_ips.contains(&addr.ip()))
+            .filter(|(addr, rec)| {
+                !used_ips.contains(&addr.ip()) && (allow_cooldown_fallback || tier(rec) < 3)
+            })
             .collect();
         items.sort_by(|(a_addr, a), (b_addr, b)| {
-            let a_healthy = a.last_success_mono.is_some();
-            let b_healthy = b.last_success_mono.is_some();
-            b_healthy
-                .cmp(&a_healthy)
-                .then_with(|| {
-                    a.last_tried_mono
-                        .unwrap_or(0)
-                        .cmp(&b.last_tried_mono.unwrap_or(0))
+            let ta = tier(a);
+            let tb = tier(b);
+            ta.cmp(&tb)
+                .then_with(|| match ta {
+                    0 | 2 => b.ewma_bps.cmp(&a.ewma_bps).then_with(|| {
+                        a.last_tried_mono
+                            .unwrap_or(0)
+                            .cmp(&b.last_tried_mono.unwrap_or(0))
+                    }),
+                    1 => {
+                        let a_v6 = matches!(a_addr.ip(), IpAddr::V6(_));
+                        let b_v6 = matches!(b_addr.ip(), IpAddr::V6(_));
+                        a_v6.cmp(&b_v6)
+                            .then_with(|| {
+                                a.last_tried_mono
+                                    .unwrap_or(0)
+                                    .cmp(&b.last_tried_mono.unwrap_or(0))
+                            })
+                            .then_with(|| b.last_seen_wall.cmp(&a.last_seen_wall))
+                    }
+                    _ => a.slow_until_mono.cmp(&b.slow_until_mono),
                 })
-                .then_with(|| {
-                    let a_v6 = matches!(a_addr.ip(), IpAddr::V6(_));
-                    let b_v6 = matches!(b_addr.ip(), IpAddr::V6(_));
-                    a_v6.cmp(&b_v6)
-                })
-                .then_with(|| b.last_seen_wall.cmp(&a.last_seen_wall))
                 .then_with(|| a_addr.cmp(b_addr))
         });
         let mut chosen = Vec::with_capacity(max_candidates);
@@ -551,6 +597,44 @@ impl PeerPool {
             );
         }
         chosen
+    }
+
+    pub(crate) fn record_throughput(&mut self, addr: SocketAddr, bps: u64) {
+        if let Some(rec) = self.known.get_mut(&addr) {
+            rec.ewma_bps = if rec.ewma_bps == 0 {
+                bps
+            } else {
+                (rec.ewma_bps.saturating_mul(3).saturating_add(bps)) / 4
+            };
+        }
+    }
+
+    /// Places a slow peer on an in-memory cooldown without banning or inflating
+    /// transport failures so untried peers are explored before retrying it.
+    pub(crate) fn record_slow(&mut self, addr: SocketAddr, now_mono: u64, bps: u64) {
+        if let Some(rec) = self.known.get_mut(&addr) {
+            rec.ewma_bps = bps;
+            rec.slow_until_mono = now_mono.saturating_add(SLOW_PEER_COOLDOWN_SECS);
+            rec.last_tried_mono = Some(now_mono);
+        }
+    }
+
+    pub(crate) fn untried_eligible_count(
+        &self,
+        now_mono: u64,
+        require_full_history: bool,
+    ) -> usize {
+        self.eligible(now_mono, require_full_history)
+            .into_iter()
+            .filter(|(_, rec)| rec.last_success_mono.is_none() && rec.slow_until_mono <= now_mono)
+            .count()
+    }
+
+    pub(crate) fn can_reseed(&self, now_mono: u64) -> bool {
+        match self.last_reseed_mono {
+            None => true,
+            Some(last) => now_mono.saturating_sub(last) >= DNS_RESEED_COOLDOWN_SECS,
+        }
     }
 
     pub(crate) fn record_success(&mut self, addr: SocketAddr, now_mono: u64, now_wall: u64) {
@@ -1384,6 +1468,90 @@ mod tests {
         assert_eq!(
             AddrSource::Peer(NetGroup::V4([1, 2])),
             AddrSource::Peer(NetGroup::V4([1, 2]))
+        );
+    }
+
+    #[test]
+    fn select_helper_candidates_ranks_proven_fast_then_untried_then_slow_and_cooldown() {
+        let fast = addr("1.1.1.1:8333");
+        let untried = addr("2.2.2.2:8333");
+        let slow_uncooled = addr("3.3.3.3:8333");
+        let slow_cooled = addr("4.4.4.4:8333");
+        let lead = addr("8.8.8.8:8333");
+        let mut pool = pool_with(&[
+            "8.8.8.8:8333",
+            "1.1.1.1:8333",
+            "2.2.2.2:8333",
+            "3.3.3.3:8333",
+            "4.4.4.4:8333",
+        ]);
+        pool.record_success(fast, MONO, WALL);
+        pool.record_throughput(fast, 3 * 1024 * 1024);
+        pool.record_success(slow_uncooled, MONO, WALL);
+        pool.record_throughput(slow_uncooled, 40 * 1024);
+        pool.record_success(slow_cooled, MONO, WALL);
+        pool.record_slow(slow_cooled, MONO, 30 * 1024);
+
+        // With >= 2 existing peers, slow_cooled is skipped during 30-min cooldown,
+        // and untried ranks strictly ahead of slow_uncooled (40 KB/s).
+        let existing = [addr("9.9.9.9:8333"), addr("10.10.10.10:8333")];
+        let got = pool.select_helper_candidates(lead, &existing, MONO + 60, WALL, true, 4);
+        assert_eq!(got, vec![fast, untried, slow_uncooled]);
+        assert!(!pool.is_banned(slow_cooled.ip(), MONO + 60));
+
+        // With < 2 existing peers, slow_cooled remains available as Tier 3 fallback.
+        let got_fallback = pool.select_helper_candidates(lead, &[], MONO + 60, WALL, true, 4);
+        assert_eq!(
+            got_fallback,
+            vec![fast, untried, slow_uncooled, slow_cooled]
+        );
+
+        // After 30-min cooldown expires, slow_cooled moves back to Tier 2.
+        let got_after = pool.select_helper_candidates(
+            lead,
+            &existing,
+            MONO + SLOW_PEER_COOLDOWN_SECS,
+            WALL,
+            true,
+            4,
+        );
+        assert_eq!(got_after, vec![fast, untried, slow_uncooled, slow_cooled]);
+
+        // Lead and exploration selection must rank non-cooldown proven-fast peers ahead
+        // of unmeasured/slow peers even when timestamp and IP orderings conflict.
+        let mut lead_pool = pool_with(&["1.1.1.1:8333", "2.2.2.2:8333", "9.9.9.9:8333"]);
+        let low_cooled = addr("1.1.1.1:8333");
+        let mid_slow = addr("2.2.2.2:8333");
+        let high_fast = addr("9.9.9.9:8333");
+        lead_pool.record_success(low_cooled, MONO, WALL);
+        lead_pool.record_slow(low_cooled, MONO, 30 * 1024);
+        lead_pool.record_success(mid_slow, MONO + 10, WALL);
+        lead_pool.record_throughput(mid_slow, 40 * 1024);
+        lead_pool.record_success(high_fast, MONO + 50, WALL);
+        lead_pool.record_throughput(high_fast, 3 * 1024 * 1024);
+
+        let lead_pick = lead_pool.select_candidates(MONO + 60, WALL, true, 3);
+        assert_eq!(lead_pick, vec![high_fast, mid_slow, low_cooled]);
+
+        // Even with higher throughput, a peer on slow cooldown loses to an off-cooldown peer.
+        let mut cool_pool = pool_with(&["1.1.1.1:8333", "9.9.9.9:8333"]);
+        cool_pool.record_success(low_cooled, MONO, WALL);
+        cool_pool.record_slow(low_cooled, MONO, 3 * 1024 * 1024);
+        cool_pool.record_success(high_fast, MONO + 50, WALL);
+        cool_pool.record_throughput(high_fast, 40 * 1024);
+        assert_eq!(
+            cool_pool.select_candidates(MONO + 60, WALL, true, 2),
+            vec![high_fast, low_cooled]
+        );
+        // Exploration fallback (when all eligible peers are healthy) applies the same order.
+        let other_group = discovery::netgroup("8.8.8.8".parse().unwrap());
+        assert_eq!(
+            lead_pool.select_exploration_candidate(other_group, MONO + 60, WALL, true),
+            Some(high_fast)
+        );
+        assert_eq!(
+            cool_pool.select_exploration_candidate(other_group, MONO + 60, WALL, true),
+            Some(high_fast)
         );
     }
 }
