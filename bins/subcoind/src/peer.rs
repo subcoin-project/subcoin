@@ -278,7 +278,32 @@ impl Peer {
         self.cancel = cancel;
     }
 
-    fn connect_slot(
+    pub(crate) fn connect_tcp(
+        addr: SocketAddr,
+        network: Network,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<TcpStream, PeerError> {
+        let t = |e: String| PeerError::Transport(e);
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(PeerError::Local("cancelled".into()));
+        }
+        if addr.port() == 0 {
+            return Err(t("nonzero port required".into()));
+        }
+        if network == Network::Regtest && !addr.ip().is_loopback() {
+            return Err(t("loopback peer required on regtest".into()));
+        }
+        let stream =
+            TcpStream::connect_timeout(&addr, timeout).map_err(|e| t(format!("connect: {e}")))?;
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(PeerError::Local("cancelled".into()));
+        }
+        Ok(stream)
+    }
+
+    pub(crate) fn handshake_stream(
+        stream: TcpStream,
         addr: SocketAddr,
         height: u32,
         now: u64,
@@ -297,12 +322,6 @@ impl Peer {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(PeerError::Local("cancelled".into()));
         }
-        if addr.port() == 0 {
-            return Err(t("nonzero port required".into()));
-        }
-        if network == Network::Regtest && !addr.ip().is_loopback() {
-            return Err(t("loopback peer required on regtest".into()));
-        }
         let start_height =
             i32::try_from(height).map_err(|_| t("start height overflow".to_string()))?;
         let wall_time = i64::try_from(now).map_err(|_| t("timestamp overflow".to_string()))?;
@@ -312,13 +331,6 @@ impl Peer {
         let deadline = started
             .checked_add(hs_timeout)
             .ok_or_else(|| t("clock overflow".to_string()))?;
-        // Connect before claiming one of the 16 global nonce slots so dead IPs
-        // never consume nonce capacity during connect timeouts.
-        let stream = TcpStream::connect_timeout(&addr, hs_timeout)
-            .map_err(|e| t(format!("connect: {e}")))?;
-        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(PeerError::Local("cancelled".into()));
-        }
         let nonce = crate::nonces::issue().map_err(PeerError::Local)?;
         let _ = stream.set_nodelay(true);
         let id = PeerId(slot as u64 + 1);
@@ -407,6 +419,21 @@ impl Peer {
                 .map_err(PeerError::Transport)?;
         }
         Ok(peer)
+    }
+
+    fn connect_slot(
+        addr: SocketAddr,
+        height: u32,
+        now: u64,
+        locator: HeaderLocator,
+        network: Network,
+        opts: ConnectOpts,
+    ) -> Result<Self, PeerError> {
+        let hs_timeout = opts
+            .connect_timeout
+            .unwrap_or_else(|| Duration::from_secs(HANDSHAKE_TIMEOUT_SECS));
+        let stream = Self::connect_tcp(addr, network, hs_timeout, opts.cancel.as_deref())?;
+        Self::handshake_stream(stream, addr, height, now, locator, network, opts)
     }
 
     pub(crate) fn take_learned_addrs(&mut self) -> Vec<subcoin_p2p::addr::AddrEntry> {
