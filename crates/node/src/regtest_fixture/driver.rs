@@ -215,6 +215,7 @@ impl Driver {
                     Write::Prune(_)
                     | Write::ReserveExtension(_)
                     | Write::Extend(_)
+                    | Write::ExtendBatch(_)
                     | Write::AdvanceBranch(_) => {
                         return Err("unexpected native permit".into());
                     }
@@ -441,7 +442,9 @@ impl Driver {
                     (Phase::Writer(t), sc::Event::Durable(r)) if t == &r.ticket => {
                         match &r.result {
                             sc::ResultKind::Reserved => "reserved",
-                            sc::ResultKind::Terminal(_) => "durable",
+                            sc::ResultKind::Terminal(_) | sc::ResultKind::TerminalBatch(_) => {
+                                "durable"
+                            }
                             sc::ResultKind::RolledBack => "rolled-back",
                         }
                     }

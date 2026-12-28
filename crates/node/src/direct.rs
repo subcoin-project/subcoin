@@ -6,7 +6,7 @@ use crate::{NodeError, Result, btc, db, sc};
 use std::{path::Path, sync::Arc};
 use subcoin_crypto::ScriptVerifier;
 
-pub use pool::{Checked, Snapshot, SnapshotResult, Validation};
+pub use pool::{BatchValidation, Checked, CheckedBatch, Snapshot, SnapshotResult, Validation};
 pub use sc::{
     Fault,
     native_query::{Answer, Query, ReadFailure, Value},
@@ -40,6 +40,15 @@ pub(crate) enum ReadErr {
     Local(String),
     Host(String),
     Busy(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchAdmission {
+    pub committed: Vec<sc::Outcome>,
+    pub failed: Option<(usize, Admission<()>)>,
+    /// Uncommitted raw block bodies returned when `failed` is `Admission::Busy`,
+    /// allowing callers to retry without cloning raw payloads up front.
+    pub uncommitted_raws: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -717,22 +726,28 @@ impl Replay {
 
     pub fn prune_step(&mut self) -> Result<PruneStep> {
         let (tip, generation) = self.position()?;
-        if !self
+        let coins_h = self
             .store
-            .coins_synced()
-            .map_err(|e| self.fence(format!("prune coins_synced: {e}")))?
-        {
-            match self.store.checkpoint_coins() {
-                Ok(()) => {}
-                Err(db::StoreError::Fault(Fault::Busy)) => return Ok(PruneStep::Deferred),
-                Err(e) => return Err(self.fence(format!("prune pre-flush: {e}"))),
-            }
-        }
+            .coins_height()
+            .map_err(|e| self.fence(format!("prune coins_height: {e}")))?;
         let floor = match self.store.prune_floor(tip, generation) {
             Ok(floor) => floor,
             Err(db::StoreError::Fault(Fault::Busy)) => return Ok(PruneStep::Deferred),
             Err(e) => return Err(self.fence(format!("prune floor: {e}"))),
         };
+        if floor > 0 && floor >= sc::retention::oldest_required(tip.height) {
+            return Ok(PruneStep::Idle);
+        }
+        let Some(window) =
+            sc::prune::plan(tip.height, floor, 0, true).map_err(|_| self.fence("prune plan"))?
+        else {
+            return Ok(PruneStep::Idle);
+        };
+        // Never force a full CoinCache checkpoint just to prune; wait until
+        // `coins_height` naturally catches up or caller explicitly flushes.
+        if window.last > coins_h {
+            return Ok(PruneStep::Deferred);
+        }
         let reserve = match self.direct.propose_prune(&self.crypto, floor) {
             Ok(Some(reserve)) => reserve,
             Ok(None) => return Ok(PruneStep::Idle),
@@ -767,6 +782,263 @@ impl Replay {
             return Err("admission: expected direct child".into());
         }
         self.admit(raw, now)
+    }
+
+    /// Validates and commits a contiguous direct-tip batch of `1..=MAX_DIRECT_BATCH_BLOCKS`
+    /// blocks in one cross-block verification pass and one atomic `ExtendBatch` commit.
+    pub fn connect_batch(&mut self, raws: Vec<Vec<u8>>, now: u64) -> Result<Vec<sc::Outcome>> {
+        let res = self.try_admit_batch(raws, now)?;
+        if let Some((idx, fail)) = res.failed {
+            return Err(format!("batch block {idx}: {:?}", fail).into());
+        }
+        Ok(res.committed)
+    }
+
+    pub fn try_admit_batch(&mut self, raws: Vec<Vec<u8>>, now: u64) -> Result<BatchAdmission> {
+        if raws.is_empty() {
+            return Ok(BatchAdmission {
+                committed: Vec::new(),
+                failed: None,
+                uncommitted_raws: Vec::new(),
+            });
+        }
+        let job = self.prepare_batch(raws, now)?;
+        let checked = job.verify(&self.crypto);
+        self.publish_batch(checked)
+    }
+
+    pub fn prepare_batch(&mut self, raws: Vec<Vec<u8>>, now: u64) -> Result<BatchValidation> {
+        let (_, generation) = self.position()?;
+        generation
+            .checked_add(u64::try_from(raws.len()).map_err(|_| self.fence("batch-overflow"))?)
+            .ok_or_else(|| self.fence("generation-overflow"))?;
+        let anchor = self
+            .direct
+            .issue(now)
+            .map_err(|e| format!("issue: {e:?}"))?;
+        if anchor.boot != self.boot || anchor.generation != generation {
+            return Err(self.fence("anchor-mismatch"));
+        }
+        Ok(BatchValidation {
+            store: self.store.clone(),
+            anchor,
+            lineage: self.direct.parent().clone(),
+            raws,
+        })
+    }
+
+    pub fn publish_batch(&mut self, checked: CheckedBatch) -> Result<BatchAdmission> {
+        let (prev_tip, prev_gen) = self.position()?;
+        let CheckedBatch {
+            job,
+            extensions,
+            failed,
+        } = checked;
+        let BatchValidation {
+            store,
+            anchor,
+            lineage,
+            raws,
+        } = job;
+        if !Arc::ptr_eq(&self.store, &store)
+            || lineage != *self.direct.parent()
+            || anchor.generation != prev_gen
+            || anchor.boot != self.boot
+        {
+            return Err("wrong batch validation owner or generation".into());
+        }
+        self.fenced = true;
+
+        let map_failed = |f: Option<(usize, ReadErr)>| -> Result<Option<(usize, Admission<()>)>> {
+            match f {
+                None => Ok(None),
+                Some((idx, ReadErr::Local(err))) => Ok(Some((idx, Admission::Refused(err)))),
+                Some((idx, ReadErr::Busy(err))) => Ok(Some((idx, Admission::Busy(err)))),
+                Some((_, ReadErr::Host(err))) => Err(NodeError::Fenced(err)),
+            }
+        };
+
+        if extensions.is_empty() {
+            self.direct
+                .abandon(anchor)
+                .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+            let mapped = match map_failed(failed) {
+                Ok(m) => m,
+                Err(e) => return Err(self.fence(e.to_string())),
+            };
+            let uncommitted_raws = if matches!(mapped, Some((_, Admission::Busy(_)))) {
+                raws
+            } else {
+                Vec::new()
+            };
+            self.fenced = false;
+            return Ok(BatchAdmission {
+                committed: Vec::new(),
+                failed: mapped,
+                uncommitted_raws,
+            });
+        }
+
+        match self.store.wal_at_ceiling() {
+            Ok(true) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(BatchAdmission {
+                    committed: Vec::new(),
+                    failed: Some((
+                        0,
+                        Admission::Busy("storage busy: WAL checkpoint pending".into()),
+                    )),
+                    uncommitted_raws: raws,
+                });
+            }
+            Ok(false) => {}
+            Err(db::StoreError::Fault(Fault::Expired | Fault::Busy)) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(BatchAdmission {
+                    committed: Vec::new(),
+                    failed: Some((0, Admission::Busy("storage busy".into()))),
+                    uncommitted_raws: raws,
+                });
+            }
+            Err(e) => {
+                let _ = self.direct.abandon(anchor);
+                return Err(self.fence(format!("wal ceiling: {e}")));
+            }
+        }
+
+        let valid_len = extensions.len();
+        let next_gen = prev_gen
+            .checked_add(u64::try_from(valid_len).map_err(|_| self.fence("batch-overflow"))?)
+            .ok_or_else(|| self.fence("generation-overflow"))?;
+        let final_tip = extensions
+            .last()
+            .ok_or_else(|| self.fence("empty-batch"))?
+            .next()
+            .tip();
+        let est_dirty_bytes = extensions.iter().fold(0usize, |acc, ext| {
+            acc.saturating_add(db::Store::estimate_changes_bytes(ext.changes()))
+        });
+        match self
+            .store
+            .ensure_cache_headroom(est_dirty_bytes, final_tip.height)
+        {
+            Ok(()) => {}
+            Err(db::StoreError::Fault(Fault::Busy | Fault::Expired)) => {
+                self.direct
+                    .abandon(anchor)
+                    .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                self.fenced = false;
+                return Ok(BatchAdmission {
+                    committed: Vec::new(),
+                    failed: Some((
+                        0,
+                        Admission::Busy("storage busy: checkpoint pending".into()),
+                    )),
+                    uncommitted_raws: raws,
+                });
+            }
+            Err(e) => {
+                let _ = self.direct.abandon(anchor);
+                return Err(self.fence(format!("cache preflight: {e}")));
+            }
+        }
+        let mut raws_iter = raws.into_iter();
+        let entries: Vec<(Vec<u8>, sc::extension::Extension)> =
+            raws_iter.by_ref().take(valid_len).zip(extensions).collect();
+        let tail_raws: Vec<Vec<u8>> = raws_iter.collect();
+
+        let reserve = self
+            .direct
+            .propose_batch(&self.crypto, entries)
+            .map_err(|e| self.fence(format!("propose_batch: {e:?}")))?;
+        let t1 = reserve.ticket();
+        if !matches!(reserve, sc::Write::ReserveExtension(_))
+            || t1.boot != self.boot
+            || t1.dispatch == 0
+            || t1.request.generation != prev_gen
+            || t1.request.base != prev_tip
+        {
+            return Err(self.fence("reserve-batch-mismatch"));
+        }
+        let r1 = self.persist(reserve)?;
+        let extend = match &r1.result {
+            sc::ResultKind::Reserved => match self.direct.durable(&self.crypto, r1) {
+                Ok(sc::Effect::Persist(w)) if matches!(&*w, sc::Write::ExtendBatch(_)) => *w,
+                Ok(_) => return Err(self.fence("expected-extend-batch")),
+                Err(e) => return Err(self.fence(format!("durable-reserve-batch: {e:?}"))),
+            },
+            sc::ResultKind::RolledBack => {
+                let _ = self.direct.durable(&self.crypto, r1);
+                return Err(self.fence("reserve-batch-rolled-back"));
+            }
+            sc::ResultKind::Terminal(_) | sc::ResultKind::TerminalBatch(_) => {
+                return Err(self.fence("unexpected-reserve-batch-terminal"));
+            }
+        };
+        let t2 = extend.ticket();
+        if t2.boot != self.boot || t2.dispatch <= t1.dispatch || t2.request != t1.request {
+            return Err(self.fence("extend-batch-write-mismatch"));
+        }
+        let r2 = match self.store.persist(extend) {
+            Ok(receipt) if receipt.ticket == t2 => receipt,
+            Ok(_) => return Err(self.fence("extend-batch-ticket-mismatch")),
+            Err(db::StoreError::RolledBack(cause)) => {
+                let rollback = sc::Receipt {
+                    ticket: t2,
+                    result: sc::ResultKind::RolledBack,
+                };
+                return self
+                    .cancel_and_fence(rollback, t2, prev_gen, prev_tip)
+                    .map(|_| unreachable!("cancel_and_fence always returns Err"))
+                    .map_err(|e| NodeError::Fenced(format!("{e}: {cause}")));
+            }
+            Err(e) => return Err(self.fence(format!("persist-batch: {e}"))),
+        };
+        match &r2.result {
+            sc::ResultKind::TerminalBatch(outcomes)
+                if outcomes.len() == valid_len
+                    && outcomes
+                        .last()
+                        .is_some_and(|o| o.generation == next_gen && o.tip == final_tip) => {}
+            sc::ResultKind::RolledBack => {
+                return self
+                    .cancel_and_fence(r2, t2, prev_gen, prev_tip)
+                    .map(|_| unreachable!("cancel_and_fence always returns Err"));
+            }
+            _ => return Err(self.fence("unexpected-extend-batch-receipt")),
+        }
+        let committed = match self.direct.durable(&self.crypto, r2) {
+            Ok(sc::Effect::Reply(sc::Reply::CommittedBatch(outcomes)))
+                if outcomes.len() == valid_len
+                    && self.direct.generation() == next_gen
+                    && self.direct.parent().tip() == final_tip =>
+            {
+                outcomes
+            }
+            Ok(_) => return Err(self.fence("unexpected-extend-batch-effect")),
+            Err(e) => return Err(self.fence(format!("durable-extend-batch: {e:?}"))),
+        };
+        let mapped = match map_failed(failed) {
+            Ok(m) => m,
+            Err(e) => return Err(self.fence(e.to_string())),
+        };
+        let uncommitted_raws = if matches!(mapped, Some((_, Admission::Busy(_)))) {
+            tail_raws
+        } else {
+            Vec::new()
+        };
+        self.fenced = false;
+        Ok(BatchAdmission {
+            committed,
+            failed: mapped,
+            uncommitted_raws,
+        })
     }
 
     pub fn admit(&mut self, raw: Vec<u8>, now: u64) -> Result<sc::Outcome> {
@@ -906,6 +1178,25 @@ impl Replay {
                     }
                 }
             }
+        } else {
+            let est_bytes = db::Store::estimate_changes_bytes(ext.changes());
+            match self
+                .store
+                .ensure_cache_headroom(est_bytes, child_tip.height)
+            {
+                Ok(()) => {}
+                Err(db::StoreError::Fault(Fault::Busy | Fault::Expired)) => {
+                    self.direct
+                        .abandon(anchor)
+                        .map_err(|e| self.fence(format!("abandon: {e:?}")))?;
+                    self.fenced = false;
+                    return Ok(Admission::Busy("storage busy: checkpoint pending".into()));
+                }
+                Err(e) => {
+                    let _ = self.direct.abandon(anchor);
+                    return Err(self.fence(format!("cache preflight: {e}")));
+                }
+            }
         }
         let mut reserve = self
             .direct
@@ -949,7 +1240,9 @@ impl Replay {
                 let _ = self.direct.durable(&self.crypto, r1);
                 return Err(self.fence("reserve-rolled-back"));
             }
-            sc::ResultKind::Terminal(_) => return Err(self.fence("unexpected-reserve-terminal")),
+            sc::ResultKind::Terminal(_) | sc::ResultKind::TerminalBatch(_) => {
+                return Err(self.fence("unexpected-reserve-terminal"));
+            }
         };
         let t2 = extend.ticket();
         if t2.boot != self.boot || t2.dispatch <= t1.dispatch || t2.request != t1.request {

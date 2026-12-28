@@ -87,6 +87,13 @@ pub(crate) fn execute(
                 }
             })?
         }
+        sc::Write::ExtendBatch(p) => {
+            check_kind(req.kind, sc::Kind::Apply)?;
+            check_current(req, m)?;
+            terminal_batch(db, m, req, || {
+                crate::append::publish_batch(db, segs, m, p.payload(), !skip_coins)
+            })?
+        }
         _ if m.network.is_some() && !matches!(write, sc::Write::Cancel(_)) => {
             return Err(sc::Fault::Unsupported.into());
         }
@@ -242,6 +249,80 @@ where
     require(updated == 1)?;
 
     Ok(sc::ResultKind::Terminal(Box::new(outcome)))
+}
+
+fn terminal_batch<F>(
+    db: &Connection,
+    m: Meta,
+    req: sc::Request,
+    apply_payload: F,
+) -> Result<sc::ResultKind>
+where
+    F: FnOnce() -> Result<Vec<sc::Outcome>>,
+{
+    let Some(pending) = crate::recover::read_pending(db)? else {
+        return Err(sc::Fault::Conflict.into());
+    };
+    if pending != req {
+        return Err(sc::Fault::Conflict.into());
+    }
+    require(pending.sequence == m.seq)?;
+    require(m.seq > m.retired)?;
+    let unretired = m.seq - m.retired;
+    require(unretired <= MAX_OUTCOMES + 1)?;
+
+    let outcomes = apply_payload()?;
+    require(!outcomes.is_empty())?;
+    let last = outcomes.last().ok_or(sc::Fault::Corrupt)?;
+    let final_seq = last.request.sequence;
+    let final_gen = last.generation;
+    let final_tip = last.tip;
+    let new_retired = final_seq.saturating_sub(MAX_OUTCOMES);
+    require(new_retired >= m.retired)?;
+
+    {
+        let mut ins_out =
+            db.prepare_cached("INSERT INTO outcomes (seq, result) VALUES (?1, ?2)")?;
+        for outcome in &outcomes {
+            let raw_seq = outcome.request.sequence.to_be_bytes();
+            let raw_out = encode_outcome(outcome)?;
+            require(ins_out.execute(params![raw_seq.as_slice(), raw_out.as_slice()])? == 1)?;
+        }
+    }
+
+    require(
+        db.prepare_cached("DELETE FROM pending WHERE id = 1")?
+            .execute([])?
+            == 1,
+    )?;
+
+    if new_retired > m.retired {
+        let expected_del =
+            usize::try_from(new_retired - m.retired).map_err(|_| sc::Fault::Overflow)?;
+        let raw_retired = new_retired.to_be_bytes();
+        let deleted = db
+            .prepare_cached("DELETE FROM outcomes WHERE seq <= ?1")?
+            .execute([raw_retired.as_slice()])?;
+        require(deleted == expected_del)?;
+    }
+
+    let raw_seq = final_seq.to_be_bytes();
+    let raw_gen = final_gen.to_be_bytes();
+    let raw_tip = encode_tip(&final_tip)?;
+    let raw_retired = new_retired.to_be_bytes();
+    require(
+        db.prepare_cached(
+            "UPDATE meta SET seq = ?1, generation = ?2, tip = ?3, retired = ?4 WHERE id = 1",
+        )?
+        .execute(params![
+            raw_seq.as_slice(),
+            raw_gen.as_slice(),
+            raw_tip.as_slice(),
+            raw_retired.as_slice(),
+        ])? == 1,
+    )?;
+
+    Ok(sc::ResultKind::TerminalBatch(outcomes))
 }
 
 fn check_reservable_kind(kind: sc::Kind) -> Result<()> {

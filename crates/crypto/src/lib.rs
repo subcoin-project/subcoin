@@ -164,6 +164,14 @@ impl ScriptCrypto for ScriptVerifier {
             return Ok(());
         }
         let workers = count.min(max_workers);
+        // Chunk size 4 amortizes atomic counter contention on high-core-count CPUs
+        // when batches are large; fall back to chunk 1 for small counts so every
+        // worker stays busy.
+        let chunk = if count >= workers.saturating_mul(8) {
+            4
+        } else {
+            1
+        };
         let next = AtomicUsize::new(0);
         let first_err = AtomicUsize::new(usize::MAX);
         let err_slot: Mutex<Option<(usize, Error)>> = Mutex::new(None);
@@ -171,17 +179,23 @@ impl ScriptCrypto for ScriptVerifier {
             for _ in 0..workers {
                 s.spawn(|| {
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= count || i >= first_err.load(Ordering::Acquire) {
+                        let start = next.fetch_add(chunk, Ordering::Relaxed);
+                        if start >= count || start >= first_err.load(Ordering::Acquire) {
                             break;
                         }
-                        if let Err(err) = check(i) {
-                            first_err.fetch_min(i, Ordering::AcqRel);
-                            let mut guard = err_slot.lock().unwrap_or_else(|p| p.into_inner());
-                            if guard.as_ref().is_none_or(|(prev, _)| i < *prev) {
-                                *guard = Some((i, err));
+                        let end = start.saturating_add(chunk).min(count);
+                        for i in start..end {
+                            if i >= first_err.load(Ordering::Acquire) {
+                                return;
                             }
-                            break;
+                            if let Err(err) = check(i) {
+                                first_err.fetch_min(i, Ordering::AcqRel);
+                                let mut guard = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                                if guard.as_ref().is_none_or(|(prev, _)| i < *prev) {
+                                    *guard = Some((i, err));
+                                }
+                                return;
+                            }
                         }
                     }
                 });
@@ -195,7 +209,7 @@ impl ScriptCrypto for ScriptVerifier {
 }
 
 const MAX_SCRIPT_WORKERS: usize = 30;
-const DEFAULT_MAX_SCRIPT_WORKERS: usize = 24;
+const DEFAULT_MAX_SCRIPT_WORKERS: usize = 28;
 
 fn parse_script_workers(raw: Option<&str>, default: usize) -> usize {
     raw.and_then(|v| v.parse::<usize>().ok())
@@ -205,7 +219,7 @@ fn parse_script_workers(raw: Option<&str>, default: usize) -> usize {
 
 fn script_worker_limit() -> usize {
     let default = std::thread::available_parallelism()
-        .map_or(16, |n| n.get())
+        .map_or(16, |n| n.get().saturating_sub(2).max(1))
         .clamp(1, DEFAULT_MAX_SCRIPT_WORKERS);
     let raw = std::env::var("SUBCOIN_SCRIPT_THREADS").ok();
     parse_script_workers(raw.as_deref(), default)

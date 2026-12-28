@@ -319,6 +319,38 @@ impl ValidationHandle {
     }
 }
 
+/// Read-only snapshot pinned at `(tip, generation)` for direct batch validation,
+/// serving UTXO lookups from `CoinCache` with SQLite fallback and ancestor MTPs
+/// from `active` without pre-sorting a readset.
+pub struct DirectReadPin {
+    pin: Pin,
+}
+
+impl DirectReadPin {
+    pub fn coin(&self, key: &btc::OutPoint) -> Result<Option<btc::Coin>> {
+        self.pin.check()?;
+        self.pin.read_coin(key)
+    }
+
+    pub fn mtp(&self, height: u32) -> Result<u32> {
+        self.pin.check()?;
+        if height > self.pin.meta.tip.height {
+            return Err(sc::Fault::Unavailable.into());
+        }
+        let mtp: i64 = self
+            .pin
+            .db()
+            .prepare_cached("SELECT mtp FROM active WHERE height = ?1")?
+            .query_row([i64::from(height)], |r| r.get(0))?;
+        u32::try_from(mtp).map_err(|_| sc::Fault::Corrupt.into())
+    }
+
+    pub fn finish(self) -> Result<()> {
+        self.pin.release()?;
+        self.pin.check()
+    }
+}
+
 /// Coins and ancestor times for one block share a single WAL snapshot.
 pub struct BranchReads {
     pin: Pin,
@@ -326,6 +358,16 @@ pub struct BranchReads {
     read_coins: bool,
 }
 impl Store {
+    pub fn pin_direct(&self, tip: sc::Tip, generation: u64) -> Result<DirectReadPin> {
+        require(self.network.is_some())?;
+        let pin = self.snapshot(true)?;
+        if pin.meta.tip != tip || pin.meta.generation != generation {
+            let _ = pin.release();
+            return Err(sc::Fault::Stale.into());
+        }
+        Ok(DirectReadPin { pin })
+    }
+
     pub fn has_block(&self, tip: sc::Tip, generation: u64, hash: btc::Hash) -> Result<bool> {
         self.gate.writer(|| {
             let db = self.writer.lock().map_err(|_| StoreError::Uncertain)?;

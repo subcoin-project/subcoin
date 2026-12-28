@@ -34,6 +34,7 @@ pub enum Reply {
     Unsupported(&'static str),
     Failed(Fault),
     Committed(Outcome),
+    CommittedBatch(Vec<Outcome>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,7 @@ pub struct Ticket {
 pub enum ResultKind {
     Reserved,
     Terminal(Box<Outcome>),
+    TerminalBatch(Vec<Outcome>),
     RolledBack,
 }
 
@@ -124,6 +126,7 @@ pub enum Write {
     Reserve(ReservePermit),
     ReserveExtension(Permit<subcoin_consensus::flags::Network>),
     Extend(Permit<crate::append::Append>),
+    ExtendBatch(Permit<crate::append::AppendBatch>),
     AdvanceBranch(Permit<crate::staging::Batch>),
     Prune(Permit<crate::prune::Window>),
     Apply(CommitPermit),
@@ -137,6 +140,7 @@ impl Write {
             Self::Reserve(p) => p.ticket,
             Self::ReserveExtension(p) => p.ticket,
             Self::Extend(p) => p.ticket,
+            Self::ExtendBatch(p) => p.ticket,
             Self::AdvanceBranch(p) => p.ticket,
             Self::Prune(p) => p.ticket,
             Self::Apply(p) => p.ticket,

@@ -19,6 +19,7 @@ pub(crate) fn publish(db: &Connection, m: Meta, write: &sc::Write) -> Result<(u6
         | sc::Write::Reserve(_)
         | sc::Write::AdvanceBranch(_)
         | sc::Write::Extend(_)
+        | sc::Write::ExtendBatch(_)
         | sc::Write::ReserveExtension(_) => Err(sc::Fault::Corrupt.into()),
     }
 }

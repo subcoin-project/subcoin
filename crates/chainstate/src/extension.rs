@@ -223,6 +223,168 @@ impl Extension {
     }
 }
 
+/// Result of pure cross-block direct-extension validation: valid prefix `Extension`s
+/// plus the first failing block index and error (if any).
+#[derive(Debug)]
+pub struct BatchExtension {
+    pub extensions: Vec<Extension>,
+    pub failed: Option<(usize, PrecheckError)>,
+}
+
+/// Validates a contiguous slice of raw blocks directly extending `parent` using a
+/// single cross-block parallel script verification pass (`native::validate_batch_checked`).
+pub fn validate_batch<C: ScriptCrypto + Sync, V: native::UtxoView>(
+    crypto: &C,
+    parent: &Lineage,
+    anchor: Anchor,
+    raws: &[&[u8]],
+    view: &V,
+) -> Result<BatchExtension, PrecheckError> {
+    if !anchor.valid() {
+        return Err(PrecheckError::Unsupported("invalid-anchor"));
+    }
+    if raws.is_empty() {
+        return Ok(BatchExtension {
+            extensions: Vec::new(),
+            failed: None,
+        });
+    }
+    let network = parent.context(anchor.now).network;
+    let mut prechecked: Vec<Result<(Block<'_>, Hash), PrecheckError>> =
+        Vec::with_capacity(raws.len());
+    for raw in raws {
+        match Block::check(crypto, raw, network) {
+            Ok(b) => prechecked.push(Ok((b, crypto.sha256d(raw)))),
+            Err(e) => {
+                prechecked.push(Err(e));
+                break;
+            }
+        }
+    }
+    validate_batch_prechecked(crypto, parent, anchor, prechecked, view)
+}
+
+/// Pre-scanned direct-extension batch holding lineage metadata and view-free
+/// script jobs so callers can release storage snapshots before script checks.
+pub struct PreparedBatchExtension<'a> {
+    anchor: Anchor,
+    parsed: Vec<(Hash, Lineage, Lineage, Hash)>,
+    precheck_fail: Option<(usize, PrecheckError)>,
+    prepared: native::PreparedBatch<'a>,
+}
+
+/// Scans a prechecked batch against `view` without running scripts, returning
+/// a view-free [`PreparedBatchExtension`] whose scripts can be verified after
+/// releasing the read snapshot.
+pub fn prepare_batch_prechecked<'a, C: ScriptCrypto, V: native::UtxoView>(
+    crypto: &C,
+    parent: &Lineage,
+    anchor: Anchor,
+    prechecked: &'a [Result<(Block<'a>, Hash), PrecheckError>],
+    view: &V,
+) -> Result<PreparedBatchExtension<'a>, PrecheckError> {
+    if !anchor.valid() {
+        return Err(PrecheckError::Unsupported("invalid-anchor"));
+    }
+    let mut parsed_meta: Vec<(Hash, Lineage, Lineage, Hash)> = Vec::with_capacity(prechecked.len());
+    let mut batch_blocks: Vec<native::BatchBlock<'a>> = Vec::with_capacity(prechecked.len());
+    let mut cur_lineage = parent.clone();
+    let mut precheck_fail: Option<(usize, PrecheckError)> = None;
+
+    for (idx, item) in prechecked.iter().enumerate() {
+        let (block, digest) = match item {
+            Ok((b, d)) => (b, *d),
+            Err(e) => {
+                precheck_fail = Some((idx, *e));
+                break;
+            }
+        };
+        let next = match cur_lineage.advance(crypto, block.header(), anchor.now) {
+            Ok(n) => n,
+            Err(e) => {
+                precheck_fail = Some((idx, e));
+                break;
+            }
+        };
+        if next.tip().hash != block.hash() {
+            precheck_fail = Some((idx, PrecheckError::Unsupported("header-hash-mismatch")));
+            break;
+        }
+        let prev_lineage = cur_lineage;
+        let ctx = prev_lineage.context(anchor.now);
+        cur_lineage = next.clone();
+        parsed_meta.push((block.hash(), prev_lineage, next, digest));
+        batch_blocks.push(native::BatchBlock { block, ctx });
+    }
+
+    let prepared = native::prepare_batch_checked(crypto, &batch_blocks, view);
+    Ok(PreparedBatchExtension {
+        anchor,
+        parsed: parsed_meta,
+        precheck_fail,
+        prepared,
+    })
+}
+
+impl<'a> PreparedBatchExtension<'a> {
+    pub fn verify_scripts<C: ScriptCrypto + Sync>(self, crypto: &C) -> BatchExtension {
+        let validated = self.prepared.verify_scripts(crypto);
+        let mut extensions = Vec::with_capacity(validated.transitions.len());
+        for (idx, tx) in validated.transitions.into_iter().enumerate() {
+            let (block_hash, prev_lineage, next, digest) = &self.parsed[idx];
+            let parent_tip = prev_lineage.tip();
+            let ctx = prev_lineage.context(self.anchor.now);
+            let (ntip, nctx) = (next.tip(), next.context(self.anchor.now));
+            if tx.hash != *block_hash
+                || ntip.hash != tx.hash
+                || parent_tip.height.checked_add(1) != Some(ntip.height)
+                || add_work(parent_tip.work, tx.work) != Some(ntip.work)
+                || nctx.network != ctx.network
+                || nctx.parent_hash != ntip.hash
+                || nctx.parent_height != ntip.height
+            {
+                return BatchExtension {
+                    extensions,
+                    failed: Some((idx, PrecheckError::Unsupported("validation-mismatch"))),
+                };
+            }
+            extensions.push(Extension {
+                anchor: self.anchor,
+                parent: parent_tip,
+                next: next.clone(),
+                digest: *digest,
+                changes: tx.changes,
+                overwrite: tx.overwrite,
+            });
+        }
+
+        let failed = validated.failed.or(self.precheck_fail);
+        BatchExtension { extensions, failed }
+    }
+}
+
+/// Validates a contiguous batch whose blocks were already `Block::check`-verified
+/// (e.g. in parallel across worker threads) along with their raw `sha256d` digests.
+pub fn validate_batch_prechecked<'a, C: ScriptCrypto + Sync, V: native::UtxoView>(
+    crypto: &C,
+    parent: &Lineage,
+    anchor: Anchor,
+    prechecked: Vec<Result<(Block<'a>, Hash), PrecheckError>>,
+    view: &V,
+) -> Result<BatchExtension, PrecheckError> {
+    if !anchor.valid() {
+        return Err(PrecheckError::Unsupported("invalid-anchor"));
+    }
+    if prechecked.is_empty() {
+        return Ok(BatchExtension {
+            extensions: Vec::new(),
+            failed: None,
+        });
+    }
+    let prepared = prepare_batch_prechecked(crypto, parent, anchor, &prechecked, view)?;
+    Ok(prepared.verify_scripts(crypto))
+}
+
 fn req_id(anchor: Anchor, parent: &Lineage, digest: Hash, step: Step) -> RequestId {
     RequestId {
         anchor,

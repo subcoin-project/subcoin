@@ -191,14 +191,46 @@ pub fn replay_with_time(
                 .and_then(|d| d.sync_all())
                 .map_err(|e| e.to_string())?;
         }
-        cursor += 1;
-        let raw = index.read(cursor, &mut src)?;
-        let outcome = r
-            .connect(raw, now)
-            .map_err(|e| format!("block {cursor}: {e}"))?;
-        let next = position(&r, &mut index, cursor)?;
-        event(&mut log, sc::Kind::Apply, tip, next, outcome)?;
-        tip = next;
+        let mut batch_raws = Vec::new();
+        let mut batch_bytes = 0usize;
+        while cursor < last && batch_raws.len() < sc::append::MAX_DIRECT_BATCH_BLOCKS {
+            if !batch_raws.is_empty() && cuts::checkpoint(cursor, last) {
+                break;
+            }
+            let next_h = cursor + 1;
+            let raw = index.read(next_h, &mut src)?;
+            let len = raw.len();
+            if !batch_raws.is_empty() && batch_bytes + len > sc::append::MAX_DIRECT_BATCH_BYTES {
+                // Process accumulated batch first, then handle `raw` in the next batch.
+                let outcomes = r
+                    .connect_batch(batch_raws, now)
+                    .map_err(|e| format!("batch ending at {cursor}: {e}"))?;
+                for outcome in outcomes {
+                    let next = outcome.tip;
+                    event(&mut log, sc::Kind::Apply, tip, next, outcome)?;
+                    tip = next;
+                }
+                batch_raws = Vec::new();
+                batch_bytes = 0;
+            }
+            cursor = next_h;
+            batch_bytes += len;
+            batch_raws.push(raw);
+            if cuts::checkpoint(cursor, last) {
+                break;
+            }
+        }
+        if !batch_raws.is_empty() {
+            let outcomes = r
+                .connect_batch(batch_raws, now)
+                .map_err(|e| format!("batch ending at {cursor}: {e}"))?;
+            for outcome in outcomes {
+                let next = outcome.tip;
+                event(&mut log, sc::Kind::Apply, tip, next, outcome)?;
+                tip = next;
+            }
+            let _ = position(&r, &mut index, cursor)?;
+        }
     }
     if src.read(&mut [0u8]).map_err(|e| e.to_string())? != 0 {
         return Err("trailing archive bytes".into());

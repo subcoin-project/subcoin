@@ -12,6 +12,8 @@ use crate::{
 
 const MIN_RAW_LEN: usize = 81;
 const MAX_RAW_LEN: usize = 4_000_000;
+pub const MAX_DIRECT_BATCH_BLOCKS: usize = 256;
+pub const MAX_DIRECT_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const COMMIT_DOMAIN: &[u8] = b"subcoin/v31/direct-extend/1\0";
 const PRUNE_DOMAIN: &[u8] = b"subcoin/v31/direct-prune/1\0";
 
@@ -72,6 +74,23 @@ pub struct Append {
     pub lineage_ctx: [u8; crate::lineage::CONTEXT_BYTES],
 }
 
+#[derive(Debug)]
+pub struct BatchItem {
+    pub request: Request,
+    pub tip: Tip,
+    pub raw: Vec<u8>,
+    pub changes: Vec<Change>,
+    pub overwrite: bool,
+    pub mtp: u32,
+    pub lineage_ctx: [u8; crate::lineage::CONTEXT_BYTES],
+}
+
+#[derive(Debug)]
+pub struct AppendBatch {
+    pub network: Network,
+    pub items: Vec<BatchItem>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Reserving,
@@ -81,6 +100,7 @@ enum Phase {
 
 enum Pending {
     Extend(Box<Append>),
+    ExtendBatch(Box<AppendBatch>),
     Prune(crate::prune::Window),
 }
 
@@ -89,6 +109,7 @@ struct Flight {
     phase: Phase,
     payload: Option<Pending>,
     next: Option<Lineage>,
+    batch_expected: Option<Vec<Outcome>>,
 }
 
 pub struct Direct {
@@ -161,6 +182,7 @@ impl Direct {
             phase: Phase::Cancelling,
             payload: None,
             next: None,
+            batch_expected: None,
         });
         let state = Self {
             boot,
@@ -372,6 +394,155 @@ impl Direct {
             } else {
                 next
             }),
+            batch_expected: None,
+        });
+        Ok(Write::ReserveExtension(Permit {
+            ticket,
+            payload: network,
+        }))
+    }
+
+    /// Proposes an atomic direct-extension batch of `1..=MAX_DIRECT_BATCH_BLOCKS`
+    /// contiguous blocks extending the active tip. Each block receives its own
+    /// canonical `COMMIT_DOMAIN` `Request`/`Outcome` and increments `generation`
+    /// and `sequence` by 1, preserving logical equivalence to sequential commits.
+    pub fn propose_batch(
+        &mut self,
+        crypto: &impl Crypto,
+        entries: Vec<(Vec<u8>, Extension)>,
+    ) -> Result<Write, Fault> {
+        if self.fenced {
+            return Err(Fault::Fenced);
+        }
+        if self.flight.is_some() || self.journal.pending.is_some() {
+            return Err(Fault::Busy);
+        }
+        if entries.is_empty() || entries.len() > MAX_DIRECT_BATCH_BLOCKS {
+            return Err(Fault::Unsupported);
+        }
+        let total_raw: usize = entries
+            .iter()
+            .try_fold(0usize, |acc, (raw, _)| acc.checked_add(raw.len()))
+            .ok_or(Fault::Overflow)?;
+        if total_raw > MAX_DIRECT_BATCH_BYTES {
+            return Err(Fault::Unsupported);
+        }
+
+        let Some(slot_anchor) = self.slot else {
+            return Err(Fault::Stale);
+        };
+        if slot_anchor.boot != self.boot
+            || slot_anchor.generation != self.generation
+            || slot_anchor.boot == 0
+            || slot_anchor.generation == 0
+            || slot_anchor.snapshot == 0
+            || slot_anchor.job == 0
+        {
+            return Err(Fault::Stale);
+        }
+
+        let network = self.parent.context(0).network;
+        let mut cur_tip = self.parent.tip();
+        let mut cur_seq = self.journal.sequence;
+        let mut cur_gen = self.generation;
+        let mut items = Vec::with_capacity(entries.len());
+        let mut expected = Vec::with_capacity(entries.len());
+        let mut final_next: Option<Lineage> = None;
+
+        for (raw, ext) in entries {
+            if ext.anchor() != slot_anchor || ext.parent() != cur_tip {
+                return Err(Fault::Stale);
+            }
+            let next_ctx = ext.next().context(0);
+            let child_tip = ext.next().tip();
+            check_child(cur_tip, child_tip)?;
+            if next_ctx.network != network
+                || child_tip.hash == cur_tip.hash
+                || !crate::native_route::wins(cur_tip, child_tip)
+            {
+                return Err(Fault::Corrupt);
+            }
+            if !(MIN_RAW_LEN..=MAX_RAW_LEN).contains(&raw.len()) {
+                return Err(Fault::Corrupt);
+            }
+            let header: &[u8; 80] = raw
+                .get(..80)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(Fault::Corrupt)?;
+            let input_digest = crypto.sha256d(&raw);
+            if input_digest != ext.digest()
+                || header[4..36] != cur_tip.hash
+                || crypto.sha256d(header) != child_tip.hash
+            {
+                return Err(Fault::Corrupt);
+            }
+
+            let next_seq = increment(cur_seq)?;
+            let next_gen = increment(cur_gen)?;
+            let mtp = next_ctx.parent_mtp;
+            let overwrite = ext.overwrite();
+            let (next, changes) = ext.into_parts();
+            let lineage_ctx = next.encode_context();
+
+            let digest = direct_commitment(
+                crypto,
+                network,
+                next_seq,
+                cur_gen,
+                cur_tip,
+                child_tip,
+                input_digest,
+                raw.len(),
+                mtp,
+                overwrite,
+                &changes,
+            )?;
+            let request = Request {
+                sequence: next_seq,
+                digest,
+                generation: cur_gen,
+                base: cur_tip,
+                kind: Kind::Apply,
+            };
+            expected.push(Outcome {
+                request,
+                kind: Kind::Apply,
+                generation: next_gen,
+                tip: child_tip,
+            });
+            items.push(BatchItem {
+                request,
+                tip: child_tip,
+                raw,
+                changes,
+                overwrite,
+                mtp,
+                lineage_ctx,
+            });
+
+            cur_tip = child_tip;
+            cur_seq = next_seq;
+            cur_gen = next_gen;
+            final_next = Some(next);
+        }
+
+        let dispatch = increment(self.serial)?;
+        let ticket = Ticket {
+            boot: self.boot,
+            dispatch,
+            request: items[0].request,
+        };
+        self.serial = dispatch;
+        self.slot = None;
+        self.flight = Some(Flight {
+            ticket,
+            phase: Phase::Reserving,
+            payload: Some(Pending::ExtendBatch(Box::new(AppendBatch {
+                network,
+                items,
+            }))),
+            next: final_next,
+            batch_expected: Some(expected),
         });
         Ok(Write::ReserveExtension(Permit {
             ticket,
@@ -433,6 +604,7 @@ impl Direct {
             phase: Phase::Reserving,
             payload: Some(Pending::Prune(window)),
             next: None,
+            batch_expected: None,
         });
         Ok(Some(Write::ReserveExtension(Permit {
             ticket,
@@ -503,6 +675,14 @@ impl Direct {
                         };
                         (Pending::Extend(payload), batch)
                     }
+                    (Kind::Apply, Some(Pending::ExtendBatch(batch))) => {
+                        let next = flight.next.as_ref().ok_or(Fault::Corrupt)?;
+                        let last_tip = batch.items.last().ok_or(Fault::Corrupt)?.tip;
+                        if next.tip() != last_tip || batch.items[0].request != request {
+                            return Err(Fault::Corrupt);
+                        }
+                        (Pending::ExtendBatch(batch), None)
+                    }
                     _ => return Err(Fault::Corrupt),
                 };
                 let dispatch = self.next_serial()?;
@@ -526,6 +706,10 @@ impl Direct {
                         ticket,
                         payload: *payload,
                     }),
+                    (Pending::ExtendBatch(batch), None) => Write::ExtendBatch(Permit {
+                        ticket,
+                        payload: *batch,
+                    }),
                     _ => return Err(Fault::Corrupt),
                 };
                 self.flight = Some(flight);
@@ -546,6 +730,7 @@ impl Direct {
                     phase: Phase::Cancelling,
                     payload: None,
                     next: None,
+                    batch_expected: None,
                 });
                 Ok(Effect::Persist(Box::new(Write::Cancel(Permit {
                     ticket,
@@ -630,6 +815,24 @@ impl Direct {
                 self.journal.record(o)?;
                 Ok(Effect::Reply(Reply::Committed(o)))
             }
+            (Phase::Executing, ResultKind::TerminalBatch(outcomes))
+                if request.kind == Kind::Apply =>
+            {
+                let next = flight.next.ok_or(Fault::Corrupt)?;
+                let expected = flight.batch_expected.ok_or(Fault::Corrupt)?;
+                if outcomes.is_empty() || outcomes != expected {
+                    return Err(Fault::Corrupt);
+                }
+                for (idx, o) in outcomes.iter().copied().enumerate() {
+                    if idx > 0 {
+                        self.journal.reserve(o.request)?;
+                    }
+                    self.journal.record(o)?;
+                }
+                self.generation = outcomes.last().ok_or(Fault::Corrupt)?.generation;
+                self.parent = next;
+                Ok(Effect::Reply(Reply::CommittedBatch(outcomes)))
+            }
             (Phase::Executing, ResultKind::Terminal(o))
                 if matches!(request.kind, Kind::Apply | Kind::Catalog) =>
             {
@@ -711,6 +914,52 @@ pub(crate) fn prune_commitment(
     buf.extend_from_slice(&window.last.to_le_bytes());
     Ok(crypto.sha256d(&buf))
 }
+#[allow(clippy::too_many_arguments)]
+fn direct_commitment(
+    crypto: &impl Crypto,
+    network: Network,
+    sequence: u64,
+    generation: u64,
+    parent: Tip,
+    tip: Tip,
+    input_digest: Hash,
+    raw_len: usize,
+    mtp: u32,
+    overwrite: bool,
+    changes: &[Change],
+) -> Result<Hash, Fault> {
+    let rules = rules_id(network);
+    let mut buf = Vec::new();
+    buf.extend_from_slice(COMMIT_DOMAIN);
+    put_len(&mut buf, rules.len())?;
+    buf.extend_from_slice(rules);
+    buf.push(3);
+    buf.extend_from_slice(&sequence.to_le_bytes());
+    buf.extend_from_slice(&generation.to_le_bytes());
+    buf.extend_from_slice(&input_digest);
+    put_len(&mut buf, raw_len)?;
+    put_tip(&mut buf, parent);
+    put_tip(&mut buf, tip);
+    buf.extend_from_slice(&mtp.to_le_bytes());
+    buf.push(u8::from(overwrite));
+    put_len(&mut buf, changes.len())?;
+    for c in changes {
+        buf.extend_from_slice(&c.key.txid);
+        buf.extend_from_slice(&c.key.vout.to_le_bytes());
+        for side in [&c.before, &c.after] {
+            buf.push(u8::from(side.is_some()));
+            if let Some(v) = side {
+                buf.extend_from_slice(&v.sats.to_le_bytes());
+                buf.extend_from_slice(&v.height.to_le_bytes());
+                buf.push(u8::from(v.coinbase));
+                put_len(&mut buf, v.script.len())?;
+                buf.extend_from_slice(&v.script);
+            }
+        }
+    }
+    Ok(crypto.sha256d(&buf))
+}
+
 pub(crate) fn commitment(
     crypto: &impl Crypto,
     plan: &Append,
@@ -719,6 +968,21 @@ pub(crate) fn commitment(
     parent: Tip,
     input_digest: Hash,
 ) -> Result<Hash, Fault> {
+    if plan.branch.is_none() {
+        return direct_commitment(
+            crypto,
+            plan.network,
+            sequence,
+            generation,
+            parent,
+            plan.tip,
+            input_digest,
+            plan.raw.len(),
+            plan.mtp,
+            plan.overwrite,
+            &plan.changes,
+        );
+    }
     let rules = rules_id(plan.network);
     let mut buf = Vec::new();
     if let Some(route) = &plan.branch {
@@ -944,6 +1208,7 @@ mod tests {
             phase: Phase::Executing,
             payload: None,
             next: Some(g.clone()),
+            batch_expected: None,
         });
         assert_eq!(
             d.durable(
@@ -975,6 +1240,7 @@ mod tests {
             phase: Phase::Reserving,
             payload: None,
             next: None,
+            batch_expected: None,
         });
         assert!(matches!(
             d.durable(
@@ -1004,6 +1270,7 @@ mod tests {
             phase: Phase::Reserving,
             payload: Some(Pending::Extend(Box::new(payload))),
             next: Some(g),
+            batch_expected: None,
         });
         let ext_t = match d
             .durable(

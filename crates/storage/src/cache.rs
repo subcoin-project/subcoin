@@ -13,8 +13,7 @@ use crate::{Result, btc, codec, require, sc, utxo};
 pub(crate) const SHARDS: usize = 256;
 pub(crate) const DEFAULT_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const MIN_CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_DIRTY_BYTES: usize = 128 * 1024 * 1024;
-pub(crate) const MAX_REDO_LAG: u32 = 2_000;
+pub(crate) const DEFAULT_MAX_REDO_LAG: u32 = 20_000;
 const ENTRY_OVERHEAD_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Default)]
@@ -55,17 +54,13 @@ impl Hasher for TxidHasher {
 #[derive(Clone)]
 struct CacheEntry {
     /// `Some(bytes)` = live coin; `None` = tombstone (deleted while dirty).
-    value: Option<Vec<u8>>,
+    value: Option<Box<[u8]>>,
     dirty: bool,
 }
 
 impl CacheEntry {
     fn mem_bytes(&self) -> usize {
-        ENTRY_OVERHEAD_BYTES + self.value.as_ref().map_or(0, Vec::capacity)
-    }
-
-    fn dirty_payload_bytes(&self) -> usize {
-        64 + self.value.as_ref().map_or(0, Vec::len)
+        ENTRY_OVERHEAD_BYTES + self.value.as_ref().map_or(0, |b| b.len())
     }
 }
 
@@ -76,6 +71,7 @@ pub(crate) enum CacheLookup<'a> {
 }
 
 type ShardMap = HashMap<[u8; 36], CacheEntry, BuildTxidHasher>;
+#[cfg(test)]
 pub(crate) type DirtyEntry = ([u8; 36], Option<Vec<u8>>);
 
 pub(crate) struct CoinCache {
@@ -83,8 +79,10 @@ pub(crate) struct CoinCache {
     generation: u64,
     budget_bytes: usize,
     live_bytes: usize,
-    dirty_bytes: usize,
+    /// Full resident memory (`mem_bytes()`) of all dirty entries (including tombstones).
+    resident_dirty_bytes: usize,
     dirty_count: usize,
+    max_redo_lag: u32,
     evict_cursor: usize,
 }
 
@@ -112,8 +110,9 @@ impl CoinCache {
             generation,
             budget_bytes: budget_bytes.max(1024),
             live_bytes: 0,
-            dirty_bytes: 0,
+            resident_dirty_bytes: 0,
             dirty_count: 0,
+            max_redo_lag: configured_max_redo_lag(),
             evict_cursor: 0,
         }
     }
@@ -121,6 +120,11 @@ impl CoinCache {
     pub(crate) fn set_budget_bytes(&mut self, budget_bytes: usize) {
         self.budget_bytes = budget_bytes.max(MIN_CACHE_BUDGET_BYTES);
         self.evict_clean_if_needed();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_max_redo_lag(&mut self, lag: u32) {
+        self.max_redo_lag = lag.max(1);
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -133,24 +137,47 @@ impl CoinCache {
 
     #[allow(dead_code)]
     pub(crate) fn dirty_bytes(&self) -> usize {
-        self.dirty_bytes
+        self.resident_dirty_bytes
     }
 
     pub(crate) fn live_bytes(&self) -> usize {
         self.live_bytes
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn budget_bytes(&self) -> usize {
-        self.budget_bytes
+    /// Conservative upper bound on resident dirty bytes added by `changes`,
+    /// using the authoritative `utxo::COIN_HEADER_LEN` encoding size.
+    pub(crate) fn estimate_changes_bytes(changes: &[btc::Change]) -> usize {
+        changes.iter().fold(0usize, |acc, ch| {
+            let val_len = ch
+                .after
+                .as_ref()
+                .map_or(0, |c| c.script.len().saturating_add(utxo::COIN_HEADER_LEN));
+            acc.saturating_add(ENTRY_OVERHEAD_BYTES.saturating_add(val_len))
+        })
     }
 
+    /// True if applying `delta_bytes` at `next_tip_height` would exceed the hard
+    /// `budget_bytes` ceiling or `max_redo_lag` limit.
+    pub(crate) fn hard_bound_exceeded(
+        &self,
+        delta_bytes: usize,
+        next_tip_height: u32,
+        coins_height: u32,
+    ) -> bool {
+        self.resident_dirty_bytes.saturating_add(delta_bytes) > self.budget_bytes
+            || next_tip_height.saturating_sub(coins_height) > self.max_redo_lag
+    }
+
+    /// Triggers flush when resident dirty memory hits 50% of budget (bounding
+    /// resident dirty + flush scratch strictly within `budget_bytes`) or when
+    /// redo lag reaches `max_redo_lag`.
     pub(crate) fn needs_flush(&self, tip_height: u32, coins_height: u32) -> bool {
         if self.dirty_count == 0 {
             return false;
         }
-        let dirty_limit = (self.budget_bytes / 2).min(MAX_DIRTY_BYTES);
-        self.dirty_bytes >= dirty_limit || tip_height.saturating_sub(coins_height) >= MAX_REDO_LAG
+        let dirty_limit = self.budget_bytes / 2;
+        self.resident_dirty_bytes >= dirty_limit
+            || tip_height.saturating_sub(coins_height) >= self.max_redo_lag
     }
 
     pub(crate) fn lookup(&self, key: &[u8; 36]) -> CacheLookup<'_> {
@@ -163,59 +190,70 @@ impl CoinCache {
         }
     }
 
-    /// Pre-encodes and validates all changes against cached state with fallback to `db_lookup`
-    /// on cache misses, without mutating `self`.
     pub(crate) fn prepare_changes(
         &self,
         changes: &[btc::Change],
+        db_lookup: impl FnMut(&[u8; 36]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<PreparedChanges> {
+        self.prepare_batch_changes(&[changes], db_lookup)
+    }
+
+    /// Pre-encodes and validates changes across one or more contiguous blocks against
+    /// cached state with fallback to `db_lookup` on cache misses, without mutating `self`.
+    pub(crate) fn prepare_batch_changes(
+        &self,
+        batches: &[&[btc::Change]],
         mut db_lookup: impl FnMut(&[u8; 36]) -> Result<Option<Vec<u8>>>,
     ) -> Result<PreparedChanges> {
-        let mut ops = Vec::with_capacity(changes.len());
+        let total: usize = batches.iter().map(|b| b.len()).sum();
+        let mut ops = Vec::with_capacity(total);
         let mut local: HashMap<[u8; 36], Option<usize>, BuildTxidHasher> =
-            HashMap::with_capacity_and_hasher(changes.len(), BuildTxidHasher);
+            HashMap::with_capacity_and_hasher(total, BuildTxidHasher);
 
-        for ch in changes {
-            let k = codec::key_bytes(&ch.key);
-            match (&ch.before, &ch.after) {
-                (Some(b), None) => {
-                    let expected = utxo::coin(b);
-                    require(!expected.is_empty())?;
-                    let matches_expected = match local.get(&k) {
-                        Some(Some(index)) => match ops.get(*index) {
-                            Some(PreparedOp::Insert(_, bytes)) => {
-                                bytes.as_slice() == expected.as_slice()
-                            }
-                            _ => return Err(sc::Fault::Corrupt.into()),
-                        },
-                        Some(None) => false,
-                        None => match self.lookup(&k) {
-                            CacheLookup::Present(bytes) => bytes == expected.as_slice(),
-                            CacheLookup::Absent => false,
-                            CacheLookup::Miss => {
-                                db_lookup(&k)?.as_deref() == Some(expected.as_slice())
-                            }
-                        },
-                    };
-                    require(matches_expected)?;
-                    local.insert(k, None);
-                    ops.push(PreparedOp::Delete(k));
+        for changes in batches {
+            for ch in *changes {
+                let k = codec::key_bytes(&ch.key);
+                match (&ch.before, &ch.after) {
+                    (Some(b), None) => {
+                        let expected = utxo::coin(b);
+                        require(!expected.is_empty())?;
+                        let matches_expected = match local.get(&k) {
+                            Some(Some(index)) => match ops.get(*index) {
+                                Some(PreparedOp::Insert(_, bytes)) => {
+                                    bytes.as_slice() == expected.as_slice()
+                                }
+                                _ => return Err(sc::Fault::Corrupt.into()),
+                            },
+                            Some(None) => false,
+                            None => match self.lookup(&k) {
+                                CacheLookup::Present(bytes) => bytes == expected.as_slice(),
+                                CacheLookup::Absent => false,
+                                CacheLookup::Miss => {
+                                    db_lookup(&k)?.as_deref() == Some(expected.as_slice())
+                                }
+                            },
+                        };
+                        require(matches_expected)?;
+                        local.insert(k, None);
+                        ops.push(PreparedOp::Delete(k));
+                    }
+                    (None, Some(a)) => {
+                        let encoded = utxo::coin(a);
+                        require(!encoded.is_empty())?;
+                        let occupied = match local.get(&k) {
+                            Some(entry) => entry.is_some(),
+                            None => match self.lookup(&k) {
+                                CacheLookup::Present(_) => true,
+                                CacheLookup::Absent => false,
+                                CacheLookup::Miss => db_lookup(&k)?.is_some(),
+                            },
+                        };
+                        require(!occupied)?;
+                        local.insert(k, Some(ops.len()));
+                        ops.push(PreparedOp::Insert(k, encoded));
+                    }
+                    _ => return Err(sc::Fault::Corrupt.into()),
                 }
-                (None, Some(a)) => {
-                    let encoded = utxo::coin(a);
-                    require(!encoded.is_empty())?;
-                    let occupied = match local.get(&k) {
-                        Some(entry) => entry.is_some(),
-                        None => match self.lookup(&k) {
-                            CacheLookup::Present(_) => true,
-                            CacheLookup::Absent => false,
-                            CacheLookup::Miss => db_lookup(&k)?.is_some(),
-                        },
-                    };
-                    require(!occupied)?;
-                    local.insert(k, Some(ops.len()));
-                    ops.push(PreparedOp::Insert(k, encoded));
-                }
-                _ => return Err(sc::Fault::Corrupt.into()),
             }
         }
         Ok(PreparedChanges { ops })
@@ -226,7 +264,7 @@ impl CoinCache {
         for op in prepared.ops {
             let (k, new_val) = match op {
                 PreparedOp::Delete(k) => (k, None),
-                PreparedOp::Insert(k, v) => (k, Some(v)),
+                PreparedOp::Insert(k, v) => (k, Some(v.into_boxed_slice())),
             };
             self.upsert_entry(k, new_val, true);
         }
@@ -234,19 +272,37 @@ impl CoinCache {
         self.evict_clean_if_needed();
     }
 
-    /// Collects all dirty entries sorted in canonical `(txid, vout_be)` order WITHOUT clearing
-    /// dirty flags so a rolled-back SQLite flush loses zero dirty state.
-    pub(crate) fn collect_dirty_sorted(&self) -> Vec<DirtyEntry> {
-        let mut out = Vec::with_capacity(self.dirty_count);
+    /// Streams all dirty entries shard-by-shard in canonical `(txid, vout_be)` order
+    /// by reference, avoiding cloning dirty values into an intermediate full-cache Vec.
+    pub(crate) fn for_each_dirty_sorted<E>(
+        &self,
+        mut f: impl FnMut(&[u8; 36], Option<&[u8]>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut refs: Vec<(&[u8; 36], Option<&[u8]>)> = Vec::new();
         for shard in self.shards.iter() {
-            let start = out.len();
+            refs.clear();
             for (k, entry) in shard {
                 if entry.dirty {
-                    out.push((*k, entry.value.clone()));
+                    refs.push((k, entry.value.as_deref()));
                 }
             }
-            out[start..].sort_unstable_by_key(|a| a.0);
+            refs.sort_unstable_by_key(|a| a.0);
+            for &(k, v) in &refs {
+                f(k, v)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Collects all dirty entries sorted in canonical `(txid, vout_be)` order WITHOUT clearing
+    /// dirty flags so a rolled-back SQLite flush loses zero dirty state.
+    #[cfg(test)]
+    pub(crate) fn collect_dirty_sorted(&self) -> Vec<DirtyEntry> {
+        let mut out = Vec::with_capacity(self.dirty_count);
+        let _ = self.for_each_dirty_sorted::<std::convert::Infallible>(|k, v| {
+            out.push((*k, v.map(|b| b.to_vec())));
+            Ok(())
+        });
         out
     }
 
@@ -256,7 +312,8 @@ impl CoinCache {
             let mut to_remove = Vec::new();
             for (k, entry) in shard.iter_mut() {
                 if entry.dirty {
-                    self.dirty_bytes = self.dirty_bytes.saturating_sub(entry.dirty_payload_bytes());
+                    self.resident_dirty_bytes =
+                        self.resident_dirty_bytes.saturating_sub(entry.mem_bytes());
                     self.dirty_count = self.dirty_count.saturating_sub(1);
                     entry.dirty = false;
                     if entry.value.is_none() {
@@ -271,7 +328,7 @@ impl CoinCache {
             }
         }
         debug_assert_eq!(self.dirty_count, 0);
-        debug_assert_eq!(self.dirty_bytes, 0);
+        debug_assert_eq!(self.resident_dirty_bytes, 0);
         self.evict_clean_if_needed();
     }
 
@@ -281,7 +338,7 @@ impl CoinCache {
             shard.clear();
         }
         self.live_bytes = 0;
-        self.dirty_bytes = 0;
+        self.resident_dirty_bytes = 0;
         self.dirty_count = 0;
         self.generation = next_generation;
     }
@@ -290,19 +347,21 @@ impl CoinCache {
         self.generation = next_generation;
     }
 
-    fn upsert_entry(&mut self, k: [u8; 36], value: Option<Vec<u8>>, dirty: bool) {
+    fn upsert_entry(&mut self, k: [u8; 36], value: Option<Box<[u8]>>, dirty: bool) {
         let shard = &mut self.shards[usize::from(k[0])];
         if let Some(old) = shard.remove(&k) {
-            self.live_bytes = self.live_bytes.saturating_sub(old.mem_bytes());
+            let old_mem = old.mem_bytes();
+            self.live_bytes = self.live_bytes.saturating_sub(old_mem);
             if old.dirty {
-                self.dirty_bytes = self.dirty_bytes.saturating_sub(old.dirty_payload_bytes());
+                self.resident_dirty_bytes = self.resident_dirty_bytes.saturating_sub(old_mem);
                 self.dirty_count = self.dirty_count.saturating_sub(1);
             }
         }
         let entry = CacheEntry { value, dirty };
-        self.live_bytes = self.live_bytes.saturating_add(entry.mem_bytes());
+        let new_mem = entry.mem_bytes();
+        self.live_bytes = self.live_bytes.saturating_add(new_mem);
         if entry.dirty {
-            self.dirty_bytes = self.dirty_bytes.saturating_add(entry.dirty_payload_bytes());
+            self.resident_dirty_bytes = self.resident_dirty_bytes.saturating_add(new_mem);
             self.dirty_count = self.dirty_count.saturating_add(1);
         }
         shard.insert(k, entry);
@@ -346,6 +405,14 @@ fn configured_budget_bytes() -> usize {
         .unwrap_or(DEFAULT_CACHE_BUDGET_BYTES)
 }
 
+fn configured_max_redo_lag() -> u32 {
+    std::env::var("SUBCOIN_MAX_REDO_LAG")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_MAX_REDO_LAG)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,7 +452,7 @@ mod tests {
         // Simulate SQLite commit -> entries become clean and excess clean entries evict under budget.
         cache.clear_dirty_after_commit();
         assert_eq!(cache.dirty_len(), 0);
-        assert!(cache.live_bytes() <= cache.budget_bytes());
+        assert!(cache.live_bytes() <= cache.budget_bytes);
 
         // Spend an evicted key via db_lookup fallback; must record dirty Absent tombstone.
         let evicted_k = keys
@@ -457,5 +524,57 @@ mod tests {
             cache.lookup(&codec::key_bytes(&k)),
             CacheLookup::Present(b) if b == utxo::coin(&c2).as_slice()
         ));
+    }
+
+    #[test]
+    fn resident_dirty_threshold_bounds_tombstone_heavy_cache() {
+        // Budget 2048 B -> 50% resident dirty threshold = 1024 B (~8 entries @ 128 B overhead).
+        let mut cache = CoinCache::with_budget(1, 2_048);
+        assert!(!cache.needs_flush(1, 0));
+        let mut changes = Vec::new();
+        for i in 0u8..9 {
+            let c = coin(1, 10);
+            changes.push(btc::Change {
+                key: btc::OutPoint {
+                    txid: [i; 32],
+                    vout: 0,
+                },
+                before: Some(c),
+                after: None,
+            });
+        }
+        let prep = cache
+            .prepare_changes(&changes, |_| Ok(Some(utxo::coin(&coin(1, 10)))))
+            .unwrap();
+        cache.apply_prepared(prep, 2);
+        // 9 tombstones * 128 B = 1152 B >= 1024 B -> triggers flush before hitting 2048 B budget.
+        assert!(cache.needs_flush(2, 0));
+        assert!(cache.dirty_bytes() >= 1_024);
+        // Hard ceiling rejects additional dirty bytes that would exceed 2048 B budget
+        // and rejects advancing past max_redo_lag regardless of prior dirtiness.
+        assert!(!cache.hard_bound_exceeded(512, 2, 0));
+        assert!(cache.hard_bound_exceeded(1_024, 2, 0));
+        assert!(!cache.hard_bound_exceeded(0, DEFAULT_MAX_REDO_LAG, 0));
+        assert!(cache.hard_bound_exceeded(0, DEFAULT_MAX_REDO_LAG + 1, 0));
+
+        // Clean cache also detects oversized redo lag and matches encoded coin growth exactly.
+        let mut clean = CoinCache::with_budget(1, 4_096);
+        assert!(clean.hard_bound_exceeded(0, DEFAULT_MAX_REDO_LAG + 1, 0));
+        let create = [btc::Change {
+            key: btc::OutPoint {
+                txid: [0xaa; 32],
+                vout: 0,
+            },
+            before: None,
+            after: Some(coin(1, 50)),
+        }];
+        let est = CoinCache::estimate_changes_bytes(&create);
+        let prep = clean.prepare_changes(&create, |_| Ok(None)).unwrap();
+        clean.apply_prepared(prep, 2);
+        assert_eq!(
+            est,
+            clean.dirty_bytes(),
+            "estimator must match authoritative COIN_HEADER_LEN resident growth"
+        );
     }
 }

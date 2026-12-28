@@ -23,6 +23,164 @@ pub(crate) fn publish_metadata(
     publish_inner(db, segs, m, block, false)
 }
 
+pub(crate) fn publish_batch(
+    db: &Connection,
+    segs: &SegmentStore,
+    m: Meta,
+    batch: &sc::append::AppendBatch,
+    write_coins: bool,
+) -> Result<Vec<sc::Outcome>> {
+    require(!db.is_autocommit() && m.network == Some(batch.network))?;
+    require(!batch.items.is_empty() && batch.items.len() <= sc::append::MAX_DIRECT_BATCH_BLOCKS)?;
+
+    let (top_h, top_hash): (i64, Vec<u8>) = db
+        .prepare_cached("SELECT height, hash FROM active ORDER BY height DESC LIMIT 1")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or(sc::Fault::Corrupt)?;
+    require(top_h == i64::from(m.tip.height) && top_hash.as_slice() == m.tip.hash.as_slice())?;
+
+    let max_adm: Option<i64> = db
+        .prepare_cached("SELECT admission FROM blocks ORDER BY admission DESC LIMIT 1")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    if m.tip.height > 0 {
+        let (p_adm, p_parent, p_tip): (i64, Vec<u8>, Vec<u8>) = db
+            .prepare_cached("SELECT admission, parent, tip FROM blocks WHERE hash = ?1")?
+            .query_row([m.tip.hash.as_slice()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?
+            .ok_or(sc::Fault::Corrupt)?;
+        let prev_h = m.tip.height.checked_sub(1).ok_or(sc::Fault::Corrupt)?;
+        let prev_hash: Vec<u8> = db
+            .prepare_cached("SELECT hash FROM active WHERE height = ?1")?
+            .query_row([i64::from(prev_h)], |r| r.get(0))
+            .optional()?
+            .ok_or(sc::Fault::Corrupt)?;
+        require(p_parent.as_slice() == prev_hash.as_slice() && codec::parse_tip(&p_tip)? == m.tip)?;
+        let last = max_adm.ok_or(sc::Fault::Corrupt)?;
+        require(p_adm >= 1 && p_adm <= last && last >= i64::from(m.tip.height))?;
+    }
+
+    let genesis = btc::genesis_hash(batch.network);
+    let mut cur_tip = m.tip;
+    let mut cur_gen = m.generation;
+    let mut cur_seq = m.seq;
+    let mut cur_adm = max_adm.unwrap_or(0);
+
+    let mut tip_blobs: Vec<Vec<u8>> = Vec::with_capacity(batch.items.len());
+    let mut undos: Vec<Vec<u8>> = Vec::with_capacity(batch.items.len());
+    let mut parents: Vec<btc::Hash> = Vec::with_capacity(batch.items.len());
+    let mut admissions: Vec<i64> = Vec::with_capacity(batch.items.len());
+    let mut outcomes: Vec<sc::Outcome> = Vec::with_capacity(batch.items.len());
+
+    for (idx, item) in batch.items.iter().enumerate() {
+        let expected_seq = if idx == 0 {
+            cur_seq
+        } else {
+            cur_seq.checked_add(1).ok_or(sc::Fault::Overflow)?
+        };
+        let next_gen = cur_gen.checked_add(1).ok_or(sc::Fault::Overflow)?;
+        let next_h = cur_tip.height.checked_add(1).ok_or(sc::Fault::Overflow)?;
+        require(
+            item.request.kind == sc::Kind::Apply
+                && item.request.sequence == expected_seq
+                && item.request.generation == cur_gen
+                && item.request.base == cur_tip,
+        )?;
+        require(
+            item.tip.height == next_h && item.tip.hash != cur_tip.hash && item.tip.hash != genesis,
+        )?;
+        require((MIN_RAW_LEN..=MAX_RAW_LEN).contains(&item.raw.len()))?;
+        let header: &[u8; 80] = item
+            .raw
+            .get(..80)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(sc::Fault::Corrupt)?;
+        require(header[4..36] == cur_tip.hash)?;
+
+        cur_adm = cur_adm.checked_add(1).ok_or(sc::Fault::Overflow)?;
+        let tip_blob = codec::tip(&item.tip);
+        require(tip_blob.len() == 68)?;
+        let undo = utxo::changes(&item.changes);
+        require(!undo.is_empty())?;
+
+        parents.push(cur_tip.hash);
+        admissions.push(cur_adm);
+        tip_blobs.push(tip_blob);
+        undos.push(undo);
+        outcomes.push(sc::Outcome {
+            request: item.request,
+            kind: sc::Kind::Apply,
+            generation: next_gen,
+            tip: item.tip,
+        });
+
+        cur_seq = expected_seq;
+        cur_gen = next_gen;
+        cur_tip = item.tip;
+    }
+
+    let inserts: Vec<NativeBlockInsert<'_>> = batch
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| NativeBlockInsert {
+            hash: &item.tip.hash,
+            admission: admissions[i],
+            height: item.tip.height,
+            parent: &parents[i],
+            tip_blob: &tip_blobs[i],
+            header: item.raw[..80]
+                .try_into()
+                .expect("header length validated above"),
+            lineage_ctx: &item.lineage_ctx,
+            body: &item.raw,
+            undo: &undos[i],
+            overwrite: item.overwrite,
+        })
+        .collect();
+    segments::insert_native_block_batch(db, segs, &inserts)?;
+
+    {
+        let mut ins_act =
+            db.prepare_cached("INSERT INTO active (height, hash, mtp) VALUES (?1, ?2, ?3)")?;
+        for item in &batch.items {
+            require(
+                ins_act.execute(params![
+                    i64::from(item.tip.height),
+                    item.tip.hash.as_slice(),
+                    i64::from(item.mtp),
+                ])? == 1,
+            )?;
+        }
+    }
+
+    if write_coins {
+        for item in &batch.items {
+            write_changes(db, m.namespace, &item.changes)?;
+        }
+        let last = batch.items.last().ok_or(sc::Fault::Corrupt)?;
+        require(
+            db.prepare_cached(
+                "UPDATE meta SET coins_synced = 1, coins_height = ?1, coins_hash = ?2 WHERE id = 1",
+            )?
+            .execute(params![
+                i64::from(last.tip.height),
+                last.tip.hash.as_slice(),
+            ])? == 1,
+        )?;
+    } else {
+        require(
+            db.prepare_cached("UPDATE meta SET coins_synced = 0 WHERE id = 1")?
+                .execute([])?
+                == 1,
+        )?;
+    }
+    Ok(outcomes)
+}
+
 fn publish_inner(
     db: &Connection,
     segs: &SegmentStore,

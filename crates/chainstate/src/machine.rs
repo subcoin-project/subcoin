@@ -418,6 +418,7 @@ impl State {
                     };
                     durable::ReceiptResult::Terminal(&terminal)
                 }
+                ResultKind::TerminalBatch(_) => return Ok(self.fence(ticket.request)),
             },
         });
         if action == DurableAction::Idle {

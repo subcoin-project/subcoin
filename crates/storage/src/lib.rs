@@ -25,7 +25,7 @@ mod stream;
 mod utxo;
 
 use barrier::Gate;
-pub use handles::{BranchReads, NativePin, SnapshotHandle, ValidationHandle};
+pub use handles::{BranchReads, DirectReadPin, NativePin, SnapshotHandle, ValidationHandle};
 pub use history::{HistoricalReads, Recovered};
 pub use rehydrate::MissingHistoryRange;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -275,19 +275,21 @@ impl Store {
             sc::Write::Reserve(_) | sc::Write::ReserveExtension(_)
         );
 
-        // Pre-flush buffered CoinCache ONLY on new reservations (when `pending` is None)
-        // for operations that require SQLite `coins` to be synchronized (Prune/Stage/Catalog).
+        // Pre-flush buffered CoinCache ONLY on new reservations for operations
+        // that require SQLite `coins` to be synchronized (`Stage`/`Catalog`).
+        // `Prune` does NOT force a flush: `prune::apply` already refuses windows
+        // past `meta.coins_height`, allowing pruning up to the existing checkpoint.
         let needs_pre_flush = matches!(
             &write,
             sc::Write::Reserve(p) if matches!(
                 p.ticket().request.kind,
-                sc::Kind::Prune | sc::Kind::Stage | sc::Kind::Catalog
+                sc::Kind::Stage | sc::Kind::Catalog
             )
         ) || matches!(
             &write,
             sc::Write::ReserveExtension(p) if matches!(
                 p.ticket().request.kind,
-                sc::Kind::Prune | sc::Kind::Stage | sc::Kind::Catalog
+                sc::Kind::Stage | sc::Kind::Catalog
             )
         );
         if needs_pre_flush && self.coin_cache.is_some() && !self.coins_synced()? {
@@ -304,10 +306,11 @@ impl Store {
                 }
             }
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let skip_coins = self.coin_cache.is_some();
             let cache_guard = if let Some(cache) = &self.coin_cache {
                 match &write {
-                    sc::Write::Extend(_) => Some(cache.write().map_err(|_| StoreError::Uncertain)?),
+                    sc::Write::Extend(_) | sc::Write::ExtendBatch(_) => {
+                        Some(cache.write().map_err(|_| StoreError::Uncertain)?)
+                    }
                     _ => None,
                 }
             } else {
@@ -315,15 +318,54 @@ impl Store {
             };
             let result = schema::meta(&tx).and_then(|m| {
                 require(m.boot == self.boot && m.network == self.network)?;
-                if !skip_coins {
-                    require(m.coins_synced)?;
-                }
-                let (res, dead_segs) = commit::execute(&tx, &self.segments, m, &write, skip_coins)?;
                 let is_direct_extend =
                     matches!(&write, sc::Write::Extend(p) if p.payload().branch.is_none());
                 let is_branch_extend =
                     matches!(&write, sc::Write::Extend(p) if p.payload().branch.is_some());
-                let prepared = if is_direct_extend
+                // If an incoming direct write alone exceeds the cache budget on a
+                // clean cache, write through directly into SQLite `coins` so
+                // resident dirty memory never exceeds `budget_bytes`.
+                let mut write_through_override = false;
+                if let Some(guard) = cache_guard.as_ref() {
+                    let direct_est = match &write {
+                        sc::Write::Extend(p) if p.payload().branch.is_none() => Some((
+                            cache::CoinCache::estimate_changes_bytes(&p.payload().changes),
+                            p.payload().tip.height,
+                        )),
+                        sc::Write::ExtendBatch(p) => {
+                            let est = p.payload().items.iter().fold(0usize, |acc, item| {
+                                acc.saturating_add(cache::CoinCache::estimate_changes_bytes(
+                                    &item.changes,
+                                ))
+                            });
+                            let last_h = p
+                                .payload()
+                                .items
+                                .last()
+                                .ok_or(sc::Fault::Corrupt)?
+                                .tip
+                                .height;
+                            Some((est, last_h))
+                        }
+                        _ => None,
+                    };
+                    if let Some((est_bytes, last_h)) = direct_est
+                        && guard.hard_bound_exceeded(est_bytes, last_h, m.coins_height)
+                    {
+                        if guard.dirty_len() == 0 && m.coins_synced {
+                            write_through_override = true;
+                        } else {
+                            return Err(sc::Fault::Busy.into());
+                        }
+                    }
+                }
+                let skip_coins = self.coin_cache.is_some() && !write_through_override;
+                if !skip_coins {
+                    require(m.coins_synced)?;
+                }
+                let (res, dead_segs) = commit::execute(&tx, &self.segments, m, &write, skip_coins)?;
+                let prepared = if !write_through_override
+                    && is_direct_extend
                     && let (Some(guard), sc::Write::Extend(p)) = (cache_guard.as_ref(), &write)
                 {
                     require(guard.generation() == m.generation)?;
@@ -340,17 +382,53 @@ impl Store {
                         Ok(v)
                     })?;
                     Some((prep, next_gen, p.payload().tip.height, m.coins_height))
+                } else if !write_through_override
+                    && let (Some(guard), sc::Write::ExtendBatch(p)) = (cache_guard.as_ref(), &write)
+                {
+                    require(guard.generation() == m.generation)?;
+                    let next_gen = match &res {
+                        sc::ResultKind::TerminalBatch(outcomes) => {
+                            outcomes.last().ok_or(sc::Fault::Corrupt)?.generation
+                        }
+                        _ => return Err(sc::Fault::Corrupt.into()),
+                    };
+                    let last_height = p
+                        .payload()
+                        .items
+                        .last()
+                        .ok_or(sc::Fault::Corrupt)?
+                        .tip
+                        .height;
+                    let ns = m.namespace.to_be_bytes();
+                    let slices: Vec<&[btc::Change]> = p
+                        .payload()
+                        .items
+                        .iter()
+                        .map(|item| item.changes.as_slice())
+                        .collect();
+                    let prep = guard.prepare_batch_changes(&slices, |raw_key| {
+                        let v: Option<Vec<u8>> = tx
+                            .prepare_cached("SELECT v FROM coins WHERE namespace = ?1 AND k = ?2")?
+                            .query_row(params![ns.as_slice(), raw_key.as_slice()], |r| r.get(0))
+                            .optional()?;
+                        Ok(v)
+                    })?;
+                    Some((prep, next_gen, last_height, m.coins_height))
                 } else {
                     None
                 };
-                let branch_next_gen = if is_branch_extend && cache_guard.is_some() {
-                    match &res {
-                        sc::ResultKind::Terminal(o) => Some(o.generation),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let branch_next_gen =
+                    if (is_branch_extend || write_through_override) && cache_guard.is_some() {
+                        match &res {
+                            sc::ResultKind::Terminal(o) => Some(o.generation),
+                            sc::ResultKind::TerminalBatch(outcomes) => {
+                                outcomes.last().map(|o| o.generation)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                 Ok((res, dead_segs, prepared, branch_next_gen))
             });
             match result {
@@ -363,7 +441,7 @@ impl Store {
                             guard.apply_prepared(prepared, next_gen);
                             should_auto_checkpoint = guard.needs_flush(tip_h, ckpt_h);
                         } else if let Some(next_gen) = branch_next_gen {
-                            // Invalidate cached entries after write-through branch publication.
+                            // Invalidate cached entries after write-through publication.
                             guard.invalidate_all(next_gen);
                         }
                     }
@@ -372,7 +450,7 @@ impl Store {
                 }
                 Err(error) => {
                     tx.rollback().map_err(|_| StoreError::Uncertain)?;
-                    if matches!(write, sc::Write::Extend(_)) {
+                    if matches!(write, sc::Write::Extend(_) | sc::Write::ExtendBatch(_)) {
                         Err(StoreError::RolledBack(Box::new(error)))
                     } else {
                         Err(error)
@@ -390,6 +468,39 @@ impl Store {
             let _ = self.checkpoint_coins();
         }
         Ok(receipt)
+    }
+
+    /// Conservative upper bound on resident dirty bytes added by `changes`.
+    pub fn estimate_changes_bytes(changes: &[btc::Change]) -> usize {
+        cache::CoinCache::estimate_changes_bytes(changes)
+    }
+
+    /// Preflights `CoinCache` memory and redo-lag bounds before a direct write.
+    /// Triggers `checkpoint_coins()` when dirty memory or redo lag would hit the
+    /// watermark or hard ceiling; propagates `Fault::Busy` when a required hard-bound
+    /// checkpoint cannot acquire reader exclusion so publication never exceeds
+    /// `budget_bytes` or `max_redo_lag`.
+    pub fn ensure_cache_headroom(&self, delta_bytes: usize, next_tip_height: u32) -> Result<()> {
+        let Some(cache_arc) = self.coin_cache.as_ref() else {
+            return Ok(());
+        };
+        let coins_h = self.coins_height()?;
+        let (dirty, hard_over, soft_over) = {
+            let guard = cache_arc.read().map_err(|_| StoreError::Uncertain)?;
+            (
+                guard.dirty_len(),
+                guard.hard_bound_exceeded(delta_bytes, next_tip_height, coins_h),
+                guard.needs_flush(next_tip_height, coins_h),
+            )
+        };
+        if dirty == 0 || (!hard_over && !soft_over) {
+            return Ok(());
+        }
+        match self.checkpoint_coins() {
+            Ok(()) => Ok(()),
+            Err(StoreError::Fault(sc::Fault::Busy)) if !hard_over => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Final flush: checkpoint dirty deltas, then drop the warm cache (write-through mode).
@@ -420,7 +531,6 @@ impl Store {
             if cache.dirty_len() == 0 && m.coins_synced {
                 return Ok(());
             }
-            let dirty = cache.collect_dirty_sorted();
             let ns = m.namespace.to_be_bytes();
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let res = (|| -> Result<()> {
@@ -430,17 +540,17 @@ impl Store {
                     )?;
                     let mut del =
                         tx.prepare_cached("DELETE FROM coins WHERE namespace = ?1 AND k = ?2")?;
-                    for (k, v) in &dirty {
+                    cache.for_each_dirty_sorted(|k, v| -> Result<()> {
                         match v {
                             Some(v) => require(
-                                ins.execute(params![ns.as_slice(), k.as_slice(), v.as_slice()])?
-                                    == 1,
+                                ins.execute(params![ns.as_slice(), k.as_slice(), v])? == 1,
                             )?,
                             None => require(
                                 del.execute(params![ns.as_slice(), k.as_slice()])? <= 1,
                             )?,
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
                 require(
                     tx.execute(

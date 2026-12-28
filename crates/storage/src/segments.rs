@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -65,6 +65,24 @@ pub(crate) struct PendingSegUpdate {
     pub created: bool,
     pub sealed: bool,
     pub prev_sealed_id: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BatchSegDelta {
+    pub id: u64,
+    pub added_refs: u64,
+    pub new_committed_end: u64,
+    pub created: bool,
+    pub sealed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingBatchSegUpdate {
+    pub kind: SegmentKind,
+    pub refs: Vec<SegmentRef>,
+    pub deltas: Vec<BatchSegDelta>,
+    pub prev_sealed: Vec<u64>,
+    pub new_next_id: Option<u64>,
 }
 
 pub(crate) struct SegmentStore {
@@ -205,6 +223,169 @@ impl SegmentStore {
             created,
             sealed,
             prev_sealed_id,
+        })
+    }
+
+    /// Appends a batch of framed records to segment files using provisional cursors
+    /// across 128 MiB segment rollovers, calling `sync_all()` once per touched file
+    /// and `sync_dir()` once if any new segment file was created. Never mutates SQLite.
+    pub(crate) fn stage_append_batch(
+        &self,
+        db: &Connection,
+        kind: SegmentKind,
+        payloads: &[&[u8]],
+    ) -> Result<PendingBatchSegUpdate> {
+        if payloads.is_empty() {
+            return Ok(PendingBatchSegUpdate {
+                kind,
+                refs: Vec::new(),
+                deltas: Vec::new(),
+                prev_sealed: Vec::new(),
+                new_next_id: None,
+            });
+        }
+
+        let open_head: Option<(u64, u64)> = db
+            .prepare_cached(
+                "SELECT id, committed_end FROM segments WHERE kind = ?1 AND sealed = 0 ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row([kind as i64], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+            })
+            .optional()?;
+
+        let mut next_id = next_segment_id(db, kind)?;
+        let mut cur_existing = open_head;
+        let mut active_file: Option<(u64, BufWriter<File>)> = None;
+        let mut refs = Vec::with_capacity(payloads.len());
+        let mut deltas: Vec<BatchSegDelta> = Vec::new();
+        let mut prev_sealed: Vec<u64> = Vec::new();
+        let mut any_created = false;
+        let mut new_next_id: Option<u64> = None;
+
+        for payload in payloads {
+            let len_u32 = u32::try_from(payload.len()).map_err(|_| sc::Fault::Overflow)?;
+            let frame_len = u64::from(len_u32)
+                .checked_add(FRAME_OVERHEAD_BYTES)
+                .ok_or(sc::Fault::Overflow)?;
+            let sha = sha256(payload);
+
+            let can_fit_current = deltas.last().is_some_and(|d| {
+                !d.sealed
+                    && d.new_committed_end
+                        .checked_add(frame_len)
+                        .is_some_and(|end| end <= SEGMENT_TARGET_BYTES)
+            });
+
+            if !can_fit_current {
+                // Flush and fsync the previously open segment before rolling over.
+                if let Some((_, mut writer)) = active_file.take() {
+                    writer.flush()?;
+                    writer
+                        .into_inner()
+                        .map_err(|e| e.into_error())?
+                        .sync_all()?;
+                }
+                if let Some(prev) = deltas.last_mut() {
+                    prev.sealed = true;
+                }
+
+                let (id, off, created) = if deltas.is_empty() {
+                    match cur_existing.take() {
+                        Some((cur_id, cur_end))
+                            if cur_end
+                                .checked_add(frame_len)
+                                .is_some_and(|end| end <= SEGMENT_TARGET_BYTES) =>
+                        {
+                            (cur_id, cur_end, false)
+                        }
+                        Some((cur_id, _)) => {
+                            prev_sealed.push(cur_id);
+                            let allocated = next_id;
+                            next_id = allocated.checked_add(1).ok_or(sc::Fault::Overflow)?;
+                            new_next_id = Some(next_id);
+                            (allocated, 0, true)
+                        }
+                        None => {
+                            let allocated = next_id;
+                            next_id = allocated.checked_add(1).ok_or(sc::Fault::Overflow)?;
+                            new_next_id = Some(next_id);
+                            (allocated, 0, true)
+                        }
+                    }
+                } else {
+                    let allocated = next_id;
+                    next_id = allocated.checked_add(1).ok_or(sc::Fault::Overflow)?;
+                    new_next_id = Some(next_id);
+                    (allocated, 0, true)
+                };
+
+                let path = self.segment_path(kind, id);
+                let mut file = if created {
+                    any_created = true;
+                    open_private_file(&path, true)?
+                } else {
+                    let f = open_private_file(&path, false)?;
+                    let meta_len = f.metadata()?.len();
+                    if meta_len < off {
+                        return Err(sc::Fault::Corrupt.into());
+                    }
+                    if meta_len > off {
+                        f.set_len(off)?;
+                    }
+                    f
+                };
+                file.seek(SeekFrom::Start(off))?;
+                active_file = Some((id, BufWriter::with_capacity(256 * 1024, file)));
+                deltas.push(BatchSegDelta {
+                    id,
+                    added_refs: 0,
+                    new_committed_end: off,
+                    created,
+                    sealed: false,
+                });
+            }
+
+            let delta = deltas.last_mut().expect("active delta initialized above");
+            let off = delta.new_committed_end;
+            let new_end = off.checked_add(frame_len).ok_or(sc::Fault::Overflow)?;
+            let (_, writer) = active_file
+                .as_mut()
+                .expect("active writer initialized above");
+            writer.write_all(&kind.magic())?;
+            writer.write_all(&len_u32.to_le_bytes())?;
+            writer.write_all(payload)?;
+            writer.write_all(&sha)?;
+            delta.added_refs = delta.added_refs.checked_add(1).ok_or(sc::Fault::Overflow)?;
+            delta.new_committed_end = new_end;
+            if new_end >= SEGMENT_TARGET_BYTES {
+                delta.sealed = true;
+            }
+            refs.push(SegmentRef {
+                id: delta.id,
+                off,
+                len: len_u32,
+                sha,
+            });
+        }
+
+        if let Some((_, mut writer)) = active_file.take() {
+            writer.flush()?;
+            writer
+                .into_inner()
+                .map_err(|e| e.into_error())?
+                .sync_all()?;
+        }
+        if any_created {
+            sync_dir(&self.dir)?;
+        }
+
+        Ok(PendingBatchSegUpdate {
+            kind,
+            refs,
+            deltas,
+            prev_sealed,
+            new_next_id,
         })
     }
 
@@ -356,6 +537,50 @@ pub(crate) fn apply_pending_update(db: &Connection, upd: &PendingSegUpdate) -> R
     Ok(())
 }
 
+pub(crate) fn apply_pending_batch_update(
+    db: &Connection,
+    upd: &PendingBatchSegUpdate,
+) -> Result<()> {
+    require(!db.is_autocommit())?;
+    let kind_i = upd.kind as i64;
+    for &prev_id in &upd.prev_sealed {
+        let prev_i = i64::try_from(prev_id).map_err(|_| sc::Fault::Overflow)?;
+        db.prepare_cached("UPDATE segments SET sealed = 1 WHERE kind = ?1 AND id = ?2")?
+            .execute(params![kind_i, prev_i])?;
+    }
+    for delta in &upd.deltas {
+        let id_i = i64::try_from(delta.id).map_err(|_| sc::Fault::Overflow)?;
+        let refs_i = i64::try_from(delta.added_refs).map_err(|_| sc::Fault::Overflow)?;
+        let end_i = i64::try_from(delta.new_committed_end).map_err(|_| sc::Fault::Overflow)?;
+        if delta.created {
+            require(
+                db.prepare_cached(
+                    "INSERT INTO segments (kind, id, live_refs, committed_end, sealed) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![kind_i, id_i, refs_i, end_i, i64::from(delta.sealed)])?
+                    == 1,
+            )?;
+        } else {
+            require(
+                db.prepare_cached(
+                    "UPDATE segments SET live_refs = live_refs + ?3, committed_end = ?4, sealed = ?5 WHERE kind = ?1 AND id = ?2",
+                )?
+                .execute(params![kind_i, id_i, refs_i, end_i, i64::from(delta.sealed)])?
+                    == 1,
+            )?;
+        }
+    }
+    if let Some(next_id) = upd.new_next_id {
+        let next_i = i64::try_from(next_id).map_err(|_| sc::Fault::Overflow)?;
+        let sql = match upd.kind {
+            SegmentKind::Body => "UPDATE meta SET next_body_seg = ?1 WHERE id = 1",
+            SegmentKind::Undo => "UPDATE meta SET next_undo_seg = ?1 WHERE id = 1",
+        };
+        require(db.prepare_cached(sql)?.execute([next_i])? == 1)?;
+    }
+    Ok(())
+}
+
 /// Decrements segment `live_refs` inside an active SQLite transaction and removes zero-ref
 /// rows from `segments`, returning `(kind, id)` pairs to unlink *after* commit succeeds.
 pub(crate) fn release_refs(
@@ -496,14 +721,19 @@ pub(crate) fn verify_private_dir(dir: &Path) -> Result<()> {
 #[cfg(unix)]
 fn current_euid() -> Result<u32> {
     use std::os::unix::fs::MetadataExt;
-    use std::sync::OnceLock;
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
     static EUID: OnceLock<u32> = OnceLock::new();
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(&uid) = EUID.get() {
         return Ok(uid);
     }
     let tmp = std::env::temp_dir().join(format!(
-        ".subcoin-uid-probe-{}-{}",
+        ".subcoin-uid-probe-{}-{}-{}",
         std::process::id(),
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -634,6 +864,57 @@ pub(crate) fn insert_native_block(
             i64::from(blk.overwrite),
         ])? == 1,
     )?;
+    Ok(())
+}
+
+/// Appends a batch of native block bodies and undos to segments (one `sync_all()` per
+/// touched file), then inserts all `blocks` rows and applies aggregated segment updates.
+pub(crate) fn insert_native_block_batch(
+    db: &Connection,
+    segs: &SegmentStore,
+    blocks: &[NativeBlockInsert<'_>],
+) -> Result<()> {
+    require(!db.is_autocommit())?;
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let bodies: Vec<&[u8]> = blocks.iter().map(|b| b.body).collect();
+    let undos: Vec<&[u8]> = blocks.iter().map(|b| b.undo).collect();
+    let body_upd = segs.stage_append_batch(db, SegmentKind::Body, &bodies)?;
+    let undo_upd = segs.stage_append_batch(db, SegmentKind::Undo, &undos)?;
+    apply_pending_batch_update(db, &body_upd)?;
+    apply_pending_batch_update(db, &undo_upd)?;
+    let mut stmt = db.prepare_cached(
+        "INSERT INTO blocks (\
+             hash, admission, height, parent, tip, header, lineage_ctx, \
+             body, undo, \
+             body_seg, body_off, body_len, body_sha, \
+             undo_seg, undo_off, undo_len, undo_sha, \
+             rebuilt, overwrite, pruned\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, X'', X'', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, 0)",
+    )?;
+    for ((blk, bref), uref) in blocks.iter().zip(&body_upd.refs).zip(&undo_upd.refs) {
+        require(
+            stmt.execute(params![
+                blk.hash.as_slice(),
+                blk.admission,
+                i64::from(blk.height),
+                blk.parent.as_slice(),
+                blk.tip_blob,
+                blk.header.as_slice(),
+                blk.lineage_ctx.as_slice(),
+                i64::try_from(bref.id).map_err(|_| sc::Fault::Overflow)?,
+                i64::try_from(bref.off).map_err(|_| sc::Fault::Overflow)?,
+                i64::from(bref.len),
+                bref.sha.as_slice(),
+                i64::try_from(uref.id).map_err(|_| sc::Fault::Overflow)?,
+                i64::try_from(uref.off).map_err(|_| sc::Fault::Overflow)?,
+                i64::from(uref.len),
+                uref.sha.as_slice(),
+                i64::from(blk.overwrite),
+            ])? == 1,
+        )?;
+    }
     Ok(())
 }
 
@@ -825,5 +1106,75 @@ mod tests {
             segs.reconcile(&db),
             Err(StoreError::Fault(sc::Fault::Corrupt))
         ));
+    }
+
+    #[test]
+    fn stage_append_batch_rolls_over_and_reconcile_recovers_uncommitted_rollover() {
+        let segs = SegmentStore::temp();
+        let mut db = Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        let genesis = sc::Tip {
+            hash: crate::btc::genesis_hash(crate::btc::flags::Network::Regtest),
+            height: 0,
+            work: [2, 0, 0, 0],
+        };
+        crate::schema::initialize(&tx, genesis, Some(crate::btc::flags::Network::Regtest), 0)
+            .unwrap();
+        // Seed segment 1 near the 128 MiB target so a batch forces rollover into segment 2.
+        let near_end = SEGMENT_TARGET_BYTES - 100;
+        let path1 = segs.segment_path(SegmentKind::Body, 1);
+        let f1 = open_private_file(&path1, true).unwrap();
+        f1.set_len(near_end).unwrap();
+        f1.sync_all().unwrap();
+        tx.execute(
+            "INSERT INTO segments (kind, id, live_refs, committed_end, sealed) VALUES (0, 1, 1, ?1, 0)",
+            [near_end as i64],
+        )
+        .unwrap();
+        tx.execute("UPDATE meta SET next_body_seg = 2 WHERE id = 1", [])
+            .unwrap();
+        tx.commit().unwrap();
+
+        // Stage a 3-record batch across segment 1 -> segment 2, then ROLLBACK SQLite tx
+        // to simulate a crash right after stage_append_batch fsyncs both segments.
+        let p0 = b"fits-in-seg-1";
+        let p1 =
+            b"rolls-into-seg-2-first-record-exceeding-100-bytes-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+        let p2 = b"also-in-seg-2";
+        {
+            let tx = db.transaction().unwrap();
+            let upd = segs
+                .stage_append_batch(&tx, SegmentKind::Body, &[p0, p1, p2])
+                .unwrap();
+            assert_eq!(upd.refs.len(), 3);
+            assert_eq!(upd.refs[0].id, 1);
+            assert_eq!(upd.refs[1].id, 2);
+            assert_eq!(upd.refs[2].id, 2);
+            assert_eq!(upd.deltas.len(), 2);
+            assert!(upd.deltas[0].sealed);
+            assert!(upd.deltas[1].created);
+            assert_eq!(upd.new_next_id, Some(3));
+            // Drop without commit -> rollback!
+        }
+
+        // Crash recovery: reconcile truncates seg 1 back to `near_end` and unlinks seg 2.
+        segs.reconcile(&db).unwrap();
+        assert_eq!(fs::metadata(&path1).unwrap().len(), near_end);
+        assert!(!segs.segment_path(SegmentKind::Body, 2).exists());
+
+        // Now retry and COMMIT: all 3 records verify and read back identically.
+        let upd = {
+            let tx = db.transaction().unwrap();
+            let upd = segs
+                .stage_append_batch(&tx, SegmentKind::Body, &[p0, p1, p2])
+                .unwrap();
+            apply_pending_batch_update(&tx, &upd).unwrap();
+            tx.commit().unwrap();
+            upd
+        };
+        assert_eq!(segs.read(SegmentKind::Body, upd.refs[0]).unwrap(), p0);
+        assert_eq!(segs.read(SegmentKind::Body, upd.refs[1]).unwrap(), p1);
+        assert_eq!(segs.read(SegmentKind::Body, upd.refs[2]).unwrap(), p2);
+        segs.reconcile(&db).unwrap();
     }
 }

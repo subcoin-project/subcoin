@@ -5,8 +5,9 @@
 //! against an immutable parent snapshot (`UtxoView`) and returns a private
 //! `Transition` without mutating host state or authorizing publication.
 //!
-use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ancestry::{self, Context};
 use crate::bip30::{self, Bip30ConnectClass};
@@ -42,6 +43,19 @@ pub struct Transition {
     pub changes: Vec<Change>,
     pub fees: u64,
     pub overwrite: bool,
+}
+
+/// One prechecked block paired with its contextual parent state for batch validation.
+pub struct BatchBlock<'a> {
+    pub block: &'a Block<'a>,
+    pub ctx: Context,
+}
+
+/// Result of cross-block batch validation: longest valid prefix plus first failing block.
+#[derive(Debug)]
+pub struct BatchValidation {
+    pub transitions: Vec<Transition>,
+    pub failed: Option<(usize, PrecheckError)>,
 }
 
 /// Validates the next non-genesis block on `ctx` against read-only `view`.
@@ -273,36 +287,51 @@ pub fn validate_checked<C: ScriptCrypto + Sync, V: UtxoView>(
         script_jobs.push((tx, spent_coins));
     }
 
-    // Pre-build caches in tx order; on the first `SigCache::new` error stop and
-    // verify only earlier txs, so their script errors beat `cache_err` and
-    // `deferred_err` exactly as sequential verification would.
-    let mut caches = Vec::with_capacity(script_jobs.len());
-    let mut cache_err: Option<Error> = None;
-    for (tx, spent_coins) in &script_jobs {
-        match SigCache::new(crypto, tx, spent_coins, script_flags) {
-            Ok(cache) => caches.push(cache),
-            Err(e) => {
-                cache_err = Some(e);
-                break;
+    // Dense blocks parallelize both `SigCache::new` and input verification per tx;
+    // small tx-count blocks flatten per input so a single huge-input tx still scales.
+    if script_jobs.len() >= 64 {
+        crypto
+            .verify_batch(script_jobs.len(), &|tx_idx| {
+                let (tx, spent_coins) = &script_jobs[tx_idx];
+                let cache = SigCache::new(crypto, tx, spent_coins, script_flags)?;
+                for input_idx in 0..cache.tx().inputs.len() {
+                    spend::verify_input(&cache, input_idx)?;
+                }
+                Ok(())
+            })
+            .map_err(map_context_error)?;
+    } else {
+        // Pre-build caches in tx order; on the first `SigCache::new` error stop and
+        // verify only earlier txs, so their script errors beat `cache_err` and
+        // `deferred_err` exactly as sequential verification would.
+        let mut caches = Vec::with_capacity(script_jobs.len());
+        let mut cache_err: Option<Error> = None;
+        for (tx, spent_coins) in &script_jobs {
+            match SigCache::new(crypto, tx, spent_coins, script_flags) {
+                Ok(cache) => caches.push(cache),
+                Err(e) => {
+                    cache_err = Some(e);
+                    break;
+                }
             }
         }
-    }
-    // Flatten inputs in strict (tx_idx, input_idx) order so the earliest
-    // script error in sequential order wins under parallel verification.
-    let mut flat: Vec<(usize, usize)> = Vec::new();
-    for (tx_idx, cache) in caches.iter().enumerate() {
-        for input_idx in 0..cache.tx().inputs.len() {
-            flat.push((tx_idx, input_idx));
+        // Flatten inputs in strict (tx_idx, input_idx) order so the earliest
+        // script error in sequential order wins under parallel verification.
+        let mut flat: Vec<(usize, usize)> = Vec::new();
+        for (tx_idx, cache) in caches.iter().enumerate() {
+            for input_idx in 0..cache.tx().inputs.len() {
+                flat.push((tx_idx, input_idx));
+            }
         }
-    }
-    crypto
-        .verify_batch(flat.len(), &|job_idx| {
-            let (tx_idx, input_idx) = flat[job_idx];
-            spend::verify_input(&caches[tx_idx], input_idx)
-        })
-        .map_err(map_context_error)?;
-    if let Some(e) = cache_err {
-        return Err(map_context_error(e));
+        crypto
+            .verify_batch(flat.len(), &|job_idx| {
+                let (tx_idx, input_idx) = flat[job_idx];
+                spend::verify_input(&caches[tx_idx], input_idx)
+            })
+            .map_err(map_context_error)?;
+        if let Some(e) = cache_err {
+            return Err(map_context_error(e));
+        }
     }
     if let Some(err) = deferred_err {
         return Err(err);
@@ -322,10 +351,526 @@ pub fn validate_checked<C: ScriptCrypto + Sync, V: UtxoView>(
     })
 }
 
+struct ScannedBlock {
+    hash: Hash,
+    work: [u64; 4],
+    height: u32,
+    net_id: u8,
+    coinbase_out: u64,
+    total_fees: u64,
+    change_start: usize,
+    change_end: usize,
+    overwrite: bool,
+    deferred_err: Option<PrecheckError>,
+}
+
+struct BatchScriptJob<'a> {
+    block_idx: usize,
+    tx: &'a Tx<'a>,
+    spent_coins: Vec<Coin>,
+    script_flags: flags::ScriptFlags,
+}
+
+/// View-free batch scan output ready for parallel script verification after
+/// releasing any storage snapshot lease.
+pub struct PreparedBatch<'a> {
+    scanned: Vec<ScannedBlock>,
+    all_jobs: Vec<BatchScriptJob<'a>>,
+    all_changes: Vec<Change>,
+    early_fail: Option<(usize, PrecheckError)>,
+}
+
+/// Scans a contiguous batch of prechecked blocks against `view` (contextual
+/// checks, BIP30, UTXO lookups, intra-batch MTP, sigops, and undo collection)
+/// without running script verification, so callers can release read snapshots
+/// before calling [`PreparedBatch::verify_scripts`].
+pub fn prepare_batch_checked<'a, C: ScriptCrypto, V: UtxoView>(
+    crypto: &C,
+    blocks: &[BatchBlock<'a>],
+    view: &V,
+) -> PreparedBatch<'a> {
+    if blocks.is_empty() {
+        return PreparedBatch {
+            scanned: Vec::new(),
+            all_jobs: Vec::new(),
+            all_changes: Vec::new(),
+            early_fail: None,
+        };
+    }
+
+    let mut overlay = Overlay::new(view);
+    let mut intra_mtps: Vec<(u32, u32)> = Vec::with_capacity(blocks.len());
+    let mut scanned: Vec<ScannedBlock> = Vec::with_capacity(blocks.len());
+    let mut all_jobs: Vec<BatchScriptJob<'a>> = Vec::new();
+    let mut early_fail: Option<(usize, PrecheckError)> = None;
+
+    for (block_idx, item) in blocks.iter().enumerate() {
+        let block = item.block;
+        let ctx = &item.ctx;
+        intra_mtps.push((ctx.parent_height, ctx.parent_mtp));
+
+        let height = match checked_height(ctx.parent_height) {
+            Ok(h) => h,
+            Err(e) => {
+                early_fail = Some((block_idx, e));
+                break;
+            }
+        };
+        let block_hash = block.hash();
+        if block_hash == genesis_hash(ctx.network) {
+            early_fail = Some((block_idx, PrecheckError::Unsupported("genesis-block")));
+            break;
+        }
+        let work = match ancestry::contextual_header(crypto, block.header(), ctx) {
+            Ok(w) => w,
+            Err(e) => {
+                early_fail = Some((block_idx, map_context_error(e)));
+                break;
+            }
+        };
+        if let Err(e) = ancestry::contextual_block(crypto, block, ctx) {
+            early_fail = Some((block_idx, e));
+            break;
+        }
+
+        // Enforce BIP30 against this block's immediate parent view (including earlier blocks in batch).
+        let enforce_bip30 = match bip30_enforce(
+            ctx.network,
+            height,
+            &block_hash,
+            ctx.bip34_ancestor.as_ref(),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                early_fail = Some((block_idx, e));
+                break;
+            }
+        };
+        if enforce_bip30 {
+            let mut dup_err = None;
+            'bip30: for tx in block.txs() {
+                for idx in 0..tx.outputs.len() {
+                    let Ok(vout) = u32::try_from(idx) else {
+                        dup_err = Some(PrecheckError::Resource("vout-overflow"));
+                        break 'bip30;
+                    };
+                    let key = OutPoint {
+                        txid: tx.txid,
+                        vout,
+                    };
+                    match overlay.get(&key) {
+                        Ok(Some(_)) => {
+                            dup_err = Some(PrecheckError::Invalid("bad-txns-BIP30"));
+                            break 'bip30;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            dup_err = Some(e);
+                            break 'bip30;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = dup_err {
+                early_fail = Some((block_idx, e));
+                break;
+            }
+        }
+
+        let script_flags = flags::script_flags(ctx.network, height, &block_hash);
+        let sigop_flags = if script_flags.p2sh && script_flags.witness {
+            SigOpFlags::P2shWitness
+        } else if script_flags.p2sh {
+            SigOpFlags::P2sh
+        } else {
+            SigOpFlags::LegacyOnly
+        };
+        let (lock_deployment, net_id) = match ctx.network {
+            Network::Mainnet => (LockDeployment::Mainnet, 0u8),
+            Network::Regtest => (LockDeployment::Regtest, 1u8),
+        };
+
+        let Some((coinbase, rest)) = block.txs().split_first() else {
+            early_fail = Some((block_idx, PrecheckError::Invalid("bad-blk-length")));
+            break;
+        };
+
+        let change_start = overlay.changes.len();
+        overlay.overwrite = false;
+        let mut sigops = SigOpCost::new();
+        let mut total_fees = 0u64;
+
+        let coinbase_out = match tx_value_out(coinbase) {
+            Ok(v) => v,
+            Err(e) => {
+                early_fail = Some((block_idx, e));
+                break;
+            }
+        };
+        if let Err(e) = add_legacy_tx_sigops(&mut sigops, coinbase) {
+            early_fail = Some((block_idx, e));
+            break;
+        }
+        if let Err(e) = add_tx_outputs(
+            &mut overlay,
+            coinbase,
+            height,
+            Some((ctx.network, &block_hash)),
+        ) {
+            early_fail = Some((block_idx, e));
+            break;
+        }
+
+        let mut deferred_err: Option<PrecheckError> = None;
+
+        for tx in rest {
+            let mut spent_coins = Vec::with_capacity(tx.inputs.len());
+            let mut missing = false;
+            for inp in &tx.inputs {
+                match overlay.get(&inp.prev) {
+                    Ok(Some(coin)) => spent_coins.push(coin),
+                    Ok(None) => {
+                        deferred_err =
+                            Some(PrecheckError::Invalid("bad-txns-inputs-missingorspent"));
+                        missing = true;
+                        break;
+                    }
+                    Err(e) => {
+                        deferred_err = Some(e);
+                        missing = true;
+                        break;
+                    }
+                }
+            }
+            if missing {
+                break;
+            }
+
+            let mut value_in = 0u64;
+            for coin in &spent_coins {
+                let spent = CoinSpend {
+                    height: coin.height,
+                    coinbase: coin.coinbase,
+                    sats: coin.sats,
+                };
+                if let Err(e) = spend_step::spend_coin(&mut value_in, height, spent) {
+                    deferred_err = Some(map_spend_error(e));
+                    break;
+                }
+            }
+            if deferred_err.is_some() {
+                break;
+            }
+
+            let value_out = match tx_value_out(tx) {
+                Ok(v) => v,
+                Err(e) => {
+                    deferred_err = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = spend_step::accumulate_tx_fee(&mut total_fees, value_in, value_out) {
+                deferred_err = Some(map_spend_error(e));
+                break;
+            }
+
+            let bip68_active = locks::is_bip68_enforced(lock_deployment, height, tx.version);
+            let mut rel_inputs = Vec::with_capacity(tx.inputs.len());
+            for (inp, coin) in tx.inputs.iter().zip(&spent_coins) {
+                let coin_prev_mtp = if bip68_active
+                    && !locks::is_relative_lock_disabled(inp.sequence)
+                    && locks::is_relative_lock_time_based(inp.sequence)
+                {
+                    let prev_h = coin.height.saturating_sub(1);
+                    if let Some(&(_, m)) = intra_mtps.iter().find(|&&(h, _)| h == prev_h) {
+                        m
+                    } else {
+                        match view.mtp(prev_h) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                deferred_err = Some(map_view_error(e));
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    0
+                };
+                rel_inputs.push(RelativeLockInput {
+                    sequence: inp.sequence,
+                    coin_height: coin.height,
+                    coin_prev_mtp,
+                });
+            }
+            if deferred_err.is_some() {
+                break;
+            }
+            let seq_ok = match locks::check_sequence_locks(
+                lock_deployment,
+                height,
+                ctx.parent_mtp,
+                tx.version,
+                &rel_inputs,
+            ) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    deferred_err = Some(map_lock_error(e));
+                    break;
+                }
+            };
+            if !seq_ok {
+                deferred_err = Some(PrecheckError::Invalid("bad-txns-nonfinal"));
+                break;
+            }
+
+            if let Err(e) = add_legacy_tx_sigops(&mut sigops, tx) {
+                deferred_err = Some(e);
+                break;
+            }
+            for (inp, coin) in tx.inputs.iter().zip(&spent_coins) {
+                if let Err(e) = sigops.add_spent_input(
+                    &coin.script,
+                    inp.script,
+                    inp.witness.last().copied(),
+                    sigop_flags,
+                    witness::is_p2sh,
+                    |s| WitnessProgram::decode(s).map(|p| (p.version().as_u8(), p.program())),
+                ) {
+                    deferred_err = Some(map_sigop_error(e));
+                    break;
+                }
+            }
+            if deferred_err.is_some() {
+                break;
+            }
+
+            for (inp, coin) in tx.inputs.iter().zip(&spent_coins) {
+                if let Err(e) = overlay.spend(inp.prev, coin.clone()) {
+                    deferred_err = Some(e);
+                    break;
+                }
+            }
+            if deferred_err.is_some() {
+                break;
+            }
+            if let Err(e) = add_tx_outputs(&mut overlay, tx, height, None) {
+                deferred_err = Some(e);
+                break;
+            }
+            all_jobs.push(BatchScriptJob {
+                block_idx,
+                tx,
+                spent_coins,
+                script_flags,
+            });
+        }
+
+        let stop_after = deferred_err.is_some()
+            || !money::coinbase_within_reward(coinbase_out, net_id, height, total_fees);
+        scanned.push(ScannedBlock {
+            hash: block_hash,
+            work,
+            height,
+            net_id,
+            coinbase_out,
+            total_fees,
+            change_start,
+            change_end: overlay.changes.len(),
+            overwrite: overlay.overwrite,
+            deferred_err,
+        });
+        if stop_after {
+            break;
+        }
+    }
+
+    let (all_changes, _) = overlay.into_changes();
+    PreparedBatch {
+        scanned,
+        all_jobs,
+        all_changes,
+        early_fail,
+    }
+}
+
+impl<'a> PreparedBatch<'a> {
+    /// Runs one flat cross-block parallel script verification pass with
+    /// lowest-index error precedence and returns the longest valid prefix.
+    pub fn verify_scripts<C: ScriptCrypto + Sync>(self, crypto: &C) -> BatchValidation {
+        let Self {
+            scanned,
+            all_jobs,
+            all_changes,
+            early_fail,
+        } = self;
+        if scanned.is_empty() {
+            return BatchValidation {
+                transitions: Vec::new(),
+                failed: early_fail,
+            };
+        }
+
+        let first_bad_job = AtomicUsize::new(usize::MAX);
+        let script_res = crypto.verify_batch(all_jobs.len(), &|job_idx| {
+            let job = &all_jobs[job_idx];
+            let res = (|| {
+                let cache = SigCache::new(crypto, job.tx, &job.spent_coins, job.script_flags)?;
+                for input_idx in 0..cache.tx().inputs.len() {
+                    spend::verify_input(&cache, input_idx)?;
+                }
+                Ok(())
+            })();
+            if res.is_err() {
+                first_bad_job.fetch_min(job_idx, Ordering::AcqRel);
+            }
+            res
+        });
+        let script_fail: Option<(usize, PrecheckError)> = match script_res {
+            Ok(()) => None,
+            Err(err) => {
+                let bad_job = first_bad_job.load(Ordering::Acquire);
+                let bad_block = all_jobs.get(bad_job).map_or(0, |j| j.block_idx);
+                Some((bad_block, map_context_error(err)))
+            }
+        };
+
+        let mut transitions = Vec::with_capacity(scanned.len());
+        let mut failed: Option<(usize, PrecheckError)> = None;
+
+        for (block_idx, sb) in scanned.iter().enumerate() {
+            if let Some((sb_idx, err)) = script_fail
+                && sb_idx == block_idx
+            {
+                failed = Some((block_idx, err));
+                break;
+            }
+            if let Some(err) = sb.deferred_err {
+                failed = Some((block_idx, err));
+                break;
+            }
+            if !money::coinbase_within_reward(sb.coinbase_out, sb.net_id, sb.height, sb.total_fees)
+            {
+                failed = Some((block_idx, PrecheckError::Invalid("bad-cb-amount")));
+                break;
+            }
+            transitions.push(Transition {
+                hash: sb.hash,
+                work: sb.work,
+                changes: all_changes[sb.change_start..sb.change_end].to_vec(),
+                fees: sb.total_fees,
+                overwrite: sb.overwrite,
+            });
+        }
+
+        if failed.is_none() {
+            failed = early_fail;
+        }
+
+        BatchValidation {
+            transitions,
+            failed,
+        }
+    }
+}
+
+/// Validates a contiguous batch of prechecked blocks against `view` using one shared
+/// cross-block parallel script verification pass while preserving exact sequential
+/// consensus semantics, per-block BIP30 parent views, intra-batch MTP lookups,
+/// per-block undo journals, and earliest-error precedence.
+pub fn validate_batch_checked<C: ScriptCrypto + Sync, V: UtxoView>(
+    crypto: &C,
+    blocks: &[BatchBlock<'_>],
+    view: &V,
+) -> BatchValidation {
+    prepare_batch_checked(crypto, blocks, view).verify_scripts(crypto)
+}
+
+/// Open-addressed `#![no_std]` hash map keyed by `OutPoint` (SHA-256d txid + vout).
+/// Eliminates `BTreeMap` O(log N) pointer chasing across 16k+ UTXO mutations/block.
+struct OutPointMap {
+    slots: Vec<Option<(OutPoint, Option<Coin>)>>,
+    len: usize,
+}
+
+impl OutPointMap {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash_key(k: &OutPoint) -> usize {
+        let head = u64::from_le_bytes([
+            k.txid[0], k.txid[1], k.txid[2], k.txid[3], k.txid[4], k.txid[5], k.txid[6], k.txid[7],
+        ]);
+        let mixed = head
+            .wrapping_add(u64::from(k.vout).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        (mixed ^ (mixed >> 32)) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut next: Vec<Option<(OutPoint, Option<Coin>)>> = vec![None; new_cap];
+        for entry in self.slots.drain(..).flatten() {
+            let mut idx = Self::hash_key(&entry.0) & mask;
+            while next[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = Some(entry);
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    fn get(&self, key: &OutPoint) -> Option<&Option<Coin>> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            match &self.slots[idx] {
+                Some((k, v)) if k == key => return Some(v),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    fn insert(&mut self, key: OutPoint, val: Option<Coin>) -> Option<Option<Coin>> {
+        if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 6 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(&key) & mask;
+        loop {
+            match &mut self.slots[idx] {
+                Some((k, existing)) if *k == key => {
+                    return Some(core::mem::replace(existing, val));
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                slot @ None => {
+                    *slot = Some((key, val));
+                    self.len += 1;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 // The map serves reads, the journal preserves transaction order for undo.
 struct Overlay<'a, V: UtxoView> {
     parent: &'a V,
-    entries: BTreeMap<OutPoint, Option<Coin>>,
+    entries: OutPointMap,
     changes: Vec<Change>,
     overwrite: bool,
 }
@@ -334,7 +879,7 @@ impl<'a, V: UtxoView> Overlay<'a, V> {
     fn new(parent: &'a V) -> Self {
         Self {
             parent,
-            entries: BTreeMap::new(),
+            entries: OutPointMap::new(),
             changes: Vec::new(),
             overwrite: false,
         }
@@ -543,6 +1088,7 @@ fn map_lock_error(err: LockDomainError) -> PrecheckError {
 mod tests {
     use super::*;
     use crate::{Crypto, OP_TRUE};
+    use alloc::collections::BTreeMap;
     use alloc::vec;
     extern crate std;
     use std::sync::Mutex;
@@ -603,7 +1149,7 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct MockView {
         coins: BTreeMap<OutPoint, Coin>,
         mtps: BTreeMap<u32, u32>,
@@ -1306,5 +1852,97 @@ mod tests {
             Err(PrecheckError::Invalid("EVAL_FALSE"))
         );
         assert_eq!(*crypto.counts.lock().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn batch_validation_matches_sequential_with_intra_batch_spends_and_prefix_cutoff() {
+        let crypto = RecordingCrypto::new();
+        let view = view_with(&[(0x01, vec![OP_TRUE]), (0x02, vec![0x00])]);
+        let ctx1 = regtest_ctx(19);
+        // Block 1 spends pre-existing 0x01 and creates a new spendable output.
+        let tx1 = spend_tx(&[outpoint(0x01)]);
+        let raw1 = build_block(
+            &ctx1,
+            &[coinbase_tx(20, &[(5_000_000_000, &[OP_TRUE])]), tx1],
+        );
+        let blk1 = Block::check(&crypto, &raw1, Network::Regtest).unwrap();
+        let tx1_id = blk1.txs()[1].txid;
+
+        // Block 2 spends Block 1's output (intra-batch spend!).
+        let ctx2 = Context {
+            parent_hash: blk1.hash(),
+            parent_height: 20,
+            parent_mtp: ctx1.parent_mtp + 1,
+            ..ctx1
+        };
+        let raw2 = build_block(
+            &ctx2,
+            &[
+                coinbase_tx(21, &[(5_000_000_000, &[OP_TRUE])]),
+                spend_tx(&[OutPoint {
+                    txid: tx1_id,
+                    vout: 0,
+                }]),
+            ],
+        );
+        let blk2 = Block::check(&crypto, &raw2, Network::Regtest).unwrap();
+
+        // Block 3 has a failing script on 0x02 followed by a missing-input deferred error;
+        // batch must commit prefix [Block 1, Block 2] and report Block 3's EVAL_FALSE.
+        let ctx3 = Context {
+            parent_hash: blk2.hash(),
+            parent_height: 21,
+            parent_mtp: ctx2.parent_mtp + 1,
+            ..ctx2
+        };
+        let raw3 = build_block(
+            &ctx3,
+            &[
+                coinbase_tx(22, &[(5_000_000_000, &[OP_TRUE])]),
+                spend_tx(&[outpoint(0x02)]),
+                spend_tx(&[outpoint(0x99)]),
+            ],
+        );
+        let blk3 = Block::check(&crypto, &raw3, Network::Regtest).unwrap();
+
+        // Sequential reference for blocks 1 & 2.
+        let seq1 = validate_checked(&crypto, &blk1, &ctx1, &view).unwrap();
+        let mut view_after_1 = view.clone();
+        for ch in &seq1.changes {
+            match (&ch.before, &ch.after) {
+                (Some(_), None) => {
+                    view_after_1.coins.remove(&ch.key);
+                }
+                (None, Some(c)) => {
+                    view_after_1.coins.insert(ch.key, c.clone());
+                }
+                _ => unreachable!(),
+            }
+        }
+        let seq2 = validate_checked(&crypto, &blk2, &ctx2, &view_after_1).unwrap();
+
+        let batch = validate_batch_checked(
+            &crypto,
+            &[
+                BatchBlock {
+                    block: &blk1,
+                    ctx: ctx1,
+                },
+                BatchBlock {
+                    block: &blk2,
+                    ctx: ctx2,
+                },
+                BatchBlock {
+                    block: &blk3,
+                    ctx: ctx3,
+                },
+            ],
+            &view,
+        );
+        assert_eq!(batch.transitions, vec![seq1, seq2]);
+        assert_eq!(
+            batch.failed,
+            Some((2, PrecheckError::Invalid("EVAL_FALSE")))
+        );
     }
 }

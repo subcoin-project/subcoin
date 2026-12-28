@@ -42,6 +42,195 @@ pub struct Checked {
         std::result::Result<(sc::extension::Extension, Option<sc::append::Branch>), ReadErr>,
 }
 
+/// Owned, single-use cross-block direct-extension batch validation job.
+#[must_use = "complete batch validation before starting another publication"]
+pub struct BatchValidation {
+    pub(super) store: Arc<db::Store>,
+    pub(super) anchor: sc::extension::Anchor,
+    pub(super) lineage: sc::lineage::Lineage,
+    pub(super) raws: Vec<Vec<u8>>,
+}
+
+/// Result of `BatchValidation::verify`: longest valid contiguous prefix plus first error (if any).
+pub struct CheckedBatch {
+    pub(super) job: BatchValidation,
+    pub(super) extensions: Vec<sc::extension::Extension>,
+    pub(super) failed: Option<(usize, ReadErr)>,
+}
+
+struct DirectPinView<'a> {
+    pin: &'a db::DirectReadPin,
+    host_err: std::cell::RefCell<Option<ReadErr>>,
+}
+
+impl<'a> DirectPinView<'a> {
+    fn new(pin: &'a db::DirectReadPin) -> Self {
+        Self {
+            pin,
+            host_err: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn record_err(&self, e: db::StoreError) -> btc::Error {
+        match e {
+            db::StoreError::Fault(Fault::Busy | Fault::Expired) => {
+                *self.host_err.borrow_mut() = Some(ReadErr::Busy(format!("direct pin: {e:?}")));
+                btc::Error::Deferred("snapshot-expired")
+            }
+            other => {
+                *self.host_err.borrow_mut() = Some(ReadErr::Host(format!("direct pin: {other:?}")));
+                btc::Error::Unsupported("direct-pin-host")
+            }
+        }
+    }
+}
+
+impl subcoin_consensus::native::UtxoView for DirectPinView<'_> {
+    fn coin(&self, key: &btc::OutPoint) -> std::result::Result<Option<btc::Coin>, btc::Error> {
+        self.pin.coin(key).map_err(|e| self.record_err(e))
+    }
+
+    fn mtp(&self, height: u32) -> std::result::Result<u32, btc::Error> {
+        self.pin.mtp(height).map_err(|e| self.record_err(e))
+    }
+}
+
+impl BatchValidation {
+    pub fn verify(self, crypto: &ScriptVerifier) -> CheckedBatch {
+        let slices: Vec<&[u8]> = self.raws.iter().map(Vec::as_slice).collect();
+        let network = self.lineage.context(self.anchor.now).network;
+        type PrecheckItem<'a> = std::result::Result<
+            (subcoin_consensus::precheck::Block<'a>, btc::Hash),
+            subcoin_consensus::precheck::PrecheckError,
+        >;
+        let prechecked: Vec<PrecheckItem<'_>> = if slices.len() >= 2 {
+            let workers = std::thread::available_parallelism()
+                .map_or(8, |n| n.get().clamp(1, 16))
+                .min(slices.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<PrecheckItem<'_>>>> = (0..slices.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let slices = &slices;
+                    let slots = &slots;
+                    s.spawn(move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= slices.len() {
+                                break;
+                            }
+                            let raw = slices[i];
+                            let res =
+                                subcoin_consensus::precheck::Block::check(crypto, raw, network)
+                                    .map(|b| (b, btc::Crypto::sha256d(crypto, raw)));
+                            *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(res);
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| {
+                    m.into_inner()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .expect("every batch slot populated")
+                })
+                .collect()
+        } else {
+            slices
+                .iter()
+                .map(|&raw| {
+                    subcoin_consensus::precheck::Block::check(crypto, raw, network)
+                        .map(|b| (b, btc::Crypto::sha256d(crypto, raw)))
+                })
+                .collect()
+        };
+
+        // Acquire the 5-second snapshot lease ONLY for UTXO/MTP lookup scanning,
+        // then release it before CPU-bound parallel script verification.
+        let pin = match self
+            .store
+            .pin_direct(self.lineage.tip(), self.anchor.generation)
+        {
+            Ok(pin) => pin,
+            Err(db::StoreError::Fault(Fault::Busy | Fault::Expired)) => {
+                return CheckedBatch {
+                    job: self,
+                    extensions: Vec::new(),
+                    failed: Some((0, ReadErr::Busy("direct batch pin busy".into()))),
+                };
+            }
+            Err(e) => {
+                return CheckedBatch {
+                    job: self,
+                    extensions: Vec::new(),
+                    failed: Some((0, ReadErr::Host(format!("direct batch pin: {e:?}")))),
+                };
+            }
+        };
+        let view = DirectPinView::new(&pin);
+        let prepared_res = sc::extension::prepare_batch_prechecked(
+            crypto,
+            &self.lineage,
+            self.anchor,
+            &prechecked,
+            &view,
+        );
+        let host_err = view.host_err.into_inner();
+        let release_res = pin.finish();
+        if let Err(e) = release_res {
+            let err = match e {
+                db::StoreError::Fault(Fault::Busy | Fault::Expired) => {
+                    ReadErr::Busy("direct batch snapshot expired".into())
+                }
+                _ => ReadErr::Host(format!("direct batch pin finish: {e:?}")),
+            };
+            return CheckedBatch {
+                job: self,
+                extensions: Vec::new(),
+                failed: Some((0, err)),
+            };
+        }
+        if let Some(err) = host_err {
+            return CheckedBatch {
+                job: self,
+                extensions: Vec::new(),
+                failed: Some((0, err)),
+            };
+        }
+        let prepared = match prepared_res {
+            Ok(p) => p,
+            Err(e) => {
+                return CheckedBatch {
+                    job: self,
+                    extensions: Vec::new(),
+                    failed: Some((0, ReadErr::Local(format!("admission: {e:?}")))),
+                };
+            }
+        };
+        let res = prepared.verify_scripts(crypto);
+        let extensions = res.extensions;
+        let failed = res.failed.map(|(idx, e)| {
+            let re = match e {
+                subcoin_consensus::precheck::PrecheckError::Deferred(msg) => {
+                    ReadErr::Busy(format!("admission deferred: {msg}"))
+                }
+                other => ReadErr::Local(format!("admission: {other:?}")),
+            };
+            (idx, re)
+        });
+        drop(prechecked);
+        CheckedBatch {
+            job: self,
+            extensions,
+            failed,
+        }
+    }
+}
+
 impl Validation {
     pub fn verify(self, crypto: &ScriptVerifier) -> Checked {
         let anchor = self.anchor;
