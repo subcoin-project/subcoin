@@ -24,7 +24,6 @@ use subcoin_node::{
 };
 use subcoin_rpc::codec::{self, NodeStatus, RecoveryState, RpcRequest};
 
-const CHECKPOINT_EVERY: usize = 2_000;
 const PRUNE_CHECK_EVERY: usize = 64;
 const DISK_CHECK_EVERY: usize = 256;
 const PROGRESS_LOG_BLOCKS: usize = 100;
@@ -36,7 +35,7 @@ const TIP_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const PEER_ROTATE_INTERVAL: Duration = Duration::from_secs(900);
 const SECONDARY_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(300);
-const PIPELINE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const PIPELINE_STALL_TIMEOUT: Duration = Duration::from_secs(peer::window::PIPELINE_STALL_SECS);
 const BUSY_MAX_RETRIES: usize = 8;
 
 fn validation_deadline(network: subcoin_p2p::session::Network) -> Duration {
@@ -459,6 +458,139 @@ fn recover_missing_history(
     }
 }
 
+fn admit_batch(
+    owner: &mut Owner<'_>,
+    live: &Live<'_>,
+    cfg: &Config,
+    mut generation: u64,
+    items: Vec<(SocketAddr, [u8; 32], Vec<u8>)>,
+) -> std::result::Result<(u64, u32, bool), (SocketAddr, Failure)> {
+    if items.is_empty() {
+        let (tip, cur_gen) = owner
+            .call(Some(generation), |c| c.position())
+            .map_err(|e| (SocketAddr::from(([0, 0, 0, 0], 0)), Failure::from(e)))?;
+        return Ok((cur_gen, tip.height, false));
+    }
+    let (cur_tip, _) = owner
+        .call(Some(generation), |c| c.position())
+        .map_err(|e| (items[0].0, Failure::from(e)))?;
+    // Use fast cross-block ExtendBatch ONLY when all blocks form a direct chain
+    // extending the active tip; fall back to single-block admit on any fork/side-branch.
+    let mut is_direct_chain = items[0].2.get(4..36) == Some(cur_tip.hash.as_slice());
+    if is_direct_chain {
+        for pair in items.windows(2) {
+            if pair[1].2.get(4..36) != Some(pair[0].1.as_slice()) {
+                is_direct_chain = false;
+                break;
+            }
+        }
+    }
+    if is_direct_chain && !items.is_empty() {
+        let mut sources: Vec<SocketAddr> = Vec::with_capacity(items.len());
+        let mut raws: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+        for (src, _, body) in items {
+            sources.push(src);
+            raws.push(body);
+        }
+        let mut offset = 0usize;
+        let mut last_height = cur_tip.height;
+        while !raws.is_empty() {
+            let start_offset = offset;
+            let wall = now().map_err(|e| (sources[start_offset], Failure::from(e)))?;
+            let batch_res = call_with_busy_retry_batch(live.stop, raws, |raws_attempt| {
+                let job = owner.call(Some(generation), move |c| {
+                    c.prepare_batch(raws_attempt, wall)
+                })?;
+                let checked = live
+                    .activity
+                    .run(live.deadline, "verify_batch", || job.verify(&live.crypto));
+                Ok(owner.call(Some(generation), move |c| c.publish_batch(checked))?)
+            })
+            .map_err(|e| (sources[start_offset], e))?;
+
+            let committed_n = batch_res.committed.len();
+            if let Some(last) = batch_res.committed.last() {
+                generation = last.generation;
+                last_height = last.tip.height;
+            }
+            offset += committed_n;
+            raws = batch_res.uncommitted_raws;
+
+            match batch_res.failed {
+                None => break,
+                Some((rel_idx, Admission::Refused(reason))) => {
+                    let bad_src = attribute_batch_source(&sources, start_offset, rel_idx);
+                    return Err((bad_src, Failure::Peer(reason)));
+                }
+                Some((rel_idx, Admission::Busy(reason))) => {
+                    if committed_n > 0 && !raws.is_empty() {
+                        continue;
+                    }
+                    let bad_src = attribute_batch_source(&sources, start_offset, rel_idx);
+                    return Err((bad_src, Failure::LocalBusy(reason)));
+                }
+                Some((rel_idx, Admission::MissingHistory(range))) => {
+                    let bad_src = attribute_batch_source(&sources, start_offset, rel_idx);
+                    return Err((bad_src, Failure::MissingHistory(range)));
+                }
+                Some((_, Admission::Accepted(()))) => break,
+            }
+        }
+        return Ok((generation, last_height, true));
+    }
+
+    let mut last_h = cur_tip.height;
+    let mut any_active = false;
+    for (src, hash, block) in items {
+        let (next, tip_h, active) =
+            admit(owner, live, cfg, generation, hash, block).map_err(|e| (src, e))?;
+        generation = next;
+        last_h = tip_h;
+        any_active |= active;
+    }
+    Ok((generation, last_h, any_active))
+}
+
+fn attribute_batch_source(
+    sources: &[SocketAddr],
+    start_offset: usize,
+    rel_idx: usize,
+) -> SocketAddr {
+    sources
+        .get(start_offset.saturating_add(rel_idx))
+        .copied()
+        .unwrap_or(sources[0])
+}
+
+fn call_with_busy_retry_batch<F>(
+    stop: &AtomicBool,
+    mut raws: Vec<Vec<u8>>,
+    mut f: F,
+) -> std::result::Result<subcoin_node::direct::BatchAdmission, Failure>
+where
+    F: FnMut(Vec<Vec<u8>>) -> std::result::Result<subcoin_node::direct::BatchAdmission, Failure>,
+{
+    let mut backoff = Duration::from_millis(50);
+    for attempt in 0..=BUSY_MAX_RETRIES {
+        let res = f(raws)?;
+        let is_pure_busy =
+            res.committed.is_empty() && matches!(res.failed, Some((_, Admission::Busy(_))));
+        if !is_pure_busy {
+            return Ok(res);
+        }
+        if attempt == BUSY_MAX_RETRIES
+            || stop.load(Ordering::Acquire)
+            || res.uncommitted_raws.is_empty()
+        {
+            return Ok(res);
+        }
+        raws = res.uncommitted_raws;
+        thread::park_timeout(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(400));
+    }
+    unreachable!("loop returns on final attempt")
+}
+
 fn admit(
     owner: &mut Owner<'_>,
     live: &Live<'_>,
@@ -529,7 +661,10 @@ fn segments_total_bytes(datadir: &Path) -> u64 {
         .sum()
 }
 
-/// Incremental prune + cache checkpoint + low-disk guard during IBD and steady state.
+/// Incremental prune and low-disk guard during IBD and steady state.
+/// In `--ibd-cache` mode, UTXO flushes are driven by `CoinCache::needs_flush()`
+/// (resident dirty memory >= 50% `--dbcache` or `max_redo_lag`), disk-target
+/// pressure (`--prune-target-mib`), low free space, or clean shutdown.
 #[allow(clippy::too_many_arguments)]
 fn maintain_storage(
     owner: &mut Owner<'_>,
@@ -542,36 +677,31 @@ fn maintain_storage(
     stop: &AtomicBool,
 ) -> std::result::Result<(), Failure> {
     const PRUNE_WINDOW: u32 = 64;
-    if cfg.ibd_cache {
-        *since_checkpoint += 1;
-        if *since_checkpoint >= CHECKPOINT_EVERY {
-            match owner.call(Some(generation), |c| c.checkpoint_coins()) {
-                Ok(()) => *since_checkpoint = 0,
-                Err(subcoin_node::NodeError::Fault(subcoin_node::direct::Fault::Busy)) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
+    let _ = since_checkpoint;
     if cfg.prune {
         *since_prune_check += 1;
         if *since_prune_check >= PRUNE_CHECK_EVERY && tip_height >= cfg.prune_retain {
             *since_prune_check = 0;
-            let need_target_prune = cfg.prune_target_mib.is_none_or(|target_mib| {
+            let over_target_bytes = cfg.prune_target_mib.is_some_and(|target_mib| {
                 segments_total_bytes(&cfg.datadir) > target_mib.saturating_mul(1024 * 1024)
             });
+            let need_target_prune = cfg.prune_target_mib.is_none() || over_target_bytes;
             if need_target_prune {
                 let safe_retain = tip_height.saturating_sub(cfg.prune_retain);
-                let (coins_h, floor) = owner.call(Some(generation), |c| {
+                let (mut coins_h, floor) = owner.call(Some(generation), |c| {
                     Ok((c.coins_height()?, c.current_floor()?))
                 })?;
-                if cfg.ibd_cache && coins_h < safe_retain {
+                // Force a CoinCache flush ONLY when `--prune-target-mib` disk
+                // pressure requires reclaiming segments beyond `coins_height`.
+                if cfg.ibd_cache && over_target_bytes && coins_h < safe_retain {
                     match owner.call(Some(generation), |c| c.checkpoint_coins()) {
-                        Ok(()) => *since_checkpoint = 0,
+                        Ok(()) => {
+                            coins_h = owner.call(Some(generation), |c| c.coins_height())?;
+                        }
                         Err(subcoin_node::NodeError::Fault(subcoin_node::direct::Fault::Busy)) => {}
                         Err(e) => return Err(e.into()),
                     }
                 }
-                let coins_h = owner.call(Some(generation), |c| c.coins_height())?;
                 let cutoff = safe_retain.min(coins_h);
                 if floor.saturating_add(PRUNE_WINDOW) <= cutoff {
                     for _ in 0..8 {
@@ -737,6 +867,7 @@ fn session(
     let mut current = tip.hash;
     let mut peer = peer::Peer::connect(addr, tip.height, now()?, locator, cfg.network)
         .map_err(Failure::Peer)?;
+    let mut download_pool = peer::window::DownloadPool::new();
     live.runtime.peers_connected.store(1, Ordering::Release);
     loop {
         if live.stop.load(Ordering::Acquire) {
@@ -815,26 +946,40 @@ fn session(
         let mut expected = pending.iter();
         let mut failure = None;
         if !pending.is_empty() {
-            let result = peer.download(
+            let outcome = download_pool.download_pipelined_batched(
+                &mut peer,
                 &cfg.peers,
                 tip.height,
                 now()?,
                 pending,
-                |hash, height, block| {
+                PIPELINE_STALL_TIMEOUT,
+                |batch| {
                     let apply = || -> std::result::Result<(), Failure> {
                         if live.stop.load(Ordering::Acquire) {
                             return Err(Failure::Host("stopping".into()));
                         }
-                        let Some(&(header, wanted, h)) = expected.next() else {
-                            return Err(Failure::Host("unrequested completion".into()));
-                        };
-                        if hash != wanted || height != h || !block.starts_with(&header) {
-                            return Err(Failure::Peer("unexpected block header or order".into()));
+                        let mut validated_items = Vec::with_capacity(batch.len());
+                        for (src, _hdr, hash, height, block) in batch {
+                            let Some(&(header, wanted, h)) = expected.next() else {
+                                return Err(Failure::Host("unrequested completion".into()));
+                            };
+                            if hash != wanted || height != h || !block.starts_with(&header) {
+                                return Err(Failure::Peer(
+                                    "unexpected block header or order".into(),
+                                ));
+                            }
+                            validated_items.push((src, hash, block));
                         }
+                        let n = validated_items.len();
                         let (next, tip_h, active) =
-                            admit(owner, live, cfg, generation, hash, block)?;
+                            admit_batch(owner, live, cfg, generation, validated_items)
+                                .map_err(|(_, e)| e)?;
                         generation = next;
                         if active {
+                            *since_prune = since_prune.saturating_add(n.saturating_sub(1));
+                            *since_disk = since_disk.saturating_add(n.saturating_sub(1));
+                            progress.blocks_since =
+                                progress.blocks_since.saturating_add(n.saturating_sub(1));
                             maintain_storage(
                                 owner,
                                 cfg,
@@ -863,7 +1008,9 @@ fn session(
             if let Some(err) = failure {
                 return Err(err);
             }
-            result.map_err(Failure::Peer)?;
+            if let Some((_, err)) = outcome.failed_source {
+                return Err(Failure::Peer(err.to_string()));
+            }
             if expected.next().is_some() {
                 return Err(Failure::Host("incomplete download".into()));
             }
@@ -913,7 +1060,7 @@ fn sync_and_refresh_public(
             let wall = now()?;
             if public_peers.pool.needs_reseed(mono, wall, ibd) {
                 public_peers.pool.mark_reseed_attempt(mono);
-                match crate::discovery::resolve_mainnet_seeds(8) {
+                match crate::discovery::resolve_mainnet_seeds(64) {
                     Ok(addrs) => {
                         public_peers
                             .pool
@@ -1109,36 +1256,53 @@ fn sync_and_refresh_public(
                     let mut expected = pending.iter();
                     let mut failure: Option<Failure> = None;
                     let mut failure_src: Option<SocketAddr> = None;
-                    let outcome = download_pool.download_pipelined(
+                    let outcome = download_pool.download_pipelined_batched(
                         &mut peer,
                         &pool_addrs,
                         tip.height,
                         now()?,
                         pending,
                         PIPELINE_STALL_TIMEOUT,
-                        |src, hash, height, block| {
-                            let apply = || -> std::result::Result<(), Failure> {
+                        |batch| {
+                            let apply = || -> std::result::Result<(), (SocketAddr, Failure)> {
                                 if live.stop.load(Ordering::Acquire) {
-                                    return Err(Failure::Host("stopping".into()));
+                                    let src = batch.first().map_or(lead, |b| b.0);
+                                    return Err((src, Failure::Host("stopping".into())));
                                 }
-                                let Some(&(header, wanted, h)) = expected.next() else {
-                                    return Err(Failure::Host("unrequested completion".into()));
-                                };
-                                if hash != wanted || height != h || !block.starts_with(&header) {
-                                    return Err(Failure::Peer(
-                                        "unexpected block header or order".into(),
-                                    ));
+                                let mut validated_items = Vec::with_capacity(batch.len());
+                                for (src, _hdr, hash, height, block) in batch {
+                                    let Some(&(header, wanted, h)) = expected.next() else {
+                                        return Err((
+                                            src,
+                                            Failure::Host("unrequested completion".into()),
+                                        ));
+                                    };
+                                    if hash != wanted || height != h || !block.starts_with(&header)
+                                    {
+                                        return Err((
+                                            src,
+                                            Failure::Peer(
+                                                "unexpected block header or order".into(),
+                                            ),
+                                        ));
+                                    }
+                                    validated_items.push((src, hash, block));
                                 }
-                                let (next, tip_h, active_flag) = admit(
+                                let n = validated_items.len();
+                                let first_src = validated_items.first().map_or(lead, |x| x.0);
+                                let (next, tip_h, active_flag) = admit_batch(
                                     &mut Owner::Running(queue),
                                     live,
                                     cfg,
                                     generation,
-                                    hash,
-                                    block,
+                                    validated_items,
                                 )?;
                                 generation = next;
                                 if active_flag {
+                                    since_prune = since_prune.saturating_add(n.saturating_sub(1));
+                                    since_disk = since_disk.saturating_add(n.saturating_sub(1));
+                                    progress.blocks_since =
+                                        progress.blocks_since.saturating_add(n.saturating_sub(1));
                                     maintain_storage(
                                         &mut Owner::Running(queue),
                                         cfg,
@@ -1148,7 +1312,8 @@ fn sync_and_refresh_public(
                                         &mut since_prune,
                                         &mut since_disk,
                                         live.stop,
-                                    )?;
+                                    )
+                                    .map_err(|e| (first_src, e))?;
                                     progress.maybe_log(
                                         &mut Owner::Running(queue),
                                         live.runtime,
@@ -1158,7 +1323,7 @@ fn sync_and_refresh_public(
                                 }
                                 Ok(())
                             };
-                            apply().map_err(|e| {
+                            apply().map_err(|(src, e)| {
                                 failure_src = Some(src);
                                 failure = Some(e);
                                 "body admission stopped".to_string()
@@ -2068,5 +2233,18 @@ mod tests {
     #[test]
     fn mono_secs_is_zero_at_epoch() {
         assert_eq!(mono_secs(Instant::now()), 0);
+    }
+
+    #[test]
+    fn attribute_batch_source_uses_attempt_start_not_post_commit_offset() {
+        let p0: SocketAddr = "1.1.1.1:8333".parse().unwrap();
+        let p1: SocketAddr = "2.2.2.2:8333".parse().unwrap();
+        let p2: SocketAddr = "3.3.3.3:8333".parse().unwrap();
+        let p3: SocketAddr = "4.4.4.4:8333".parse().unwrap();
+        let sources = [p0, p1, p2, p3];
+        // Attempt starting at index 0 commits [0, 1] and rejects rel_idx = 2 -> p2 (not p0/out-of-bounds).
+        assert_eq!(attribute_batch_source(&sources, 0, 2), p2);
+        // Second attempt starting at index 2 rejects rel_idx = 1 -> p3.
+        assert_eq!(attribute_batch_source(&sources, 2, 1), p3);
     }
 }

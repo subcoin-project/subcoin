@@ -22,8 +22,10 @@ const MAINNET_SEEDS: [&str; 8] = [
 ];
 
 pub(crate) const MAINNET_PORT: u16 = 8333;
-const MAX_PEERS: usize = 8;
+const MAX_PEERS: usize = 64;
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+const DNS_QUORUM_GRACE: Duration = Duration::from_secs(2);
+const DNS_QUORUM_SEEDS: usize = 3;
 
 /// Reject all non-global-unicast addresses (see boundary tests).
 pub(crate) fn is_routable(ip: IpAddr) -> bool {
@@ -211,7 +213,9 @@ pub(crate) fn resolve_mainnet_seeds(max_peers: usize) -> Result<Vec<SocketAddr>,
     drop(tx);
     let mut per_seed: Vec<Vec<SocketAddr>> = vec![Vec::new(); MAINNET_SEEDS.len()];
     let mut received = 0usize;
-    let deadline = Instant::now() + DNS_TIMEOUT;
+    let mut useful_seeds = 0usize;
+    let mut deadline = Instant::now() + DNS_TIMEOUT;
+    let mut quorum_hit = false;
     while received < expected {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -219,8 +223,18 @@ pub(crate) fn resolve_mainnet_seeds(max_peers: usize) -> Result<Vec<SocketAddr>,
         }
         match rx.recv_timeout(remaining) {
             Ok((seed_idx, addrs)) => {
+                if addrs.iter().any(|a| a.port() != 0 && is_routable(a.ip())) {
+                    useful_seeds += 1;
+                }
                 per_seed[seed_idx] = addrs;
                 received += 1;
+                if !quorum_hit && useful_seeds >= DNS_QUORUM_SEEDS {
+                    quorum_hit = true;
+                    let grace = Instant::now() + DNS_QUORUM_GRACE;
+                    if grace < deadline {
+                        deadline = grace;
+                    }
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
                 break;
@@ -360,9 +374,10 @@ mod tests {
         .map(|seed| seed.into_iter().map(addr).collect())
         .collect();
         // Pass 1 keeps one peer per netgroup (8.8.4.4 shares 8.8/16 with
-        // 8.8.8.8, so 9.9.9.9 wins); pass 2 then fills the last slot.
-        let peers = select_peers_from_seeds(&seeds, 99);
+        // 8.8.8.8, so 9.9.9.9 wins); pass 2 then fills up to the requested cap.
+        let peers = select_peers_from_seeds(&seeds, 8);
         assert_eq!(peers.len(), 8);
+        assert_eq!(select_peers_from_seeds(&seeds, 99).len(), 12);
         assert_eq!(
             &peers[..4],
             &[

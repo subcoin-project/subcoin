@@ -10,6 +10,7 @@ use super::{
     ReleaseOutcome, SocketAddr, Target, ValidatedHeader, packets,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,22 +23,25 @@ const SERVE_OVERHEAD: usize =
     subcoin_p2p::inbound::HEADER_LEN + MAX_INV_SZ * size_of::<InvVector>();
 const _: () = assert!(
     (MAX_BODY_RESERVED_BYTES as usize - SERVE_OVERHEAD) / FRAME - MAX_SESSIONS as usize
-        <= subcoin_p2p::sync::MAX_BLOCKS_IN_TRANSIT_PER_PEER as usize
+        <= (MAX_SESSIONS as usize) * (subcoin_p2p::sync::MAX_BLOCKS_IN_TRANSIT_PER_PEER as usize)
 );
 
-/// Persistent helper sessions retained by `DownloadPool`.
-pub const MAX_HELPERS: usize = 6;
-/// Global in-flight block window, bounded by reservation credits below.
-pub const MAX_IN_FLIGHT_BLOCKS: usize = 12;
-/// Per-peer in-flight cap (tighter than the 16-block protocol cap).
-pub const MAX_IN_FLIGHT_PER_PEER: usize = 4;
+/// Persistent helper sessions retained by `DownloadPool` (`1 lead + 7 helpers = 8 = MAX_SESSIONS`).
+pub const MAX_HELPERS: usize = 7;
+/// Global in-flight block window across all 8 sessions (`128 * 4,000,000 = 512,000,000 <= 511 MiB`).
+pub const MAX_IN_FLIGHT_BLOCKS: usize = 128;
+/// Per-peer in-flight cap matching `MAX_BLOCKS_IN_TRANSIT_PER_PEER`.
+pub const MAX_IN_FLIGHT_PER_PEER: usize = 16;
 /// Default per-block stall timeout for `download_pipelined`.
-pub const PIPELINE_STALL_SECS: u64 = 15;
+pub const PIPELINE_STALL_SECS: u64 = 10;
+/// Bounded connect + header-check budget for helper sessions so dead DNS-seed
+/// IPs do not stall page transitions.
+const HELPER_ATTACH_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Batch = Vec<(OrderedBody, Vec<u8>)>;
 
 /// In-flight blocks that fit in the remaining body reservation, capped at
-/// `MAX_IN_FLIGHT_BLOCKS`. A 4 MiB frame each: 12 * 4 MiB < 66 MiB cap.
+/// `MAX_IN_FLIGHT_BLOCKS`. At 4,000,000 bytes each: 128 * 4,000,000 < 511 MiB body cap.
 pub fn credit_bounded_max_in_flight(reserved_bytes: u32) -> usize {
     let cap = MAX_BODY_RESERVED_BYTES as usize;
     if reserved_bytes as usize >= cap {
@@ -80,16 +84,78 @@ pub(crate) struct PipelineOutcome {
     admit_error: Option<String>,
 }
 
+/// RAII byte charge against the shared `external_queued_bytes` counter so
+/// every queued block releases its exact reservation on commit, error, or drop.
+struct CreditGuard {
+    queued: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl CreditGuard {
+    fn new(queued: &Arc<AtomicUsize>, bytes: usize) -> Self {
+        queued.fetch_add(bytes, Ordering::AcqRel);
+        Self {
+            queued: Arc::clone(queued),
+            bytes,
+        }
+    }
+}
+
+impl Drop for CreditGuard {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+struct ConsumerExitGuard(Arc<AtomicBool>);
+
+impl Drop for ConsumerExitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Continuous, credit-bounded pipelined downloader over `sources` (indices `0..count`).
 /// Workers fetch assigned mini-batches (`1..=per_peer_max` blocks per `getdata` RTT) while
 /// the consumer admits consecutive completions from the ordered `BTreeMap` buffer concurrently.
 /// Stalled or failed blocks are reassigned to healthy peers without blocking fast peers.
+/// Enforces BOTH the global slot cap (`max_in_flight`) AND the shared `MAX_BODY_RESERVED_BYTES`
+/// cap including `external_queued_bytes` held by any downstream decoupled validation queue.
+#[cfg(test)]
 fn run_continuous_pipeline<'a, A>(
+    sources: Vec<Source<'a>>,
+    count: usize,
+    max_in_flight: usize,
+    per_peer_max: usize,
+    stall: Duration,
+    admit: A,
+) -> (Vec<Source<'a>>, PipelineOutcome)
+where
+    A: FnMut(SocketAddr, usize, Vec<u8>) -> Result<(), String>,
+{
+    let zero_queue = Arc::new(AtomicUsize::new(0));
+    let never_stopped = Arc::new(AtomicBool::new(false));
+    run_continuous_pipeline_bounded(
+        sources,
+        count,
+        max_in_flight,
+        per_peer_max,
+        stall,
+        &zero_queue,
+        &never_stopped,
+        admit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_continuous_pipeline_bounded<'a, A>(
     mut sources: Vec<Source<'a>>,
     count: usize,
     max_in_flight: usize,
     per_peer_max: usize,
     stall: Duration,
+    external_queued_bytes: &Arc<AtomicUsize>,
+    consumer_stopped: &Arc<AtomicBool>,
     mut admit: A,
 ) -> (Vec<Source<'a>>, PipelineOutcome)
 where
@@ -135,6 +201,7 @@ where
         drop(comp_tx);
 
         let mut buffer: BTreeMap<usize, (SocketAddr, Vec<u8>)> = BTreeMap::new();
+        let mut buffered_bytes: usize = 0;
         // idx -> (attempt, deadline, src_idx)
         let mut in_flight: BTreeMap<usize, (usize, Instant, usize)> = BTreeMap::new();
         let mut gens: BTreeMap<usize, usize> = BTreeMap::new();
@@ -167,20 +234,30 @@ where
                         busy_src: &mut [bool],
                         worker_in_flight: &mut [usize],
                         buffered_count: usize,
+                        buffered_bytes: usize,
                         dead: &[bool],
                         rr: &mut usize,
                         assign_txs: &[mpsc::Sender<(usize, Vec<usize>)>]| {
+            let cap_bytes = MAX_BODY_RESERVED_BYTES as usize;
             loop {
-                // Retain global credits for in-flight worker batches (including stalled
-                // attempts still held by workers) and out-of-order buffered payloads.
-                let active_credits = worker_in_flight.iter().sum::<usize>() + buffered_count;
-                if active_credits >= max_in_flight || pending.is_empty() {
+                // Enforce both slot cap AND shared byte cap across all peers,
+                // out-of-order retained bodies, and downstream queued batches.
+                let active_in_flight = worker_in_flight.iter().sum::<usize>();
+                let active_credits = active_in_flight + buffered_count;
+                let reserved_bytes = active_in_flight
+                    .saturating_mul(FRAME)
+                    .saturating_add(buffered_bytes)
+                    .saturating_add(external_queued_bytes.load(Ordering::Acquire));
+                let byte_slots = cap_bytes.saturating_sub(reserved_bytes) / FRAME;
+                if active_credits >= max_in_flight || byte_slots == 0 || pending.is_empty() {
                     break;
                 }
                 let Some(src) = pick_idle(rr, dead, busy_src, None) else {
                     break;
                 };
-                let room = (max_in_flight - active_credits).min(per_peer_max);
+                let room = (max_in_flight - active_credits)
+                    .min(per_peer_max)
+                    .min(byte_slots);
                 let idle_peers = dead
                     .iter()
                     .zip(busy_src.iter())
@@ -220,6 +297,7 @@ where
             &mut busy_src,
             &mut worker_in_flight,
             buffer.len(),
+            buffered_bytes,
             &dead,
             &mut rr,
             &assign_txs,
@@ -227,6 +305,10 @@ where
 
         'outer: loop {
             if next_admit >= count {
+                break;
+            }
+            if consumer_stopped.load(Ordering::Acquire) {
+                outcome.admit_error = Some("batch consumer stopped".into());
                 break;
             }
             if in_flight.is_empty() {
@@ -238,12 +320,21 @@ where
                         &mut busy_src,
                         &mut worker_in_flight,
                         buffer.len(),
+                        buffered_bytes,
                         &dead,
                         &mut rr,
                         &assign_txs,
                     );
                     if in_flight.is_empty() {
                         if worker_in_flight.iter().sum::<usize>() == 0 {
+                            if consumer_stopped.load(Ordering::Acquire) {
+                                outcome.admit_error = Some("batch consumer stopped".into());
+                                break;
+                            }
+                            if external_queued_bytes.load(Ordering::Acquire) > 0 {
+                                thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
                             outcome.failed_source =
                                 Some((first_addr, PeerError::Transport("no healthy peer".into())));
                             break;
@@ -273,7 +364,11 @@ where
                                     && cur_g <= attempt
                                 {
                                     in_flight.remove(&idx);
-                                    buffer.insert(idx, (addr, payload));
+                                    let len = payload.len();
+                                    if let Some((_, prev)) = buffer.insert(idx, (addr, payload)) {
+                                        buffered_bytes = buffered_bytes.saturating_sub(prev.len());
+                                    }
+                                    buffered_bytes = buffered_bytes.saturating_add(len);
                                     delivered.insert(idx);
                                 }
                             }
@@ -312,6 +407,7 @@ where
                     }
                     // Admit contiguous buffered items BEFORE dispatching so freed slots re-arm credits.
                     while let Some((src_addr, payload)) = buffer.remove(&next_admit) {
+                        buffered_bytes = buffered_bytes.saturating_sub(payload.len());
                         if let Err(e) = admit(src_addr, next_admit, payload) {
                             outcome.admit_error = Some(e);
                             break 'outer;
@@ -326,6 +422,7 @@ where
                         &mut busy_src,
                         &mut worker_in_flight,
                         buffer.len(),
+                        buffered_bytes,
                         &dead,
                         &mut rr,
                         &assign_txs,
@@ -352,8 +449,9 @@ where
                     // can progress without exceeding `max_in_flight`.
                     while pending.first() == Some(&next_admit)
                         && worker_in_flight.iter().sum::<usize>() + buffer.len() >= max_in_flight
-                        && let Some((evicted_idx, _)) = buffer.pop_last()
+                        && let Some((evicted_idx, (_, evicted_payload))) = buffer.pop_last()
                     {
+                        buffered_bytes = buffered_bytes.saturating_sub(evicted_payload.len());
                         pending.push(evicted_idx);
                     }
                     pending.sort_unstable();
@@ -365,6 +463,7 @@ where
                         &mut busy_src,
                         &mut worker_in_flight,
                         buffer.len(),
+                        buffered_bytes,
                         &dead,
                         &mut rr,
                         &assign_txs,
@@ -446,9 +545,13 @@ impl DownloadPool {
                                     slot: index + 1,
                                     ibd,
                                     learn_addrs: false,
+                                    connect_timeout: Some(HELPER_ATTACH_TIMEOUT),
                                 },
                             )?;
+                            let saved_timeout = peer.headers_timeout;
+                            peer.headers_timeout = HELPER_ATTACH_TIMEOUT;
                             peer.require_page(targets)?;
+                            peer.headers_timeout = saved_timeout;
                             Ok::<_, PeerError>(peer)
                         }),
                     ));
@@ -475,8 +578,9 @@ impl DownloadPool {
         failures
     }
 
-    /// Download `targets` with the lead plus pooled helpers, pipelined.
-    /// `stall_timeout` is the per-block deadline; `admit` runs in order.
+    /// Download `targets` with the lead plus pooled helpers via the production
+    /// batched pipeline, adapting each block to the per-block callback.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn download_pipelined<A>(
         &mut self,
@@ -489,7 +593,40 @@ impl DownloadPool {
         mut admit: A,
     ) -> DownloadOutcome
     where
-        A: FnMut(SocketAddr, BlockHash, u32, Vec<u8>) -> Result<(), String>,
+        A: FnMut(SocketAddr, BlockHash, u32, Vec<u8>) -> Result<(), String> + Send,
+    {
+        self.download_pipelined_batched(
+            lead,
+            addrs,
+            tip_height,
+            now,
+            targets,
+            stall_timeout,
+            move |batch| {
+                for (src, _hdr, hash, height, payload) in batch {
+                    admit(src, hash, height, payload)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Decoupled streaming download + batched admission: P2P workers fill the shared
+    /// `512 MiB`-bounded window continuously while a concurrent consumer thread drains
+    /// ready contiguous batches (`1..=256` blocks / `<= 32 MiB`) into `admit_batch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_pipelined_batched<A>(
+        &mut self,
+        lead: &mut Peer,
+        addrs: &[SocketAddr],
+        tip_height: u32,
+        now: u64,
+        targets: &[Target],
+        stall_timeout: Duration,
+        mut admit_batch: A,
+    ) -> DownloadOutcome
+    where
+        A: FnMut(Vec<(SocketAddr, [u8; 80], BlockHash, u32, Vec<u8>)>) -> Result<(), String> + Send,
     {
         let mut result = DownloadOutcome::default();
         let network = lead.network;
@@ -543,7 +680,7 @@ impl DownloadPool {
         for (addr, e) in self.attach(&helper_addrs, tip_height, now, start, network, ibd, targets) {
             record_peer_failure(&mut result, addr, e);
         }
-        // Build sources: lead borrows `lead`; helpers live in shared cells.
+
         let mut sources: Vec<Source> = Vec::new();
         let lead_headers = headers.clone();
         let lead_peer: &mut Peer = lead;
@@ -576,48 +713,122 @@ impl DownloadPool {
                 }),
             });
         }
+
         let max_in_flight = credit_bounded_max_in_flight(0);
         let per_peer_max =
             MAX_IN_FLIGHT_PER_PEER.min(subcoin_p2p::sync::MAX_BLOCKS_IN_TRANSIT_PER_PEER as usize);
-        let admit_headers = headers.clone();
         let count = headers.len();
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let consumer_stopped = Arc::new(AtomicBool::new(false));
         let mut helper_successes: Vec<SocketAddr> = Vec::new();
-        let (_, pipeline) = run_continuous_pipeline(
-            sources,
-            count,
-            max_in_flight,
-            per_peer_max,
-            stall_timeout,
-            |src, idx, payload| {
-                if src != lead_addr {
-                    push_unique(&mut helper_successes, src);
+        let mut helper_bytes: BTreeMap<SocketAddr, usize> = BTreeMap::new();
+
+        type QueuedBlock = (SocketAddr, [u8; 80], BlockHash, u32, Vec<u8>, CreditGuard);
+        let (tx, rx) = mpsc::sync_channel::<QueuedBlock>(512);
+        let consumer_stopped_flag = Arc::clone(&consumer_stopped);
+        let consumer_err: Mutex<Option<String>> = Mutex::new(None);
+
+        let pipeline = thread::scope(|scope| {
+            let consumer_err_ref = &consumer_err;
+            let consumer = scope.spawn(move || {
+                let _exit_guard = ConsumerExitGuard(consumer_stopped_flag);
+                const MAX_BATCH_BLKS: usize = 256;
+                const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+                while let Ok((s, h, hash, ht, body, guard)) = rx.recv() {
+                    let mut batch = Vec::with_capacity(64);
+                    let mut guards = Vec::with_capacity(64);
+                    let mut batch_bytes = body.len();
+                    batch.push((s, h, hash, ht, body));
+                    guards.push(guard);
+                    while batch.len() < MAX_BATCH_BLKS && batch_bytes < MAX_BATCH_BYTES {
+                        match rx.try_recv() {
+                            Ok((s, h, hash, ht, body, guard)) => {
+                                let len = body.len();
+                                if batch_bytes + len > MAX_BATCH_BYTES {
+                                    let res = admit_batch(std::mem::take(&mut batch));
+                                    guards.clear();
+                                    if let Err(e) = res {
+                                        *consumer_err_ref.lock().unwrap() = Some(e);
+                                        return;
+                                    }
+                                    batch_bytes = len;
+                                    batch.push((s, h, hash, ht, body));
+                                    guards.push(guard);
+                                } else {
+                                    batch_bytes += len;
+                                    batch.push((s, h, hash, ht, body));
+                                    guards.push(guard);
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    let res = admit_batch(batch);
+                    guards.clear();
+                    if let Err(e) = res {
+                        *consumer_err_ref.lock().unwrap() = Some(e);
+                        return;
+                    }
                 }
-                admit(
-                    src,
-                    admit_headers[idx].hash,
-                    admit_headers[idx].height,
-                    payload,
-                )
-            },
-        );
+            });
+
+            let (_, pipe_out) = run_continuous_pipeline_bounded(
+                sources,
+                count,
+                max_in_flight,
+                per_peer_max,
+                stall_timeout,
+                &queued_bytes,
+                &consumer_stopped,
+                |src, idx, payload| {
+                    let len = payload.len();
+                    if src != lead_addr {
+                        push_unique(&mut helper_successes, src);
+                        *helper_bytes.entry(src).or_insert(0) += len;
+                    }
+                    let (hdr, hash, height) = targets[idx];
+                    let guard = CreditGuard::new(&queued_bytes, len);
+                    if tx.send((src, hdr, hash, height, payload, guard)).is_err() {
+                        return Err("batch consumer stopped".into());
+                    }
+                    Ok(())
+                },
+            );
+            drop(tx);
+            let _ = consumer.join();
+            pipe_out
+        });
+
+        let admit_failed =
+            pipeline.admit_error.is_some() || consumer_err.into_inner().unwrap().is_some();
         result.helper_successes = helper_successes;
         for (addr, e) in pipeline.failures {
             record_peer_failure(&mut result, addr, e);
         }
-        // Restore surviving helpers to the pool.
+        let mut surviving: Vec<Peer> = Vec::new();
         for cell in cells {
             if let Some(peer) = cell.lock().unwrap().take()
                 && peer.scheduler.peer_phase(peer.id) == Some(Phase::Ready)
                 && !result.peer_failures.iter().any(|(a, _)| *a == peer.addr)
             {
-                self.helpers.push(peer);
+                surviving.push(peer);
             }
         }
-        // Local admission errors are classified by the caller via its own `failure`
-        // state, so never blame a peer by populating `failed_source`.
-        if pipeline.admit_error.is_none()
-            && let Some(f) = pipeline.failed_source
-        {
+        if ibd && count >= 256 && surviving.len() >= 5 {
+            let mut totals: Vec<(usize, SocketAddr)> = surviving
+                .iter()
+                .map(|p| (*helper_bytes.get(&p.addr).unwrap_or(&0), p.addr))
+                .collect();
+            totals.sort_unstable_by_key(|&(b, _)| b);
+            let median = totals[totals.len() / 2].0;
+            let (slow_bytes, slow_addr) = totals[0];
+            if median > 0 && slow_bytes < median / 4 {
+                surviving.retain(|p| p.addr != slow_addr);
+            }
+        }
+        self.helpers = surviving;
+        if !admit_failed && let Some(f) = pipeline.failed_source {
             result.failed_source = Some(f);
         }
         result
@@ -642,13 +853,14 @@ fn fetch_many_timeout(
 
 impl Peer {
     /// Pass the admitted suffix returned by headers().
+    #[cfg(test)]
     pub(crate) fn download(
         &mut self,
         addrs: &[SocketAddr],
         tip_height: u32,
         now: u64,
         targets: &[Target],
-        mut consume: impl FnMut(BlockHash, u32, Vec<u8>) -> Result<(), String>,
+        mut consume: impl FnMut(BlockHash, u32, Vec<u8>) -> Result<(), String> + Send,
     ) -> Result<(), String> {
         let outcome = self.download_attributed(
             addrs,
@@ -663,13 +875,14 @@ impl Peer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn download_attributed(
         &mut self,
         addrs: &[SocketAddr],
         tip_height: u32,
         now: u64,
         targets: &[Target],
-        admit: impl FnMut(SocketAddr, BlockHash, u32, Vec<u8>) -> Result<(), String>,
+        admit: impl FnMut(SocketAddr, BlockHash, u32, Vec<u8>) -> Result<(), String> + Send,
     ) -> DownloadOutcome {
         DownloadPool::new().download_pipelined(
             self,
@@ -1145,5 +1358,56 @@ mod tests {
             });
         assert!(outcome.failed_source.is_none());
         assert_eq!(admitted, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn pipeline_consumer_error_under_credit_pressure_terminates_and_releases_credits() {
+        let queued = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<(usize, CreditGuard)>(4);
+
+        // Pre-saturate external_queued_bytes with a guard owned by the consumer so the
+        // producer must block on credit pressure until the consumer fails and drops it.
+        let big_charge = (MAX_BODY_RESERVED_BYTES as usize).saturating_sub(FRAME / 2);
+        let pre_guard = CreditGuard::new(&queued, big_charge);
+        tx.send((0, pre_guard)).unwrap();
+
+        let stopped_bg = Arc::clone(&stopped);
+        let consumer = thread::spawn(move || {
+            let _exit = ConsumerExitGuard(stopped_bg);
+            thread::sleep(Duration::from_millis(20));
+            drop(rx);
+        });
+
+        let sources = vec![Source {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            fetch: Box::new(|idxs: &[usize]| {
+                Ok(idxs.iter().map(|&i| (i, vec![0u8; 64])).collect())
+            }),
+        }];
+        let start = Instant::now();
+        let (_, outcome) = run_continuous_pipeline_bounded(
+            sources,
+            4,
+            2,
+            1,
+            Duration::from_secs(2),
+            &queued,
+            &stopped,
+            |_, idx, body| {
+                let guard = CreditGuard::new(&queued, body.len());
+                tx.send((idx + 1, guard))
+                    .map_err(|_| "batch consumer stopped".to_string())
+            },
+        );
+        drop(tx);
+        consumer.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "producer hung after consumer exit: {:?}",
+            start.elapsed()
+        );
+        assert!(outcome.admit_error.is_some());
+        assert_eq!(queued.load(Ordering::Acquire), 0);
     }
 }

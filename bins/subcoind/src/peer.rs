@@ -47,6 +47,7 @@ pub(super) struct ConnectOpts {
     pub(super) slot: usize,
     pub(super) ibd: bool,
     pub(super) learn_addrs: bool,
+    pub(super) connect_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,7 @@ impl Peer {
                 slot: 0,
                 ibd,
                 learn_addrs,
+                connect_timeout: None,
             },
         )
     }
@@ -202,6 +204,7 @@ impl Peer {
                                     slot: idx,
                                     ibd: true,
                                     learn_addrs: prefer_addrv2,
+                                    connect_timeout: None,
                                 },
                             )
                         });
@@ -242,6 +245,7 @@ impl Peer {
             slot,
             ibd,
             learn_addrs,
+            connect_timeout,
         } = opts;
         let t = |e: String| PeerError::Transport(e);
         if addr.port() == 0 {
@@ -253,7 +257,8 @@ impl Peer {
         let start_height =
             i32::try_from(height).map_err(|_| t("start height overflow".to_string()))?;
         let wall_time = i64::try_from(now).map_err(|_| t("timestamp overflow".to_string()))?;
-        let hs_timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+        let hs_timeout =
+            connect_timeout.unwrap_or_else(|| Duration::from_secs(HANDSHAKE_TIMEOUT_SECS));
         let started = Instant::now();
         let deadline = started
             .checked_add(hs_timeout)
